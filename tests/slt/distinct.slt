@@ -1,0 +1,133 @@
+query ? rowsort
+SELECT DISTINCT g FROM events;
+----
+1
+2
+900
+
+query ?
+SELECT DISTINCT id FROM events ORDER BY id NULLS LAST;
+----
+5
+7
+8
+NULL
+
+query ??
+SELECT DISTINCT g, id FROM events ORDER BY g, id NULLS LAST;
+----
+1 5
+1 7
+1 NULL
+2 NULL
+900 8
+
+# repeated expressions still occupy separate output columns
+query ??
+SELECT DISTINCT g, g FROM events ORDER BY 1;
+----
+1 1
+2 2
+900 900
+
+# apply the limit after deduplication
+query ?
+SELECT DISTINCT g AS k FROM events ORDER BY k LIMIT 2;
+----
+1
+2
+
+query ?
+SELECT DISTINCT g FROM events WHERE id = 7;
+----
+1
+
+query ?
+SELECT DISTINCT g FROM events WHERE g = 0;
+----
+
+# inlining the derived table would incorrectly count all seven rows
+query ?
+SELECT COUNT(*) FROM (SELECT DISTINCT g FROM events) t;
+----
+3
+
+query ?
+SELECT DISTINCT g + 1 FROM events ORDER BY 1;
+----
+2
+3
+901
+
+# deduplicate the computed values, even when different keys map to zero
+query ?
+SELECT DISTINCT g * 0 FROM events;
+----
+0
+
+query ?
+SELECT DISTINCT id FROM events WHERE id IS NULL;
+----
+NULL
+
+query ?
+SELECT DISTINCT g FROM events ORDER BY g DESC LIMIT 2;
+----
+900
+2
+
+query ?
+SELECT DISTINCT g FROM events LIMIT 0;
+----
+
+query ??
+SELECT DISTINCT * FROM events ORDER BY g, id NULLS LAST;
+----
+1 5
+1 7
+1 NULL
+2 NULL
+900 8
+
+query ?
+SELECT DISTINCT g
+FROM (SELECT DISTINCT g, id FROM events) t
+ORDER BY g;
+----
+1
+2
+900
+
+query ?
+SELECT DISTINCT a.g
+FROM events a
+JOIN events b ON a.id = b.id
+ORDER BY a.g;
+----
+1
+900
+
+query ?
+WITH unique_groups AS (
+    SELECT DISTINCT g FROM events
+)
+SELECT SUM(g) FROM unique_groups;
+----
+903
+
+# count(distinct id) skips null, while select distinct keeps one null
+query ?
+SELECT COUNT(DISTINCT id) FROM events;
+----
+3
+
+query ?
+SELECT COUNT(*) FROM (SELECT DISTINCT id FROM events) t;
+----
+4
+
+statement error DISTINCT ON is unsupported
+SELECT DISTINCT ON (g) g FROM events;
+
+statement error DISTINCT on aggregate projections is unsupported
+SELECT DISTINCT COUNT(*) FROM events GROUP BY g;

@@ -1,0 +1,224 @@
+<svg width="1940" height="957" viewBox="0 0 1940 957" xmlns="http://www.w3.org/2000/svg">
+<rect x="0" y="0" width="1940" height="957" opacity="1" fill="#FFFFFF" stroke="none"/>
+<text x="970" y="45" dy="0.5ex" text-anchor="middle" font-family="Times New Roman" font-size="33.064516129032256" opacity="1" fill="#152A41" font-weight="bold">
+TPC-H SF30 (ordered) benchmarks — Nazare vs. DuckDB on Apple M5 Pro (18 cores, 48 GiB RAM)
+</text>
+<text x="32" y="119" dy="0.5ex" text-anchor="start" font-family="Arial" font-size="22.580645161290324" opacity="1" fill="#152A41" font-weight="bold">
+Execution time (ms)
+</text>
+<rect x="660" y="108" width="26" height="22" opacity="1" fill="#1963C1" stroke="none"/>
+<text x="696" y="119" dy="0.5ex" text-anchor="start" font-family="Arial" font-size="16.935483870967744" opacity="1" fill="#152A41" font-weight="bold">
+Nazare
+</text>
+<rect x="810" y="108" width="26" height="22" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="846" y="119" dy="0.5ex" text-anchor="start" font-family="Arial" font-size="16.935483870967744" opacity="1" fill="#152A41" font-weight="bold">
+DuckDB v2.0.1  ·  18 threads  ·  30.0 GiB memory limit  ·  Default optimizers  ·  Compressed in-memory tables  ·  Native C API
+</text>
+<text x="84" y="766" dy="0.5ex" text-anchor="end" font-family="Arial" font-size="18.548387096774192" opacity="1" fill="#485D6F">
+0
+</text>
+<polyline fill="none" opacity="1" stroke="#485D6F" stroke-width="2" points="100,766 1904,766 "/>
+<text x="84" y="652" dy="0.5ex" text-anchor="end" font-family="Arial" font-size="18.548387096774192" opacity="1" fill="#485D6F">
+100
+</text>
+<polyline fill="none" opacity="1" stroke="#D7E0E6" stroke-width="2" points="100,652 1904,652 "/>
+<text x="84" y="538" dy="0.5ex" text-anchor="end" font-family="Arial" font-size="18.548387096774192" opacity="1" fill="#485D6F">
+200
+</text>
+<polyline fill="none" opacity="1" stroke="#D7E0E6" stroke-width="2" points="100,538 1904,538 "/>
+<text x="84" y="424" dy="0.5ex" text-anchor="end" font-family="Arial" font-size="18.548387096774192" opacity="1" fill="#485D6F">
+300
+</text>
+<polyline fill="none" opacity="1" stroke="#D7E0E6" stroke-width="2" points="100,424 1904,424 "/>
+<text x="84" y="310" dy="0.5ex" text-anchor="end" font-family="Arial" font-size="18.548387096774192" opacity="1" fill="#485D6F">
+400
+</text>
+<polyline fill="none" opacity="1" stroke="#D7E0E6" stroke-width="2" points="100,310 1904,310 "/>
+<text x="84" y="196" dy="0.5ex" text-anchor="end" font-family="Arial" font-size="18.548387096774192" opacity="1" fill="#485D6F">
+500
+</text>
+<polyline fill="none" opacity="1" stroke="#D7E0E6" stroke-width="2" points="100,196 1904,196 "/>
+<text x="92" y="847" dy="0.5ex" text-anchor="end" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+Speedup
+</text>
+<rect x="112" y="744" width="27" height="21" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="143" y="529" width="27" height="236" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="141" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q1
+</text>
+<text x="141" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+10.74×
+</text>
+<rect x="194" y="751" width="27" height="14" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="225" y="741" width="27" height="24" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="223" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q2
+</text>
+<text x="223" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+1.59×
+</text>
+<rect x="276" y="739" width="27" height="26" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="307" y="637" width="27" height="128" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="305" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q3
+</text>
+<text x="305" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+4.86×
+</text>
+<rect x="358" y="756" width="27" height="9" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="389" y="670" width="27" height="95" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="387" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q4
+</text>
+<text x="387" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+9.89×
+</text>
+<rect x="440" y="697" width="27" height="68" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="471" y="641" width="27" height="124" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="469" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q5
+</text>
+<text x="469" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+1.81×
+</text>
+<rect x="522" y="760" width="27" height="5" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="553" y="718" width="27" height="47" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="551" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q6
+</text>
+<text x="551" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+8.40×
+</text>
+<rect x="604" y="693" width="27" height="72" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="635" y="638" width="27" height="127" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="633" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q7
+</text>
+<text x="633" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+1.74×
+</text>
+<rect x="686" y="693" width="27" height="72" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="717" y="650" width="27" height="115" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="715" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q8
+</text>
+<text x="715" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+1.58×
+</text>
+<rect x="768" y="638" width="27" height="127" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="799" y="338" width="27" height="427" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="797" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q9
+</text>
+<text x="797" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+3.35×
+</text>
+<rect x="850" y="691" width="27" height="74" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="881" y="569" width="27" height="196" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="879" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q10
+</text>
+<text x="879" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+2.63×
+</text>
+<rect x="932" y="761" width="27" height="4" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="963" y="747" width="27" height="18" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="961" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q11
+</text>
+<text x="961" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+3.46×
+</text>
+<rect x="1014" y="749" width="27" height="16" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1045" y="641" width="27" height="124" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1043" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q12
+</text>
+<text x="1043" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+7.28×
+</text>
+<rect x="1096" y="654" width="27" height="111" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1127" y="281" width="27" height="484" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1125" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q13
+</text>
+<text x="1125" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+4.32×
+</text>
+<rect x="1178" y="758" width="27" height="7" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1209" y="676" width="27" height="89" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1207" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q14
+</text>
+<text x="1207" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+11.89×
+</text>
+<rect x="1260" y="760" width="27" height="5" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1291" y="686" width="27" height="79" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1289" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q15
+</text>
+<text x="1289" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+12.90×
+</text>
+<rect x="1342" y="738" width="27" height="27" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1373" y="671" width="27" height="94" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1371" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q16
+</text>
+<text x="1371" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+3.39×
+</text>
+<rect x="1424" y="738" width="27" height="27" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1455" y="663" width="27" height="102" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1453" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q17
+</text>
+<text x="1453" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+3.64×
+</text>
+<rect x="1506" y="584" width="27" height="181" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1537" y="402" width="27" height="363" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1535" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q18
+</text>
+<text x="1535" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+1.99×
+</text>
+<rect x="1588" y="743" width="27" height="22" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1619" y="689" width="27" height="76" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1617" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q19
+</text>
+<text x="1617" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+3.39×
+</text>
+<rect x="1670" y="722" width="27" height="43" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1701" y="646" width="27" height="119" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1699" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q20
+</text>
+<text x="1699" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+2.73×
+</text>
+<rect x="1752" y="605" width="27" height="160" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1783" y="501" width="27" height="264" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1781" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q21
+</text>
+<text x="1781" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+1.64×
+</text>
+<rect x="1834" y="754" width="27" height="11" opacity="1" fill="#1963C1" stroke="none"/>
+<rect x="1865" y="704" width="27" height="61" opacity="1" fill="#ED991E" stroke="none"/>
+<text x="1863" y="800" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="19.35483870967742" opacity="1" fill="#152A41" font-weight="bold">
+Q22
+</text>
+<text x="1863" y="847" dy="0.5ex" text-anchor="middle" font-family="Arial" font-size="16.129032258064516" opacity="1" fill="#1963C1" font-weight="bold">
+5.10×
+</text>
+<polyline fill="none" opacity="1" stroke="#D5DCE2" stroke-width="1" points="32,884 1908,884 "/>
+<text x="32" y="918" dy="0.5ex" text-anchor="start" font-family="Arial" font-size="17.741935483870968" opacity="1" fill="#485D6F">
+Prepared query execution only. Speedup = DuckDB time / Nazare time.
+</text>
+</svg>

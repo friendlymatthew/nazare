@@ -1,0 +1,173 @@
+"""Time DuckDB ingestion or verify and time prepared queries."""
+
+import json
+import math
+import os
+import platform
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from duckdb_native import database
+from generate_clickbench import HITS, COHORT
+from generate_tpch import TABLES
+
+
+def create_table(table, schema, folder):
+    files = sorted(
+        p
+        for p in folder.glob(f"{table}*.jsonl")
+        if p.stem == table or p.stem[len(table) :].isdigit()
+    )
+    paths = ", ".join("'" + str(p).replace("'", "''") + "'" for p in files)
+    return (
+        f"CREATE TABLE {table} AS SELECT * FROM read_json([{paths}], "
+        f"format='newline_delimited', compression='none', columns={schema})"
+    )
+
+
+def ingest(db, folder):
+    with db.prepared(create_table("hits", HITS, folder)) as plan:
+        for request in sys.stdin:
+            if request.strip() == "rows":
+                plan.rows()
+                count = db.sql("SELECT count(*) FROM hits")[0][0]
+                db.sql("DROP TABLE hits")
+                print(count, flush=True)
+                continue
+            elapsed = 0
+            for _ in range(int(request)):
+                elapsed += plan.elapsed_ns()
+                db.sql("DROP TABLE hits")
+            print(elapsed, flush=True)
+
+
+def load(db, suite, folder):
+    tables = TABLES if suite == "tpch" else {"hits": HITS, "cohort": COHORT}
+    manifest = (
+        json.loads((folder / "manifest.json").read_text()) if suite == "tpch" else {}
+    )
+    counts = manifest.get("rows", {})
+    db.sql("ATTACH ':memory:' AS native (COMPRESS)")
+    db.sql("USE native")
+    for table, schema in tables.items():
+        db.sql(create_table(table, schema, folder))
+        if table in counts and db.sql(f"SELECT count(*) FROM {table}") != [
+            [counts[table]]
+        ]:
+            raise ValueError(f"Wrong row count for {table}")
+    db.sql("CHECKPOINT native")
+    return manifest
+
+
+def verify(q, rows, expected):
+    # Q11 orders by value only. Check descending order and allow ties.
+    if q == 11:
+        for result in (rows, expected):
+            if any(Decimal(a[1]) < Decimal(b[1]) for a, b in zip(result, result[1:])):
+                raise ValueError("Q11 values out of order")
+            result.sort(key=lambda row: int(row[0]))
+    floats = {1: (6, 7, 8), 8: (1,), 14: (0,), 17: (0,)}
+    decimals = {
+        1: (2, 3, 4, 5),
+        2: (0,),
+        3: (1,),
+        5: (1,),
+        6: (0,),
+        7: (3,),
+        9: (2,),
+        10: (2, 3),
+        11: (1,),
+        15: (4,),
+        18: (4, 5),
+        19: (0,),
+        22: (2,),
+    }
+    for row, reference in zip(rows, expected, strict=True):
+        for i, (actual, value) in enumerate(zip(row, reference, strict=True)):
+            if actual == ("NULL" if value is None else value):
+                continue
+            if i in floats.get(q, ()):
+                if math.isclose(
+                    float(actual), float(value), rel_tol=1e-12 if q == 17 else 2e-15
+                ):
+                    continue
+            elif i in decimals.get(q, ()) and Decimal(actual) == Decimal(value):
+                continue
+            raise ValueError(f"Q{q} column {i}: {actual!r} != {value!r}")
+
+
+def host_summary():
+    if sys.platform == "darwin":
+        try:
+            info = subprocess.check_output(
+                [
+                    "/usr/sbin/sysctl",
+                    "-n",
+                    "machdep.cpu.brand_string",
+                    "hw.physicalcpu",
+                    "hw.logicalcpu",
+                    "hw.memsize",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            model, cores, logical, ram = info.splitlines()
+            cpus = f"{cores} cores"
+            if logical != cores:
+                cpus += f", {logical} logical CPUs"
+            return f"{model} ({cpus}, {int(ram) / 2**30:g} GiB RAM)"
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            pass
+    host = platform.processor() or platform.machine()
+    logical = os.cpu_count()
+    return f"{host} ({logical} logical CPUs)" if logical else host
+
+
+def configuration(db, suite, manifest):
+    version, threads, memory, disabled = db.sql(
+        "SELECT version(), current_setting('threads'), current_setting('memory_limit'), "
+        "current_setting('disabled_optimizers')",
+        text=True,
+    )[0]
+    optimizer = "Default optimizers" if not disabled else "Custom optimizers"
+    if suite == "tpch":
+        scale = f" SF{manifest['sf']}" if "sf" in manifest else ""
+        order = f" ({manifest['order']})" if "order" in manifest else ""
+        workload = f"TPC-H{scale}{order}"
+    else:
+        rows = db.sql("SELECT count(*) FROM hits")[0][0]
+        workload = f"ClickBench-derived ({rows:,} hits)"
+    return [
+        workload,
+        host_summary(),
+        f"DuckDB {version}  ·  {threads} threads  ·  {memory} memory limit  ·  "
+        f"{optimizer}  ·  Compressed in-memory tables  ·  Native C API",
+    ]
+
+
+def main(suite, folder):
+    with database() as db:
+        db.sql("SET threads=18; SET memory_limit='30GiB'")
+        if suite == "ingest":
+            return ingest(db, folder)
+        manifest = load(db, suite, folder)
+        request = sys.stdin.readline()
+        if request.strip() == "config":
+            print(json.dumps(configuration(db, suite, manifest)), flush=True)
+            request = sys.stdin.readline()
+        while request:
+            q, sql, rows = json.loads(request)
+            with db.prepared(sql) as plan:
+                verify(q if suite == "tpch" else None, rows, plan.rows())
+                print("ok", flush=True)
+                # The next query starts with a JSON array. Numbers are sample sizes.
+                while (request := sys.stdin.readline()) and not request.startswith("["):
+                    elapsed = sum(plan.elapsed_ns() for _ in range(int(request)))
+                    print(elapsed, flush=True)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], Path(sys.argv[2]))

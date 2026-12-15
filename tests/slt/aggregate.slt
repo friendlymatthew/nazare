@@ -1,0 +1,61 @@
+# count all rows across both batches
+query ?
+SELECT COUNT(*) FROM events;
+----
+7
+
+# count only non-null values
+query ?
+SELECT COUNT(id) FROM events;
+----
+4
+
+# skip nulls and duplicates across batches
+query ?
+SELECT COUNT(DISTINCT id) FROM events;
+----
+3
+
+# combine multiple aggregates
+query ????
+SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM events;
+----
+7 25 5 8
+
+# average excludes nulls from the denominator
+query ?
+SELECT AVG(id) FROM events;
+----
+6.25
+
+# empty input still produces a single aggregate row
+query ?????
+SELECT COUNT(*), SUM(id), MIN(id), MAX(id), AVG(id)
+FROM events WHERE g = 0;
+----
+0 NULL NULL NULL NULL
+
+# distinguish all-null inputs from empty inputs
+query ??????
+SELECT COUNT(*), COUNT(id), SUM(id), MIN(id), MAX(id), AVG(id)
+FROM events WHERE id IS NULL;
+----
+3 0 NULL NULL NULL NULL
+
+# filter before aggregating across batches
+query ????
+SELECT COUNT(*), COUNT(id), SUM(id), MAX(id) FROM events WHERE g = 1;
+----
+4 3 17 7
+
+# repeated aggregates retain their output positions
+query ???
+SELECT SUM(id), COUNT(*), SUM(id) FROM events;
+----
+25 7 25
+
+# arithmetic over aggregate results
+query ?
+SELECT SUM(id) + COUNT(*) FROM events;
+----
+32

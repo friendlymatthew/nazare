@@ -1,0 +1,12 @@
+SELECT count(*), sum(CounterID), min(RegionID), max(RegionID) FROM hits;
+SELECT sum(RegionID) FROM hits WHERE IsRefresh = 1;
+SELECT count(*), sum(ResolutionWidth) FROM hits WHERE IsMobile = 1 AND OS IN (3, 5, 9, 12, 22);
+SELECT IsMobile, JavaEnable, count(*), sum(ResolutionHeight) FROM hits GROUP BY IsMobile, JavaEnable ORDER BY 1, 2;
+SELECT OS, count(*) AS n FROM hits WHERE ResolutionWidth >= 1024 AND IsRefresh = 0 GROUP BY OS ORDER BY n DESC, OS LIMIT 10;
+SELECT RegionID, count(*) AS n FROM hits WHERE IsRefresh = 1 AND IsMobile = 1 GROUP BY RegionID ORDER BY n DESC, RegionID LIMIT 10;
+SELECT count(DISTINCT CounterID) FROM hits WHERE IsRefresh = 1 AND OS = 2;
+SELECT count(*), sum(ResolutionHeight) FROM hits JOIN cohort ON CounterID = cid WHERE ResolutionWidth > cutoff;
+SELECT count(*) FROM cohort c WHERE c.cutoff < (SELECT avg(h.ResolutionWidth) FROM hits h WHERE h.CounterID = c.cid);
+SELECT count(*) FROM cohort c WHERE EXISTS (SELECT * FROM hits h WHERE h.CounterID=c.cid AND h.RegionID<>c.home AND h.IsMobile=1);
+SELECT count(*) FROM cohort c WHERE EXISTS (SELECT * FROM hits h WHERE h.CounterID=c.cid AND h.RegionID<>c.home) AND NOT EXISTS (SELECT * FROM hits h WHERE h.CounterID=c.cid AND h.RegionID<>c.home AND h.IsRefresh=1);
+SELECT count(*) FROM cohort c WHERE c.cutoff < (SELECT sum(h.ResolutionHeight) FROM hits h WHERE h.CounterID=c.cid AND h.RegionID=c.home AND h.JavaEnable=1);

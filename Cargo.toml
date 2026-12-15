@@ -1,0 +1,21 @@
+[package]
+name = "nazare"
+description = "an embedded GPU-native OLAP database"
+authors = ["friendlymatthew"]
+version = "0.1.0"
+edition = "2024"
+# Keep the previous SQL workloads as references until the engine can run them.
+autotests = false
+autobenches = false
+autobins = false
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = "1.25.2"
+wgpu = { version = "31.0.1", default-features = false, features = [
+    "std", "metal", "vulkan", "dx12", "gles",
+] }
+pollster = "0.3"
+
+[lints.clippy]
+self_named_module_files = "deny"

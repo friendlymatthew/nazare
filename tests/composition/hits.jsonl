@@ -1,0 +1,10 @@
+{"CounterID": 1, "RegionID": 10, "OS": 0, "IsRefresh": 0, "IsMobile": 0, "JavaEnable": 0, "ResolutionWidth": 10, "ResolutionHeight": 20}
+{"CounterID": 1, "RegionID": 10, "OS": 1, "IsRefresh": 1, "IsMobile": 1, "JavaEnable": 0, "ResolutionWidth": 20, "ResolutionHeight": 40}
+{"CounterID": 2, "RegionID": 10, "OS": 2, "IsRefresh": 0, "IsMobile": 0, "JavaEnable": 0, "ResolutionWidth": 30, "ResolutionHeight": 60}
+{"CounterID": 2, "RegionID": 20, "OS": 0, "IsRefresh": 1, "IsMobile": 1, "JavaEnable": 0, "ResolutionWidth": 40, "ResolutionHeight": 80}
+{"CounterID": 3, "RegionID": 20, "OS": 1, "IsRefresh": 0, "IsMobile": 0, "JavaEnable": 0, "ResolutionWidth": 50, "ResolutionHeight": 100}
+{"CounterID": 3, "RegionID": 20, "OS": 2, "IsRefresh": 1, "IsMobile": 1, "JavaEnable": 1, "ResolutionWidth": 60, "ResolutionHeight": 120}
+{"CounterID": 4, "RegionID": 30, "OS": 0, "IsRefresh": 0, "IsMobile": 0, "JavaEnable": 1, "ResolutionWidth": 70, "ResolutionHeight": 140}
+{"CounterID": 5, "RegionID": 30, "OS": 1, "IsRefresh": 1, "IsMobile": 1, "JavaEnable": 1, "ResolutionWidth": 80, "ResolutionHeight": 160}
+{"CounterID": 6, "RegionID": 30, "OS": 2, "IsRefresh": 0, "IsMobile": 0, "JavaEnable": 1, "ResolutionWidth": 90, "ResolutionHeight": 180}
+{"CounterID": 5, "RegionID": 30, "OS": 0, "IsRefresh": 1, "IsMobile": 1, "JavaEnable": 1, "ResolutionWidth": 100, "ResolutionHeight": 200}
