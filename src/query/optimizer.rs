@@ -158,8 +158,8 @@ mod tests {
         let table = catalog.register(
             "places",
             Table::new([
-                Column::new_utf8(&gpu, "city", &["Paris"])?,
-                Column::new_utf8(&gpu, "country", &["France"])?,
+                Column::upload_utf8(&gpu, "city", &["Paris"])?,
+                Column::upload_utf8(&gpu, "country", &["France"])?,
             ])?,
         )?;
         let bind = |sql| {
@@ -212,9 +212,9 @@ mod tests {
         catalog.register(
             "places",
             Table::new([
-                Column::new_utf8(&gpu, "unused", &["x"])?,
-                Column::new_utf8(&gpu, "city", &["Paris"])?,
-                Column::new_utf8(&gpu, "country", &["France"])?,
+                Column::upload_utf8(&gpu, "unused", &["x"])?,
+                Column::upload_utf8(&gpu, "city", &["Paris"])?,
+                Column::upload_utf8(&gpu, "country", &["France"])?,
             ])?,
         )?;
         let sql = "select city, city as name from places where country = 'France'";

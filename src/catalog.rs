@@ -62,7 +62,7 @@ mod tests {
     #[ignore = "requires a GPU"]
     fn exhausted_ids_leave_both_indexes_unchanged() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
-        let table = || Table::new([Column::new_utf8(&gpu, "name", &[])?]);
+        let table = || Table::new([Column::upload_utf8(&gpu, "name", &[])?]);
         let mut catalog = Catalog {
             next_id: u64::from(u32::MAX),
             ..Catalog::default()
@@ -81,7 +81,7 @@ mod tests {
     #[ignore = "requires a GPU"]
     fn table_ids_survive_unrelated_removals_and_never_alias_replacements() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
-        let table = |rows: &[&str]| Table::new([Column::new_utf8(&gpu, "name", rows)?]);
+        let table = |rows: &[&str]| Table::new([Column::upload_utf8(&gpu, "name", rows)?]);
         let mut catalog = Catalog::default();
 
         assert!(catalog.register("", table(&[])?).is_err());

@@ -430,8 +430,8 @@ mod tests {
         catalog.register(
             "orders",
             Table::new([
-                Column::new_utf8(&gpu, "name", &["apple"])?,
-                Column::fixed_width(price, gpu.upload_buffer(&[12000i32])?)?,
+                Column::upload_utf8(&gpu, "name", &["apple"])?,
+                Column::upload_fixed(&gpu, price, &[12000i32])?,
             ])?,
         )?;
         let bind = |sql| Binder::new(&catalog).try_bind(&parse(sql));
@@ -498,8 +498,8 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
         let table = Table::new([
-            Column::new_utf8(&gpu, "city", &[])?,
-            Column::new_utf8(&gpu, "country", &[])?,
+            Column::upload_utf8(&gpu, "city", &[])?,
+            Column::upload_utf8(&gpu, "country", &[])?,
         ])?;
         catalog.register("places", table)?;
         let mut binder = Binder::new(&catalog);
