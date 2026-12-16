@@ -1,0 +1,91 @@
+use super::logical::{ColumnId, LogicalField};
+use crate::{DataType, ScalarValue};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinaryOp {
+    // arithmetic
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+
+    // comparison
+    Equal,
+    NotEqual,
+    LessThan,
+    LessThanOrEqual,
+    GreaterThan,
+    GreaterThanOrEqual,
+
+    // logical
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    Not,
+    Negate,
+    IsNull,
+    IsNotNull,
+}
+
+/// a scalar expression over the input's logical columns
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Column {
+        id: ColumnId,
+        data_type: DataType,
+    },
+    Literal(ScalarValue),
+    Binary {
+        left: Box<Expr>,
+        op: BinaryOp,
+        right: Box<Expr>,
+        result_type: DataType,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+        result_type: DataType,
+    },
+    Cast {
+        expr: Box<Expr>,
+        target_type: DataType,
+    },
+}
+
+impl Expr {
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Self::Column { data_type, .. } => *data_type,
+            Self::Literal(value) => value.data_type(),
+            Self::Binary { result_type, .. } | Self::Unary { result_type, .. } => *result_type,
+            Self::Cast { target_type, .. } => *target_type,
+        }
+    }
+
+    pub fn visit_columns(&self, visitor: &mut impl FnMut(ColumnId)) {
+        match self {
+            Self::Column { id, .. } => visitor(*id),
+            Self::Literal(_) => {}
+            Self::Unary { expr, .. } | Self::Cast { expr, .. } => {
+                expr.visit_columns(visitor);
+            }
+            Self::Binary { left, right, .. } => {
+                left.visit_columns(visitor);
+                right.visit_columns(visitor);
+            }
+        }
+    }
+}
+
+impl From<&LogicalField> for Expr {
+    fn from(field: &LogicalField) -> Self {
+        Self::Column {
+            id: field.id,
+            data_type: field.field_ref.data_type,
+        }
+    }
+}

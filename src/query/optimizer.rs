@@ -1,6 +1,9 @@
 use std::{collections::HashMap, mem, ops::ControlFlow};
 
-use super::logical::{ColumnId, LogicalExpr, LogicalPlan, ScanColumn};
+use super::{
+    expr::Expr,
+    logical::{ColumnId, LogicalPlan, ScanColumn},
+};
 
 #[derive(Default)]
 struct RequiredColumns {
@@ -51,16 +54,17 @@ fn eliminate_projection(plan: &mut LogicalPlan) {
 
     if assignments
         .iter()
-        .any(|a| !matches!(a.expr, LogicalExpr::Column { .. }))
+        .any(|a| !matches!(a.expr, Expr::Column { .. }))
     {
         return;
     }
 
     // after pruning, projections in scan order only need new output metadata
     let in_order = columns.len() == assignments.len()
-        && columns.iter().zip(assignments.iter()).all(|(column, a)| {
-            matches!(a.expr, LogicalExpr::Column { id, .. } if id == column.output.id)
-        });
+        && columns
+            .iter()
+            .zip(assignments.iter())
+            .all(|(column, a)| matches!(a.expr, Expr::Column { id, .. } if id == column.output.id));
 
     if in_order {
         for (column, assignment) in columns.iter_mut().zip(assignments.drain(..)) {
@@ -76,7 +80,7 @@ fn eliminate_projection(plan: &mut LogicalPlan) {
         let indices = assignments
             .iter()
             .map(|a| match a.expr {
-                LogicalExpr::Column { id, .. } => sources.get(&id).copied(),
+                Expr::Column { id, .. } => sources.get(&id).copied(),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>();

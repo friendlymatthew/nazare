@@ -1,7 +1,8 @@
 use std::{ops::ControlFlow, sync::Arc};
 
-use super::logical::{
-    Assignment, BinaryOp, ColumnId, LogicalExpr, LogicalField, LogicalPlan, ScanColumn, UnaryOp,
+use super::{
+    expr::{BinaryOp, Expr, UnaryOp},
+    logical::{Assignment, ColumnId, LogicalField, LogicalPlan, ScanColumn},
 };
 use crate::{DataType, IntegerType, ScalarValue, catalog::Catalog, storage::Field};
 use anyhow::{Context, Result, bail, ensure};
@@ -182,7 +183,7 @@ impl<'a> Binder<'a> {
                     // for each col
                     let field = resolve_column(&input, &ident.value)?;
 
-                    (LogicalExpr::from(field), Arc::clone(&field.field_ref))
+                    (Expr::from(field), Arc::clone(&field.field_ref))
                 }
                 ast::SelectItem::ExprWithAlias { expr, alias } => {
                     let expr = bind_expr(expr, &input)?;
@@ -211,7 +212,7 @@ impl<'a> Binder<'a> {
                                 id,
                                 field_ref: Arc::clone(&field.field_ref),
                             },
-                            expr: LogicalExpr::from(field),
+                            expr: Expr::from(field),
                         });
 
                         ControlFlow::Continue(())
@@ -273,11 +274,11 @@ fn resolve_column<'a>(input: &'a LogicalPlan, name: &str) -> Result<&'a LogicalF
     found.with_context(|| format!("unknown column {name}"))
 }
 
-fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<LogicalExpr> {
+fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
     match expr {
         ast::Expr::Identifier(ident) => {
             let field = resolve_column(input, &ident.value)?;
-            Ok(LogicalExpr::from(field))
+            Ok(Expr::from(field))
         }
 
         ast::Expr::Nested(inner) => bind_expr(inner, input),
@@ -292,7 +293,7 @@ fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<LogicalExpr> {
                 }
                 _ => bail!("unsupported literal: {value}"),
             };
-            Ok(LogicalExpr::Literal(literal))
+            Ok(Expr::Literal(literal))
         }
         ast::Expr::UnaryOp {
             op: ast::UnaryOperator::Not,
@@ -303,7 +304,7 @@ fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<LogicalExpr> {
                 expr.data_type() == DataType::Boolean,
                 "not requires a boolean operand"
             );
-            Ok(LogicalExpr::Unary {
+            Ok(Expr::Unary {
                 op: UnaryOp::Not,
                 expr: Box::new(expr),
                 result_type: DataType::Boolean,
@@ -316,11 +317,7 @@ fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<LogicalExpr> {
     }
 }
 
-fn bind_binary(
-    op: &ast::BinaryOperator,
-    mut left: LogicalExpr,
-    mut right: LogicalExpr,
-) -> Result<LogicalExpr> {
+fn bind_binary(op: &ast::BinaryOperator, mut left: Expr, mut right: Expr) -> Result<Expr> {
     use ast::BinaryOperator as Sql;
     let op = match op {
         Sql::Eq => BinaryOp::Equal,
@@ -350,7 +347,7 @@ fn bind_binary(
         );
     }
 
-    Ok(LogicalExpr::Binary {
+    Ok(Expr::Binary {
         left: Box::new(left),
         op,
         right: Box::new(right),
@@ -359,8 +356,8 @@ fn bind_binary(
 }
 
 // rescale whole-number literals exactly before comparing them to stored integers
-fn coerce_integer_literal(expr: &mut LogicalExpr, target: DataType) -> Result<()> {
-    let LogicalExpr::Literal(ScalarValue::U64 { units, scale: 0 }) = expr else {
+fn coerce_integer_literal(expr: &mut Expr, target: DataType) -> Result<()> {
+    let Expr::Literal(ScalarValue::U64 { units, scale: 0 }) = expr else {
         return Ok(());
     };
     let DataType::Integer { kind, scale } = target else {
@@ -370,7 +367,7 @@ fn coerce_integer_literal(expr: &mut LogicalExpr, target: DataType) -> Result<()
     for _ in 0..scale {
         units = units.checked_mul(10).context("scaled literal overflow")?;
     }
-    *expr = LogicalExpr::Literal(match kind {
+    *expr = Expr::Literal(match kind {
         IntegerType::I32 => ScalarValue::I32 {
             units: units.try_into()?,
             scale,
@@ -450,11 +447,9 @@ mod tests {
             panic!("expected scan")
         };
         assert_eq!(assignments.len(), 1);
-        assert!(
-            matches!(assignments[0].expr, LogicalExpr::Column {id, ..} if id == columns[0].output.id)
-        );
+        assert!(matches!(assignments[0].expr, Expr::Column {id, ..} if id == columns[0].output.id));
         assert_eq!(predicate.data_type(), DataType::Boolean);
-        let LogicalExpr::Binary {
+        let Expr::Binary {
             left,
             op: BinaryOp::GreaterThan,
             right,
@@ -463,10 +458,10 @@ mod tests {
         else {
             panic!("expected comparison")
         };
-        assert!(matches!(**left, LogicalExpr::Column {id, ..} if id == columns[1].output.id));
+        assert!(matches!(**left, Expr::Column {id, ..} if id == columns[1].output.id));
         assert!(matches!(
             **right,
-            LogicalExpr::Literal(ScalarValue::I32 {
+            Expr::Literal(ScalarValue::I32 {
                 units: 10000,
                 scale: 2
             })
@@ -511,7 +506,7 @@ mod tests {
                     id: binder.try_allocate_column_id().unwrap(),
                     field_ref: Arc::clone(&field.field_ref),
                 },
-                expr: LogicalExpr::Column {
+                expr: Expr::Column {
                     id: field.id,
                     data_type: field.field_ref.data_type,
                 },

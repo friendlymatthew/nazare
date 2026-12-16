@@ -1,6 +1,7 @@
 use std::ops::ControlFlow;
 
-use crate::{DataType, ScalarValue, catalog::TableId, storage::FieldRef};
+use super::expr::Expr;
+use crate::{catalog::TableId, storage::FieldRef};
 
 /// this is global at the query level!
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -33,100 +34,11 @@ pub struct ScanColumn {
     pub source_index: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BinaryOp {
-    // arithmetic
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Modulo,
-
-    // comparison
-    Equal,
-    NotEqual,
-    LessThan,
-    LessThanOrEqual,
-    GreaterThan,
-    GreaterThanOrEqual,
-
-    // logical
-    And,
-    Or,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UnaryOp {
-    Not,
-    Negate,
-    IsNull,
-    IsNotNull,
-}
-
-/// a scalar expression over the input's logical columns
-#[derive(Debug, Clone)]
-pub enum LogicalExpr {
-    Column {
-        id: ColumnId,
-        data_type: DataType,
-    },
-    Literal(ScalarValue),
-    Binary {
-        left: Box<LogicalExpr>,
-        op: BinaryOp,
-        right: Box<LogicalExpr>,
-        result_type: DataType,
-    },
-    Unary {
-        op: UnaryOp,
-        expr: Box<LogicalExpr>,
-        result_type: DataType,
-    },
-    Cast {
-        expr: Box<LogicalExpr>,
-        target_type: DataType,
-    },
-}
-
-impl LogicalExpr {
-    pub fn data_type(&self) -> DataType {
-        match self {
-            Self::Column { data_type, .. } => *data_type,
-            Self::Literal(value) => value.data_type(),
-            Self::Binary { result_type, .. } | Self::Unary { result_type, .. } => *result_type,
-            Self::Cast { target_type, .. } => *target_type,
-        }
-    }
-
-    pub fn visit_columns(&self, visitor: &mut impl FnMut(ColumnId)) {
-        match self {
-            Self::Column { id, .. } => visitor(*id),
-            Self::Literal(_) => {}
-            Self::Unary { expr, .. } | Self::Cast { expr, .. } => {
-                expr.visit_columns(visitor);
-            }
-            Self::Binary { left, right, .. } => {
-                left.visit_columns(visitor);
-                right.visit_columns(visitor);
-            }
-        }
-    }
-}
-
-impl From<&LogicalField> for LogicalExpr {
-    fn from(field: &LogicalField) -> Self {
-        Self::Column {
-            id: field.id,
-            data_type: field.field_ref.data_type,
-        }
-    }
-}
-
 /// one projection output and the expression that produces it
 #[derive(Debug, Clone)]
 pub struct Assignment {
     pub output: LogicalField,
-    pub expr: LogicalExpr,
+    pub expr: Expr,
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +49,7 @@ pub enum LogicalPlan {
     },
     Filter {
         input: Box<LogicalPlan>,
-        predicate: LogicalExpr,
+        predicate: Expr,
     },
     Projection {
         input: Box<LogicalPlan>,
