@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use crate::{DataType, ScalarValue, catalog::TableId, storage::FieldRef};
 
 /// this is global at the query level!
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ColumnId(pub(super) u32);
 
 /// a logical field associates a query-specific column identity with its field
@@ -95,6 +95,20 @@ impl LogicalExpr {
             Self::Literal(value) => value.data_type(),
             Self::Binary { result_type, .. } | Self::Unary { result_type, .. } => *result_type,
             Self::Cast { target_type, .. } => *target_type,
+        }
+    }
+
+    pub fn visit_columns(&self, visitor: &mut impl FnMut(ColumnId)) {
+        match self {
+            Self::Column { id, .. } => visitor(*id),
+            Self::Literal(_) => {}
+            Self::Unary { expr, .. } | Self::Cast { expr, .. } => {
+                expr.visit_columns(visitor);
+            }
+            Self::Binary { left, right, .. } => {
+                left.visit_columns(visitor);
+                right.visit_columns(visitor);
+            }
         }
     }
 }
