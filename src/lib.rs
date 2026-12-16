@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod gpu;
 pub mod storage;
 pub mod units;

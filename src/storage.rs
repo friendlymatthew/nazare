@@ -49,6 +49,10 @@ impl Column {
 
     pub fn variable_width(field: Field, offsets: Buffer<u32>, values: Buffer<u8>) -> Result<Self> {
         ensure!(
+            field.data_type == DataType::Utf8,
+            "variable-width storage requires a UTF-8 field"
+        );
+        ensure!(
             offsets.raw().same_device(values.raw()),
             "offsets and values belong to different GPU devices"
         );
@@ -242,7 +246,10 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let table = Table::new([
             Column::new_utf8(&gpu, "name", &["é", "", "air"])?,
-            Column::new_fixed(&gpu, field("day", DataType::Date), &[1i32, 2, 3])?,
+            Column::fixed_width(
+                field("day", DataType::Date),
+                gpu.upload_buffer(&[1i32, 2, 3])?,
+            )?,
         ])?;
         assert_eq!(table.row_count(), 3);
         let names = &table.columns()[0];
@@ -300,11 +307,11 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GPU"]
-    fn fixed_upload_checks_types_even_for_empty_slices() -> Result<()> {
+    fn fixed_width_checks_types_even_for_empty_buffers() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let day = || field("day", DataType::Date);
-        assert!(Column::new_fixed::<u32>(&gpu, day(), &[]).is_err());
-        let empty = Column::new_fixed::<i32>(&gpu, day(), &[])?;
+        assert!(Column::fixed_width(day(), gpu.upload_buffer::<u32>(&[])?).is_err());
+        let empty = Column::fixed_width(day(), gpu.upload_buffer::<i32>(&[])?)?;
         assert_eq!(empty.row_count(), 0);
         assert!(empty.values().is_empty());
         Ok(())
@@ -321,7 +328,7 @@ mod tests {
                 field("id", DataType::integer(IntegerType::U64, 0)),
                 gpu.upload_buffer(&[1u64, 2])?,
             )?,
-            Column::new_fixed(&gpu, field("price", price), &[125i32, 250])?,
+            Column::fixed_width(field("price", price), gpu.upload_buffer(&[125i32, 250])?)?,
         ])?;
         assert_eq!(table.row_count(), 2);
         assert_eq!(table.index_of("price"), Some(1));
