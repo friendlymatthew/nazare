@@ -11,6 +11,7 @@ mod tests {
 
         assert_eq!(400 * MB, 100_000_000 * size_of::<u32>() as u64);
         assert_eq!(GB, 1_000_000_000);
+
         assert_eq!(MIB, 1_048_576);
         assert_eq!(GIB, 1_073_741_824);
     }

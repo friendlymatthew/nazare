@@ -1,4 +1,6 @@
 pub mod catalog;
+pub mod compiler;
+pub mod execution;
 pub mod gpu;
 pub mod query;
 pub mod storage;

@@ -67,13 +67,16 @@ mod tests {
             next_id: u64::from(u32::MAX),
             ..Catalog::default()
         };
+
         let last = catalog.register("last", table()?)?;
         assert_eq!(last, TableId(u32::MAX));
         assert!(catalog.register("overflow", table()?).is_err());
+
         assert!(catalog.resolve("overflow").is_none());
         assert_eq!(catalog.resolve("last"), Some(last));
         assert!(catalog.table_by_id(last).is_some());
         assert_eq!(catalog.tables.len(), 1);
+
         Ok(())
     }
 
@@ -87,6 +90,7 @@ mod tests {
         assert!(catalog.register("", table(&[])?).is_err());
         let orders = catalog.register("orders", table(&["a"])?)?;
         let customers = catalog.register("customers", table(&[])?)?;
+
         assert!(catalog.register("orders", table(&[])?).is_err());
         assert_eq!(catalog.resolve("orders"), Some(orders));
         assert_eq!(catalog.table_by_name("orders").unwrap().row_count(), 1);
@@ -94,13 +98,16 @@ mod tests {
         assert_eq!(catalog.remove("orders").unwrap().row_count(), 1);
         assert!(catalog.resolve("orders").is_none());
         assert!(catalog.remove("orders").is_none());
+
         let replacement = catalog.register("orders", table(&["b", "c"])?)?;
         assert_ne!(replacement, orders);
         assert!(catalog.table_by_id(orders).is_none());
         assert_eq!(catalog.resolve("orders"), Some(replacement));
         assert_eq!(catalog.table_by_id(replacement).unwrap().row_count(), 2);
+
         assert_eq!(catalog.resolve("customers"), Some(customers));
         assert_eq!(catalog.table_by_id(customers).unwrap().row_count(), 0);
+
         Ok(())
     }
 }

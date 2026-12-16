@@ -401,6 +401,7 @@ mod tests {
     #[test]
     fn unsupported_clauses_fail_before_table_lookup() {
         let catalog = Catalog::default();
+
         for sql in [
             "select distinct x from t",
             "select x from t group by x",
@@ -424,6 +425,7 @@ mod tests {
             name: "price".into(),
             data_type: DataType::integer(IntegerType::I32, 2),
         };
+
         catalog.register(
             "orders",
             Table::new([
@@ -431,8 +433,10 @@ mod tests {
                 Column::upload_fixed(&gpu, price, &[12000i32])?,
             ])?,
         )?;
+
         let bind = |sql| Binder::new(&catalog).try_bind(&parse(sql));
         let plan = bind("select name from orders where price > 100")?;
+
         let LogicalPlan::Projection { input, assignments } = &plan else {
             panic!("expected projection")
         };
@@ -446,9 +450,11 @@ mod tests {
         let LogicalPlan::Scan { columns, .. } = scan.as_ref() else {
             panic!("expected scan")
         };
+
         assert_eq!(assignments.len(), 1);
         assert!(matches!(assignments[0].expr, Expr::Column {id, ..} if id == columns[0].output.id));
         assert_eq!(predicate.data_type(), DataType::Boolean);
+
         let Expr::Binary {
             left,
             op: BinaryOp::GreaterThan,
@@ -466,6 +472,7 @@ mod tests {
                 scale: 2
             })
         ));
+
         let mut fields = Vec::new();
         let result = input.visit_outputs(&mut |field| {
             fields.push(field.id);
@@ -484,6 +491,7 @@ mod tests {
         ] {
             assert!(bind(sql).is_err(), "{sql}");
         }
+
         Ok(())
     }
 
@@ -497,8 +505,10 @@ mod tests {
             Column::upload_utf8(&gpu, "country", &[])?,
         ])?;
         catalog.register("places", table)?;
+
         let mut binder = Binder::new(&catalog);
         let scan = binder.try_bind_scan("places")?;
+
         let mut assignments = Vec::new();
         let result = scan.visit_outputs(&mut |field| {
             assignments.push(Assignment {
@@ -513,21 +523,26 @@ mod tests {
             });
             ControlFlow::<()>::Continue(())
         });
+
         assert!(result.is_continue());
         assert_eq!(assignments.len(), 2);
         assert_eq!(assignments[0].output.field_ref.name, "city");
+
         assignments.reverse();
         let plan = LogicalPlan::Projection {
             input: Box::new(scan),
             assignments,
         };
+
         let mut visits = 0;
         let first = plan.visit_outputs(&mut |field| {
             visits += 1;
             ControlFlow::Break(field)
         });
+
         assert_eq!(visits, 1);
         assert_eq!(first.break_value().unwrap().field_ref.name, "country");
+
         Ok(())
     }
 }

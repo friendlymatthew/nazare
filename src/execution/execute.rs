@@ -1,0 +1,568 @@
+use super::resources::Resources;
+use super::result::{QueryResult, byte_counts, decode_rows, output_ranges};
+use crate::{
+    compiler::{CompiledPlan, OutputLayout, RowCount},
+    gpu::{self, GpuContext, Kernel, Readback},
+};
+use anyhow::{Context, Result};
+
+pub struct PreparedQuery<'a> {
+    gpu: &'a GpuContext,
+    kernels: Vec<Kernel>,
+    resources: Resources<'a>,
+    output: OutputLayout,
+    // known results read data immediately, filtered results read counts first
+    first_read: Option<Readback>,
+    cached: Option<CachedReadback>,
+}
+
+impl<'a> PreparedQuery<'a> {
+    pub fn new(gpu: &'a GpuContext, plan: CompiledPlan) -> Result<Self> {
+        let resources = Resources::allocate(gpu, &plan)?;
+        let buffers = &resources.buffers;
+
+        let mut kernels = Vec::with_capacity(plan.dispatches.len());
+        for dispatch in plan.dispatches {
+            // lifetime analysis already checked the binding indices
+            let mut bindings = Vec::with_capacity(dispatch.bindings.len() + 1);
+            bindings.extend(dispatch.bindings.iter().map(|id| &buffers[id.0]));
+
+            let params;
+            if !dispatch.parameters.is_empty() {
+                params = gpu.upload_buffer(&dispatch.parameters)?;
+                bindings.push(params.raw());
+            }
+
+            kernels.push(Kernel::new(
+                gpu,
+                dispatch.source,
+                &bindings,
+                dispatch.workgroups,
+            )?);
+        }
+
+        let first_read = match plan.output.row_count {
+            RowCount::Known(0) => None,
+            RowCount::Known(rows) => {
+                let ranges = output_ranges(&plan.output, rows, |_| None);
+                Some(Readback::new(gpu, buffers, ranges)?)
+            }
+            RowCount::Computed(id) => {
+                let sizes = std::iter::once(id.0).chain(byte_counts(&plan.output));
+                Some(Readback::new(gpu, buffers, sizes.map(|id| (id, Some(4))))?)
+            }
+        };
+
+        Ok(Self {
+            gpu,
+            kernels,
+            resources,
+            output: plan.output,
+            first_read,
+            cached: None,
+        })
+    }
+
+    pub fn execute(&mut self) -> Result<QueryResult> {
+        let gpu = self.gpu;
+        let output = &self.output;
+        let Some(first) = &self.first_read else {
+            return decode_rows(output, 0, |_| &[]);
+        };
+
+        let submission = gpu::submit(gpu, &self.kernels, &self.resources.clear, first);
+        let (rows, data, submission) = match output.row_count {
+            RowCount::Known(rows) => (rows, first, submission),
+            RowCount::Computed(id) => {
+                let cached = &mut self.cached;
+                let rows = first.map(gpu, submission, |metadata| {
+                    let rows = first.words(metadata, id.0)[0] as usize;
+
+                    if rows > 0 && cached.as_ref().is_none_or(|old| old.counts != metadata) {
+                        let sizes = |id| Some(u64::from(first.words(metadata, id)[0]));
+                        let ranges = output_ranges(output, rows, sizes);
+                        let data = Readback::new(gpu, &self.resources.buffers, ranges)?;
+                        *cached = Some(CachedReadback {
+                            counts: metadata.to_vec(),
+                            data,
+                        });
+                    }
+
+                    Ok(rows)
+                })?;
+
+                if rows == 0 {
+                    return decode_rows(output, 0, |_| &[]);
+                }
+
+                let data = &cached.as_ref().context("missing result readback")?.data;
+                (rows, data, gpu::submit(gpu, &[], &[], data))
+            }
+        };
+
+        data.map(gpu, submission, |words| {
+            let slices = data.slices(words);
+            decode_rows(output, rows, |id| slices[id.0])
+        })
+    }
+}
+
+struct CachedReadback {
+    counts: Vec<u32>,
+    data: Readback,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DataType, IntegerType, ScalarValue,
+        storage::{Column, Field, Table},
+    };
+    use crate::{catalog::Catalog, execution::prepare};
+
+    fn field(name: &str, scale: u8) -> Field {
+        Field {
+            name: name.into(),
+            data_type: DataType::integer(IntegerType::I32, scale),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn clears_only_scratch_that_requires_initialization() -> Result<()> {
+        use crate::compiler::{
+            BufferId, BufferLayout, CompiledColumn, Dispatch, Initialization, OutputColumn,
+            Resource,
+        };
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let plan = CompiledPlan {
+            resources: vec![
+                Resource::Scratch {
+                    byte_len: 4,
+                    initialization: Initialization::Zeroed,
+                },
+                Resource::Scratch {
+                    byte_len: 4,
+                    initialization: Initialization::Uninitialized,
+                },
+            ],
+            dispatches: vec![Dispatch {
+                source: "
+                    @group(0) @binding(0) var<storage, read_write> counter: array<u32>;
+                    @group(0) @binding(1) var<storage, read_write> result: array<u32>;
+                    @compute @workgroup_size(1)
+                    fn main() {
+                        counter[0] += 1u;
+                        result[0] = counter[0];
+                    }
+                "
+                .into(),
+                bindings: vec![BufferId(0), BufferId(1)],
+                parameters: vec![],
+                workgroups: 1,
+            }],
+            output: OutputLayout {
+                columns: vec![OutputColumn {
+                    field: field("count", 0).into(),
+                    value: CompiledColumn {
+                        layout: BufferLayout::Words {
+                            values: BufferId(1),
+                            bits: 32,
+                        },
+                        dictionary: None,
+                    },
+                }],
+                row_count: RowCount::Known(1),
+            },
+        };
+
+        let mut query = PreparedQuery::new(&gpu, plan)?;
+        assert_eq!(query.resources.clear.len(), 1);
+
+        for _ in 0..2 {
+            assert_eq!(query.execute()?.rows, [[ScalarValue::from(1i32)]]);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn filtered_prices_preserve_scale_order_and_bitmap_tails() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let prices: Vec<i32> = (0..515).map(|i| i * 127 - 200).collect();
+        let quantities: Vec<u32> = (0..515).map(|i| i % 16).collect();
+
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, field("price", 2), &prices)?,
+                Column::upload_packed(&gpu, field("quantity", 0), &quantities)?,
+            ])?,
+        )?;
+
+        for threshold in [10, 15, 0] {
+            let sql = format!("select price as cost from orders where quantity > {threshold}");
+            let mut query = prepare(&gpu, &catalog, &sql)?;
+            assert_eq!(query.kernels.len(), 3);
+
+            let expected: Vec<_> = prices
+                .iter()
+                .zip(&quantities)
+                .filter(|&(_, &quantity)| quantity > threshold)
+                .map(|(&units, _)| vec![ScalarValue::I32 { units, scale: 2 }])
+                .collect();
+
+            for _ in 0..2 {
+                let result = query.execute()?;
+                assert_eq!(result.fields[0].name, "cost");
+                assert_eq!(result.rows, expected);
+
+                let counts = query.first_read.as_ref().unwrap();
+                let cached = &query.cached;
+                assert_eq!(counts.size(), 4);
+                assert_eq!(
+                    cached.as_ref().map_or(0, |cache| cache.data.size()),
+                    expected.len() as u64 * 4
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn signed_predicate_and_reused_output_buffers() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, field("price", 2), &[-20i32, 0, 100, 101, 200])?,
+                Column::upload_packed(&gpu, field("quantity", 0), &[1, 2, 3, 4, 5])?,
+                Column::upload_utf8(&gpu, "item", &["a", "b", "c", "é", "e"])?,
+                Column::upload_dictionary(&gpu, "kind", &["x", "x", "x", "y", "y"])?,
+            ])?,
+        )?;
+
+        let mut query = prepare(
+            &gpu,
+            &catalog,
+            "select quantity, item, kind, price from orders where price > 1 and not (quantity = 5)",
+        )?;
+
+        let mut direct = prepare(&gpu, &catalog, "select quantity from orders")?;
+        assert!(direct.kernels.is_empty());
+        assert_eq!(
+            direct.execute()?.rows,
+            (1..=5i32)
+                .map(|n| vec![ScalarValue::from(n)])
+                .collect::<Vec<_>>()
+        );
+        drop(catalog);
+
+        assert_eq!(
+            query.execute()?.rows,
+            vec![vec![
+                ScalarValue::from(4i32),
+                ScalarValue::from("é"),
+                ScalarValue::from("y"),
+                ScalarValue::I32 {
+                    units: 101,
+                    scale: 2
+                }
+            ]]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn empty_input_and_direct_scans_skip_dispatch() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        catalog.register(
+            "orders",
+            Table::new([Column::upload_fixed(
+                &gpu,
+                field("price", 0),
+                &[] as &[i32],
+            )?])?,
+        )?;
+
+        for sql in [
+            "select price from orders",
+            "select price from orders where price > 1",
+        ] {
+            let mut query = prepare(&gpu, &catalog, sql)?;
+            assert!(query.kernels.is_empty());
+            assert!(query.execute()?.rows.is_empty());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn compact_mixed_columns_across_scan_levels() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let flags: Vec<u32> = (0..65_793).map(|i| i % 7).collect();
+        let numbers: Vec<i64> = (0..65_793).map(|i| (i << 33) - 13).collect();
+        let tags: Vec<_> = (0..65_793)
+            .map(|i| ["", "é", "東京", "abcd"][i % 4])
+            .collect();
+
+        let wide = Field {
+            name: "num".into(),
+            data_type: DataType::integer(IntegerType::I64, 0),
+        };
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, wide, &numbers)?,
+                Column::upload_packed(&gpu, field("flag", 0), &flags)?,
+                Column::upload_utf8(&gpu, "title", &tags)?,
+                Column::upload_dictionary(&gpu, "kind", &tags)?,
+            ])?,
+        )?;
+
+        let mut query = prepare(
+            &gpu,
+            &catalog,
+            "select num, flag, title, title as copy, kind from orders where flag < 2",
+        )?;
+
+        let selected: Vec<_> = (0..flags.len()).filter(|&i| flags[i] < 2).collect();
+        let n = selected.len() as u64;
+        let bytes: u64 = selected.iter().map(|&i| tags[i].len() as u64).sum();
+
+        for _ in 0..2 {
+            let result = query.execute()?;
+            assert_eq!(result.rows.len(), selected.len());
+            for (row, &i) in result.rows.iter().zip(&selected) {
+                let tag = ScalarValue::from(tags[i]);
+                assert_eq!(
+                    *row,
+                    [
+                        ScalarValue::from(numbers[i]),
+                        ScalarValue::from(flags[i] as i32),
+                        tag.clone(),
+                        tag.clone(),
+                        tag
+                    ]
+                );
+            }
+
+            let counts = query.first_read.as_ref().unwrap();
+            let data = &query.cached.as_ref().unwrap().data;
+            assert_eq!(counts.size(), 8);
+            assert_eq!(
+                data.size(),
+                8 * n
+                    + 4 * n.div_ceil(8)
+                    + 4 * (n + 1)
+                    + bytes.next_multiple_of(4)
+                    + 4 * n.div_ceil(16)
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn shared_offsets_do_not_merge_distinct_text_columns() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let offsets = gpu.upload_buffer(&[0u32, 1, 3])?;
+        let text = |name: &str, bytes: &[u8]| {
+            Column::variable_width(
+                Field {
+                    name: name.into(),
+                    data_type: DataType::Utf8,
+                },
+                offsets.clone(),
+                gpu.upload_buffer(bytes)?,
+            )
+        };
+
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, field("flag", 0), &[0i32, 1])?,
+                text("a", b"abc")?,
+                text("b", b"xyz")?,
+            ])?,
+        )?;
+
+        let mut query = prepare(
+            &gpu,
+            &catalog,
+            "select a, b, a as copy from orders where flag = 1",
+        )?;
+
+        assert_eq!(
+            query.execute()?.rows,
+            [[
+                ScalarValue::from("bc"),
+                ScalarValue::from("yz"),
+                ScalarValue::from("bc")
+            ]]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn compact_only_empty_strings() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, field("flag", 0), &[0i32, 1, 0])?,
+                Column::upload_utf8(&gpu, "title", &["", "abc", ""])?,
+            ])?,
+        )?;
+
+        let mut query = prepare(&gpu, &catalog, "select title from orders where flag = 0")?;
+        assert_eq!(query.execute()?.rows, vec![vec![ScalarValue::from("")]; 2]);
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn compact_past_dispatch_limit_resets_workgroup_flags() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let mut flags = vec![0u32; 65_535 * 256 + 3];
+        flags[7] = 1;
+        *flags.last_mut().unwrap() = 2;
+
+        catalog.register(
+            "orders",
+            Table::new([Column::upload_packed(&gpu, field("flag", 0), &flags)?])?,
+        )?;
+
+        let mut query = prepare(&gpu, &catalog, "select flag from orders where flag > 0")?;
+        assert_eq!(
+            query.execute()?.rows,
+            [[ScalarValue::from(1i32)], [ScalarValue::from(2i32)]]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn fused_outputs_share_rows_across_all_strategies() -> Result<()> {
+        use crate::{
+            compiler::compile,
+            query::{
+                binder::Binder,
+                optimizer::optimizer,
+                physical::{Compaction, PhysicalPlanner},
+            },
+        };
+        use sqlparser::{dialect::GenericDialect, parser::Parser};
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let ids: Vec<i32> = (0..1027).collect();
+        let wide: Vec<_> = ids.iter().map(|&i| (i64::from(i) << 33) - 1).collect();
+        let tags: Vec<_> = ids
+            .iter()
+            .map(|&i| ["x", "é", "y"][i as usize % 3])
+            .collect();
+
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, field("id", 0), &ids)?,
+                Column::upload_fixed(
+                    &gpu,
+                    Field {
+                        name: "num".into(),
+                        data_type: DataType::integer(IntegerType::I64, 0),
+                    },
+                    &wide,
+                )?,
+                Column::upload_dictionary(&gpu, "tag", &tags)?,
+            ])?,
+        )?;
+
+        for mode in [
+            Compaction::Stable,
+            Compaction::GlobalAtomic,
+            Compaction::WorkgroupAtomic,
+        ] {
+            for cutoff in [0, 513, 1027] {
+                let sql = format!("select id,num,tag,id as copy from orders where id < {cutoff}");
+                let stmt = Parser::parse_sql(&GenericDialect, &sql)?.remove(0);
+                let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
+                let plan = PhysicalPlanner::new(&catalog)
+                    .with_compaction(mode)
+                    .plan(&logical)?;
+                let mut query = PreparedQuery::new(&gpu, compile(&plan, gpu.limits())?)?;
+
+                if mode != Compaction::Stable {
+                    assert_eq!(query.kernels.len(), 1);
+                } else {
+                    assert!(query.kernels.len() <= 4);
+                }
+
+                for _ in 0..2 {
+                    let mut rows = query.execute()?.rows;
+                    if mode != Compaction::Stable {
+                        rows.sort_unstable_by_key(|row| match row[0] {
+                            ScalarValue::I32 { units, .. } => units,
+                            _ => panic!(),
+                        });
+                    }
+
+                    assert_eq!(rows.len(), cutoff);
+                    for (i, row) in rows.iter().enumerate() {
+                        let id = ScalarValue::from(ids[i]);
+                        assert_eq!(
+                            *row,
+                            [
+                                id.clone(),
+                                ScalarValue::from(wide[i]),
+                                ScalarValue::from(tags[i]),
+                                id
+                            ]
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn wide_scatter_splits_at_binding_limit() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let cols = (0..15)
+            .map(|i| Column::upload_fixed(&gpu, field(&format!("v{i}"), 0), &[i, i + 10]))
+            .collect::<Result<Vec<_>>>()?;
+        catalog.register("orders", Table::new(cols)?)?;
+
+        let mut query = prepare(&gpu, &catalog, "select * from orders where v0 > 0")?;
+        assert!(query.kernels.len() >= 5);
+        assert_eq!(
+            query.execute()?.rows,
+            vec![(10..25).map(ScalarValue::from).collect::<Vec<_>>()]
+        );
+
+        Ok(())
+    }
+}

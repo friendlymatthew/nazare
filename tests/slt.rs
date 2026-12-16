@@ -27,6 +27,7 @@ impl DB for Connection<'_> {
 fn slt() -> Result<()> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let mut db = Database::new(&gpu)?;
+
     let fields = [("g", DataType::U32), ("id", DataType::U32)];
     let mut events = Table::new(fields)?;
     // both (1, 5) and (2, null) repeat across batches
@@ -42,6 +43,7 @@ fn slt() -> Result<()> {
         let batch = pollster::block_on(Table::from_jsonl(&gpu, data.as_bytes(), fields))?;
         events.push(batch.batches()[0].clone())?;
     }
+
     db.register_table("events", events)?;
 
     let mut runner = Runner::new(|| async { Ok(Connection(&db)) });
@@ -60,5 +62,6 @@ fn slt() -> Result<()> {
         println!("running {}", path.display());
         runner.run_file(path)?;
     }
+
     Ok(())
 }

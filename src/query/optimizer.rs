@@ -146,6 +146,7 @@ mod tests {
         for id in [63, 64, 0, 64, 192] {
             required.insert(ColumnId(id));
         }
+
         for id in 0..=256 {
             assert_eq!(
                 required.contains(ColumnId(id)),
@@ -166,10 +167,12 @@ mod tests {
                 Column::upload_utf8(&gpu, "country", &["France"])?,
             ])?,
         )?;
+
         let bind = |sql| {
             let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
             Binder::new(&catalog).try_bind(&statement)
         };
+
         for (sql, sources) in [
             ("select * from places", &[0, 1][..]),
             ("select country as name from places", &[1][..]),
@@ -184,6 +187,7 @@ mod tests {
                 outputs.push((field.id, field.field_ref.clone()));
                 ControlFlow::<()>::Continue(())
             });
+
             let LogicalPlan::Scan { table: id, columns } = optimizer(plan) else {
                 panic!("expected scan for {sql}");
             };
@@ -195,16 +199,19 @@ mod tests {
                     .map(|c| c.source_index)
                     .eq(sources.iter().copied())
             );
+
             for (column, (id, field)) in columns.iter().zip(outputs) {
                 assert_eq!(column.output.id, id);
                 assert!(std::sync::Arc::ptr_eq(&column.output.field_ref, &field));
             }
         }
+
         let computed = bind("select city, country = 'France' as local from places")?;
         assert!(matches!(
             optimizer(computed),
             LogicalPlan::Projection { .. }
         ));
+
         Ok(())
     }
 
@@ -221,24 +228,29 @@ mod tests {
                 Column::upload_utf8(&gpu, "country", &["France"])?,
             ])?,
         )?;
+
         let sql = "select city, city as name from places where country = 'France'";
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         let plan = Binder::new(&catalog).try_bind(&statement)?;
+
         let LogicalPlan::Projection { input, assignments } = optimizer(plan) else {
             panic!("expected projection");
         };
         assert_eq!(assignments.len(), 2);
+
         let LogicalPlan::Filter { input, .. } = *input else {
             panic!("expected filter");
         };
         let LogicalPlan::Scan { columns, .. } = *input else {
             panic!("expected scan");
         };
+
         assert_eq!(columns.len(), 2);
         for (column, index) in columns.iter().zip([1, 2]) {
             assert_eq!(column.source_index, index);
             assert_eq!(column.output.id, ColumnId(index as u32));
         }
+
         Ok(())
     }
 }

@@ -132,6 +132,7 @@ mod tests {
     #[test]
     fn native_values_convert_to_matching_variants() {
         assert_eq!(ScalarValue::from(true), ScalarValue::Boolean(true));
+
         let text = String::from("café");
         assert_eq!(
             ScalarValue::from(text.as_str()),

@@ -391,12 +391,14 @@ mod tests {
                 .iter()
                 .map(|&code| dictionary.values()[code as usize].as_str())
                 .collect();
+
             assert_eq!(decoded, values);
             assert_eq!(
                 codes.iter().copied().max().map(|code| code as usize),
                 dictionary.values().len().checked_sub(1)
             );
         }
+
         Ok(())
     }
 
@@ -418,18 +420,21 @@ mod tests {
         ] {
             let width = PackedBuffer::width_for(max);
             assert_eq!(width, bits);
+
             let count = 32 / bits as usize;
             let mut values = vec![max; count + 1];
             values[0] = 0;
             let words = PackedBuffer::pack(&values, width);
             assert_eq!(words.len(), 2);
             assert_eq!(words[1], max);
+
             for (i, &value) in values.iter().enumerate() {
                 let shift = (i % count) as u32 * bits;
                 let mask = u32::MAX >> (32 - bits);
                 assert_eq!((words[i / count] >> shift) & mask, value);
             }
         }
+
         assert_eq!(
             PackedBuffer::pack(&[1, 5, 2, 10, 7, 3, 6, 4], 4),
             [0x4637a251]
@@ -449,20 +454,24 @@ mod tests {
         };
         assert_eq!(buffer.width(), 4);
         assert_eq!(buffer.words().len(), 1);
+
         let flags = Column::upload_dictionary(&gpu, "flags", &["N", "A", "N", "", "A"])?;
         let ColumnStorage::Dictionary { codes, dictionary } = flags.storage() else {
             panic!("expected dictionary")
         };
         assert_eq!(dictionary.values(), ["N", "A", ""]);
         assert_eq!(codes.width(), 2);
+
         let shared = Column::upload_codes(&gpu, "shared", &[1, 0, 2, 1, 2], dictionary.clone())?;
         assert!(
             matches!(shared.storage(), ColumnStorage::Dictionary {dictionary: other,..} if Arc::ptr_eq(dictionary,other))
         );
+
         let plain = Column::upload_utf8(&gpu, "plain", &["a"; 5])?;
         let fixed = Column::upload_fixed(&gpu, field("fixed", ty), &[0i32; 5])?;
         let table = Table::new([price, flags, shared, plain, fixed])?;
         assert_eq!(table.row_count(), 5);
+
         Ok(())
     }
 
@@ -470,17 +479,21 @@ mod tests {
     #[ignore = "requires a gpu"]
     fn packed_storage_checks_domains_and_empty_columns() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
+
         assert!(Dictionary::new(vec!["a".into(), "a".into()]).is_err());
         let dictionary = Arc::new(Dictionary::new(vec!["é".into()])?);
         assert!(Column::upload_codes(&gpu, "s", &[0, 1], dictionary).is_err());
+
         assert!(Column::upload_packed(&gpu, field("flag", DataType::Boolean), &[2]).is_err());
         assert!(Column::upload_packed(&gpu, field("date", DataType::Date), &[u32::MAX]).is_err());
         assert!(Column::upload_packed(&gpu, field("text", DataType::Utf8), &[]).is_err());
+
         let empty = Table::new([
             Column::upload_dictionary(&gpu, "s", &[])?,
             Column::upload_packed(&gpu, field("date", DataType::Date), &[])?,
         ])?;
         assert_eq!(empty.row_count(), 0);
+
         Ok(())
     }
 
@@ -489,8 +502,10 @@ mod tests {
         let (offsets, bytes) = encode_utf8(&["", "é", "🌊", "", "a\0"])?;
         assert_eq!(offsets, [0, 0, 2, 6, 6, 8]);
         assert_eq!(bytes, "é🌊a\0".as_bytes());
+
         assert_eq!(encode_utf8(&[])?, (vec![0], vec![]));
         assert_eq!(encode_utf8(&["", ""])?, (vec![0, 0, 0], vec![]));
+
         Ok(())
     }
 
@@ -498,6 +513,7 @@ mod tests {
     fn rejects_utf8_offset_overflow_before_copying() {
         let text = "x".repeat(65536);
         let rows = vec![text.as_str(); 65536];
+
         assert!(encode_utf8(&rows).is_err());
     }
 
@@ -512,7 +528,9 @@ mod tests {
                 gpu.upload_buffer(&[1i32, 2, 3])?,
             )?,
         ])?;
+
         assert_eq!(table.row_count(), 3);
+
         let names = &table.columns()[0];
         assert_eq!(names.field().data_type, DataType::Utf8);
         let ColumnStorage::VariableWidth { offsets, values } = names.storage() else {
@@ -520,18 +538,22 @@ mod tests {
         };
         assert_eq!(offsets.len(), 4);
         assert_eq!(values.len(), 5);
+
         assert!(matches!(
             table.columns()[1].storage(),
             ColumnStorage::FixedWidth(_)
         ));
+
         let blanks = Column::upload_utf8(&gpu, "blanks", &["", ""])?;
         assert!(blanks.storage.buffer().is_empty());
         assert_eq!(blanks.row_count(), 2);
+
         let empty = Column::upload_utf8(&gpu, "empty", &[])?;
         assert!(
             matches!(empty.storage(), ColumnStorage::VariableWidth { offsets, .. } if offsets.len() == 1)
         );
         assert!(Table::new([blanks, empty]).is_err());
+
         Ok(())
     }
 
@@ -542,12 +564,14 @@ mod tests {
         let utf8 = || field("name", DataType::Utf8);
         let offsets = gpu.upload_buffer(&[0u32])?;
         let empty = gpu.allocate_buffer::<u8>(0)?;
+
         assert!(
             Column::variable_width(field("day", DataType::Date), offsets.clone(), empty.clone())
                 .is_err()
         );
         assert!(Column::variable_width(utf8(), gpu.allocate_buffer(0)?, empty).is_err());
         assert!(Column::variable_width(utf8(), offsets, gpu.upload_buffer(b"x")?).is_err());
+
         Ok(())
     }
 
@@ -557,6 +581,7 @@ mod tests {
         assert!(validate_fixed_width::<u32>(DataType::Boolean).is_ok());
         assert!(validate_fixed_width::<i64>(DataType::Timestamp).is_ok());
         assert!(validate_fixed_width::<u64>(DataType::integer(IntegerType::U64, 2)).is_ok());
+
         assert!(validate_fixed_width::<u32>(DataType::Date).is_err());
         assert!(validate_fixed_width::<u8>(DataType::Utf8).is_err());
     }
@@ -572,9 +597,11 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let day = || field("day", DataType::Date);
         assert!(Column::fixed_width(day(), gpu.upload_buffer::<u32>(&[])?).is_err());
+
         let empty = Column::fixed_width(day(), gpu.upload_buffer::<i32>(&[])?)?;
         assert_eq!(empty.row_count(), 0);
         assert!(empty.storage.buffer().is_empty());
+
         Ok(())
     }
 
@@ -584,6 +611,7 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let price = DataType::integer(IntegerType::I32, 2);
         assert!(Column::upload_fixed(&gpu, field("price", price), &[1u32]).is_err());
+
         let table = Table::new([
             Column::fixed_width(
                 field("id", DataType::integer(IntegerType::U64, 0)),
@@ -591,15 +619,18 @@ mod tests {
             )?,
             Column::upload_fixed(&gpu, field("price", price), &[125i32, 250])?,
         ])?;
+
         assert_eq!(table.row_count(), 2);
         assert_eq!(table.index_of("price"), Some(1));
         assert!(table.fields().map(|f| f.name.as_str()).eq(["id", "price"]));
+
         let columns = table.columns();
         assert_eq!(columns.len(), 2);
         assert_eq!(columns[1].field().data_type, price);
         assert_eq!(columns[0].storage.buffer().byte_len(), 16);
         assert_eq!(columns[1].storage.buffer().byte_len(), 8);
         assert!(table.index_of("missing").is_none());
+
         Ok(())
     }
 
@@ -608,6 +639,7 @@ mod tests {
     fn validates_columns_even_for_empty_tables() -> Result<()> {
         let a = pollster::block_on(GpuContext::try_new())?;
         let b = pollster::block_on(GpuContext::try_new())?;
+
         assert!(
             Column::variable_width(
                 field("name", DataType::Utf8),
@@ -616,18 +648,21 @@ mod tests {
             )
             .is_err()
         );
+
         let date = |gpu: &GpuContext, name: &str, len| {
             Column::fixed_width(
                 field(name, DataType::Date),
                 gpu.allocate_buffer::<i32>(len)?,
             )
         };
+
         assert_eq!(Table::new([date(&a, "x", 0)?])?.row_count(), 0);
         assert!(Table::new([date(&a, "", 0)?]).is_err());
         assert!(Table::new([date(&a, "x", 0)?, date(&a, "x", 0)?]).is_err());
         assert!(Table::new([date(&a, "x", 0)?, date(&a, "y", 1)?]).is_err());
         assert!(Table::new([date(&a, "x", 0)?, date(&b, "y", 0)?]).is_err());
         assert!(Table::new([date(&a, "x", 0)?, Column::upload_utf8(&b, "y", &[])?]).is_err());
+
         Ok(())
     }
 }

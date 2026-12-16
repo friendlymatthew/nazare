@@ -26,4 +26,22 @@ impl DataType {
     pub const fn integer(kind: IntegerType, scale: u8) -> Self {
         Self::Integer { kind, scale }
     }
+
+    /// bytes per uncompressed fixed-width value
+    pub const fn fixed_width_bytes(self) -> Option<u32> {
+        match self {
+            Self::Timestamp
+            | Self::Integer {
+                kind: IntegerType::I64 | IntegerType::U64,
+                ..
+            } => Some(8),
+            Self::Boolean
+            | Self::Date
+            | Self::Integer {
+                kind: IntegerType::I32 | IntegerType::U32,
+                ..
+            } => Some(4),
+            Self::Utf8 => None,
+        }
+    }
 }

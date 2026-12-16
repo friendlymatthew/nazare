@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::{
     catalog::{Catalog, TableId},
@@ -14,42 +12,13 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PipelineId(pub usize);
 
-/// We represent the physical plan as a DAG
-///
-/// i'll note: for simple queries, we don't really need a graph.
-/// a single pipeline is probably chill
+/// pipelines form a dependency graph through intermediate inputs
 #[derive(Debug)]
 pub struct PhysicalPlan<'a> {
     pub pipelines: Vec<Pipeline<'a>>,
 }
 
-/// A pipeline is a sequence of operations that can process data together without
-/// having to materialize a complete intermediate relation between each op
-///
-/// For example:
-///     select price * quantity
-///     from orders
-///     where quantity > 10
-///
-/// we could do this by:
-///     1. reading the columns from orders
-///     2. filtering rows where quantity > 10
-///     3. compute price * quantity
-///     4. write the results
-///
-/// we can do all 4 of these ops in a single GPU kernel
-///
-/// ```text
-///     input
-///         scan(orders)
-///
-///     operators
-///         filter(quantity > 10)
-///         project(price * quantity)
-///
-///     output
-///         materialize
-/// ```
+/// operations that share one input stream without materializing intermediate rows
 #[derive(Debug)]
 pub struct Pipeline<'a> {
     pub input: Input<'a>,
@@ -57,11 +26,6 @@ pub struct Pipeline<'a> {
     pub output: Output<'a>,
 }
 
-/// An input answers where a pipeline gets its data
-///
-/// The input is responsible for establishing the initial stream of rows
-/// Either we can read directly from table columns or we might read
-/// intermediate results produced by another pipeline
 #[derive(Debug)]
 pub enum Input<'a> {
     Scan {
@@ -79,8 +43,6 @@ pub struct PhysicalColumn<'a> {
     pub column: &'a Column,
 }
 
-/// The intermediate steps that transform rows as they flow from a pipeline's
-/// input to its output
 #[derive(Debug)]
 pub enum Operator<'a> {
     Filter { predicate: &'a Expr },
@@ -90,119 +52,89 @@ pub enum Operator<'a> {
 #[derive(Debug)]
 pub enum Output<'a> {
     Materialize {
-        columns: Vec<MaterializedColumn<'a>>,
-        selection: Selection,
-    },
-}
-
-#[derive(Debug)]
-pub enum MaterializedColumn<'a> {
-    Existing {
-        field: &'a LogicalField,
-        column: &'a Column,
-    },
-    Computed {
-        field: &'a LogicalField,
+        fields: Vec<&'a LogicalField>,
+        strategy: Materialization,
     },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Selection {
-    All,
-    Bitmap,
+pub enum Materialization {
+    Direct,
+    Compact(Compaction),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Compaction {
+    #[default]
+    Stable,
+    GlobalAtomic,
+    WorkgroupAtomic,
 }
 
 pub struct PhysicalPlanner<'a> {
     catalog: &'a Catalog,
+    compaction: Compaction,
 }
 
 impl<'a> PhysicalPlanner<'a> {
     pub fn new(catalog: &'a Catalog) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            compaction: Compaction::Stable,
+        }
+    }
+
+    /// atomic strategies may reorder matching rows
+    pub fn with_compaction(mut self, compaction: Compaction) -> Self {
+        self.compaction = compaction;
+        self
     }
 
     pub fn plan<'plan>(&self, logical: &'plan LogicalPlan) -> Result<PhysicalPlan<'plan>>
     where
         'a: 'plan,
     {
-        let mut operators = Vec::new();
-        let input = self.collect_pipeline(logical, &mut operators)?;
-
-        let output = Self::plan_output(&input, &operators)?;
-
-        let pipeline = Pipeline {
-            input,
-            operators,
-            output,
-        };
-
         Ok(PhysicalPlan {
-            pipelines: vec![pipeline],
+            pipelines: vec![self.plan_node(logical)?],
         })
     }
 
-    fn plan_output<'plan>(
-        input: &Input<'plan>,
-        operators: &[Operator<'plan>],
-    ) -> Result<Output<'plan>> {
-        let Input::Scan { columns, .. } = input else {
-            bail!("intermediate inputs are not supported yet");
-        };
-
-        let mut selection = Selection::All;
-        let mut outputs: Vec<_> = columns
-            .iter()
-            .map(|scan| MaterializedColumn::Existing {
-                field: scan.output,
-                column: scan.column,
-            })
-            .collect();
-
-        for operator in operators {
-            match operator {
-                Operator::Filter { .. } => selection = Selection::Bitmap,
-                Operator::Project { assignments } => {
-                    // only direct references to stored values can reuse their buffers
-                    let inputs: HashMap<_, _> = outputs
-                        .drain(..)
-                        .map(|output| match output {
-                            MaterializedColumn::Existing { field, column } => {
-                                (field.id, Some(column))
-                            }
-                            MaterializedColumn::Computed { field } => (field.id, None),
-                        })
-                        .collect();
-
-                    for assignment in *assignments {
-                        let field = &assignment.output;
-                        let source = match &assignment.expr {
-                            Expr::Column { id, .. } => {
-                                *inputs.get(id).context("unknown projection column")?
-                            }
-                            _ => None,
-                        };
-                        outputs.push(match source {
-                            Some(column) => MaterializedColumn::Existing { field, column },
-                            None => MaterializedColumn::Computed { field },
-                        });
-                    }
-                }
+    fn plan_node(&self, node: &'a LogicalPlan) -> Result<Pipeline<'a>> {
+        match node {
+            LogicalPlan::Scan { table, columns } => self.plan_scan(*table, columns),
+            LogicalPlan::Filter { input, predicate } => self.plan_filter(input, predicate),
+            LogicalPlan::Projection { input, assignments } => {
+                self.plan_projection(input, assignments)
             }
         }
-        Ok(Output::Materialize {
-            columns: outputs,
-            selection,
-        })
     }
 
-    fn plan_scan<'plan>(
+    fn plan_filter(&self, input: &'a LogicalPlan, predicate: &'a Expr) -> Result<Pipeline<'a>> {
+        let mut pipeline = self.plan_node(input)?;
+        pipeline.operators.push(Operator::Filter { predicate });
+
+        let Output::Materialize { strategy, .. } = &mut pipeline.output;
+        *strategy = Materialization::Compact(self.compaction);
+
+        Ok(pipeline)
+    }
+
+    fn plan_projection(
         &self,
-        table_id: TableId,
-        columns: &'plan [ScanColumn],
-    ) -> Result<Input<'plan>>
-    where
-        'a: 'plan,
-    {
+        input: &'a LogicalPlan,
+        assignments: &'a [Assignment],
+    ) -> Result<Pipeline<'a>> {
+        let mut pipeline = self.plan_node(input)?;
+        pipeline.operators.push(Operator::Project { assignments });
+
+        let Output::Materialize { fields, .. } = &mut pipeline.output;
+        fields.clear();
+        fields.extend(assignments.iter().map(|a| &a.output));
+
+        Ok(pipeline)
+    }
+
+    fn plan_scan(&self, table_id: TableId, columns: &'a [ScanColumn]) -> Result<Pipeline<'a>> {
         let table = self
             .catalog
             .table_by_id(table_id)
@@ -227,33 +159,17 @@ impl<'a> PhysicalPlanner<'a> {
             });
         }
 
-        Ok(Input::Scan {
-            columns: physical_columns,
-            row_count: table.row_count(),
+        Ok(Pipeline {
+            input: Input::Scan {
+                columns: physical_columns,
+                row_count: table.row_count(),
+            },
+            operators: Vec::new(),
+            output: Output::Materialize {
+                fields: columns.iter().map(|c| &c.output).collect(),
+                strategy: Materialization::Direct,
+            },
         })
-    }
-
-    fn collect_pipeline<'plan>(
-        &self,
-        logical: &'plan LogicalPlan,
-        operators: &mut Vec<Operator<'plan>>,
-    ) -> Result<Input<'plan>>
-    where
-        'a: 'plan,
-    {
-        match logical {
-            LogicalPlan::Scan { table, columns } => self.plan_scan(*table, columns),
-            LogicalPlan::Filter { input, predicate } => {
-                let source = self.collect_pipeline(input, operators)?;
-                operators.push(Operator::Filter { predicate });
-                Ok(source)
-            }
-            LogicalPlan::Projection { input, assignments } => {
-                let source = self.collect_pipeline(input, operators)?;
-                operators.push(Operator::Project { assignments });
-                Ok(source)
-            }
-        }
     }
 }
 
@@ -276,6 +192,7 @@ mod tests {
             name: "population".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         catalog.register(
             "places",
             Table::new([
@@ -284,6 +201,7 @@ mod tests {
                 Column::upload_utf8(&gpu, "country", &["France", "England"])?,
             ])?,
         )?;
+
         Ok(catalog)
     }
 
@@ -308,14 +226,13 @@ mod tests {
         let Input::Scan { columns, row_count } = &pipeline.input else {
             panic!("expected scan");
         };
+
         assert_eq!(*row_count, 2);
         assert!(pipeline.operators.is_empty());
-        let Output::Materialize {
-            columns: results,
-            selection,
-        } = &pipeline.output;
-        assert_eq!(*selection, Selection::All);
-        assert_eq!(results.len(), 3);
+
+        let Output::Materialize { fields, strategy } = &pipeline.output;
+        assert_eq!(*strategy, Materialization::Direct);
+        assert_eq!(fields.len(), columns.len());
 
         let LogicalPlan::Scan {
             columns: outputs, ..
@@ -326,16 +243,14 @@ mod tests {
         let stored = catalog.table_by_name("places").unwrap().columns();
         assert_eq!(columns.len(), 3);
         for (i, source) in [2, 1, 2].into_iter().enumerate() {
+            assert!(ptr::eq(fields[i], columns[i].output));
             assert!(ptr::eq(columns[i].output, &outputs[i].output));
-            let MaterializedColumn::Existing { field, column } = &results[i] else {
-                panic!("expected stored column");
-            };
-            assert!(ptr::eq(*field, columns[i].output));
-            assert!(ptr::eq(*column, &stored[source]));
             assert!(ptr::eq(columns[i].column, &stored[source]));
         }
+
         assert_ne!(columns[0].output.id, columns[2].output.id);
         assert_eq!(columns[2].output.field_ref.name, "name");
+
         Ok(())
     }
 
@@ -352,30 +267,35 @@ mod tests {
         let Input::Scan { columns, .. } = &pipeline.input else {
             panic!("expected scan");
         };
+
         let stored = catalog.table_by_name("places").unwrap().columns();
         assert_eq!(columns.len(), 2);
         assert!(ptr::eq(columns[0].column, &stored[1]));
         assert!(ptr::eq(columns[1].column, &stored[2]));
-        assert!(matches!(
-            pipeline.operators.as_slice(),
-            [Operator::Filter { .. }, Operator::Project { .. }]
-        ));
-        let Output::Materialize {
-            columns: results,
-            selection,
-        } = &pipeline.output;
-        assert_eq!(*selection, Selection::Bitmap);
-        let [MaterializedColumn::Existing { field, column }] = results.as_slice() else {
-            panic!("expected only the city column");
+
+        let [
+            Operator::Filter { .. },
+            Operator::Project {
+                assignments: [assignment],
+            },
+        ] = pipeline.operators.as_slice()
+        else {
+            panic!("expected a filter and projection")
         };
-        assert_eq!(field.field_ref.name, "city");
-        assert!(ptr::eq(*column, &stored[1]));
+
+        let Output::Materialize { fields, strategy } = &pipeline.output;
+        assert_eq!(fields.len(), 1);
+        assert!(ptr::eq(fields[0], &assignment.output));
+        assert_eq!(*strategy, Materialization::Compact(Compaction::Stable));
+        assert_eq!(assignment.output.field_ref.name, "city");
+        assert!(matches!(assignment.expr, Expr::Column {id,..} if id == columns[0].output.id));
+
         Ok(())
     }
 
     #[test]
     #[ignore = "requires a gpu"]
-    fn materializes_only_computed_values() -> Result<()> {
+    fn borrows_projection_including_computed_values() -> Result<()> {
         let catalog = places()?;
         let logical = optimize(
             &catalog,
@@ -383,30 +303,25 @@ mod tests {
         )?;
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
         let pipeline = &plan.pipelines[0];
-        let [Operator::Project { assignments }] = pipeline.operators.as_slice() else {
+
+        let LogicalPlan::Projection { assignments, .. } = &logical else {
             panic!("expected a projection");
         };
-        let Output::Materialize { columns, selection } = &pipeline.output;
-        assert_eq!(*selection, Selection::All);
         let [
-            MaterializedColumn::Existing {
-                field: place,
-                column: first,
+            Operator::Project {
+                assignments: projected,
             },
-            MaterializedColumn::Computed { field: large },
-            MaterializedColumn::Existing {
-                field: city,
-                column: last,
-            },
-        ] = columns.as_slice()
+        ] = pipeline.operators.as_slice()
         else {
-            panic!("expected two stored columns and a computed boolean");
+            panic!("expected projection")
         };
-        assert!(ptr::eq(*first, *last));
-        assert_eq!(place.field_ref.name, "place");
-        assert_ne!(place.id, city.id);
-        assert!(ptr::eq(*large, &assignments[1].output));
-        assert_eq!(large.field_ref.data_type, DataType::Boolean);
+
+        let Output::Materialize { fields, strategy } = &pipeline.output;
+        assert_eq!(fields.len(), 3);
+        assert!(ptr::eq(fields[1], &assignments[1].output));
+        assert_eq!(*strategy, Materialization::Direct);
+        assert!(ptr::eq(*projected, assignments.as_slice()));
+
         Ok(())
     }
 
@@ -415,12 +330,14 @@ mod tests {
     fn rejects_invalid_scan() -> Result<()> {
         let mut catalog = places()?;
         let logical = optimize(&catalog, "select city from places")?;
+
         for (index, expected) in [(usize::MAX, "out of bounds"), (0, "type mismatch")] {
             let mut invalid = logical.clone();
             let LogicalPlan::Scan { columns, .. } = &mut invalid else {
                 panic!("expected scan");
             };
             columns[0].source_index = index;
+
             let error = PhysicalPlanner::new(&catalog).plan(&invalid).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
@@ -428,6 +345,7 @@ mod tests {
         catalog.remove("places").unwrap();
         let error = PhysicalPlanner::new(&catalog).plan(&logical).unwrap_err();
         assert!(error.to_string().contains("no longer exists"), "{error}");
+
         Ok(())
     }
 }

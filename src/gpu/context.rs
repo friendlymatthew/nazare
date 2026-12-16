@@ -6,9 +6,17 @@ use wgpu::{
     InstanceDescriptor, PowerPreference, RequestAdapterOptions,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub struct GpuLimits {
+    pub max_storage_buffer_bytes: u64,
+    pub max_storage_bindings: usize,
+}
+
 pub struct GpuContext {
-    device: Device,
-    max_storage_buffer_bytes: u64,
+    pub(super) scratch: super::scratch::ScratchPool,
+    pub(super) device: Device,
+    pub(super) queue: wgpu::Queue,
+    limits: GpuLimits,
 }
 
 impl GpuContext {
@@ -22,8 +30,15 @@ impl GpuContext {
             .await
             .context("selecting a GPU adapter")?;
 
-        let (device, _) = adapter
-            .request_device(&Default::default())
+        let mut descriptor = wgpu::DeviceDescriptor::default();
+        descriptor
+            .required_limits
+            .max_storage_buffers_per_shader_stage = adapter
+            .limits()
+            .max_storage_buffers_per_shader_stage
+            .clamp(8, 16);
+        let (device, queue) = adapter
+            .request_device(&descriptor)
             .await
             .context("creating a GPU device")?;
 
@@ -34,13 +49,22 @@ impl GpuContext {
             .min(limits.max_storage_buffer_binding_size);
 
         Ok(Self {
+            scratch: Default::default(),
             device,
-            max_storage_buffer_bytes,
+            queue,
+            limits: GpuLimits {
+                max_storage_buffer_bytes,
+                max_storage_bindings: limits.max_storage_buffers_per_shader_stage as usize,
+            },
         })
     }
 
+    pub fn limits(&self) -> GpuLimits {
+        self.limits
+    }
+
     pub fn max_storage_buffer_bytes(&self) -> u64 {
-        self.max_storage_buffer_bytes
+        self.limits.max_storage_buffer_bytes
     }
 
     /// allocate space for `len` elements
@@ -55,8 +79,9 @@ impl GpuContext {
     fn create_buffer<T: Pod>(&self, len: usize, values: &[T]) -> Result<Buffer<T>> {
         let width = size_of::<T>();
         ensure!(width > 0, "buffer elements must have a nonzero size");
+
         let byte_len = len.checked_mul(width).context("buffer size overflow")? as u64;
-        let size = storage_size_bytes(byte_len, self.max_storage_buffer_bytes)?;
+        let size = storage_size_bytes(byte_len, self.limits.max_storage_buffer_bytes)?;
         let data: &[u8] = bytemuck::cast_slice(values);
 
         let oom = self.device.push_error_scope(ErrorFilter::OutOfMemory);
@@ -112,6 +137,7 @@ mod tests {
         assert_eq!(storage_size_bytes(0, 4).unwrap(), 4);
         assert_eq!(storage_size_bytes(3, 4).unwrap(), 4);
         assert_eq!(storage_size_bytes(4, 4).unwrap(), 4);
+
         assert!(storage_size_bytes(3, 3).is_err());
         assert!(storage_size_bytes(5, 4).is_err());
     }

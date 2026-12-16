@@ -10,6 +10,7 @@ fn check(db: &Database<'_>, duckdb: &mut Worker, q: u32, sql: &str) -> Result<()
     // Public plan inspection must work for nested queries as well as simple scans.
     let _ = prepared.plan();
     let result = pollster::block_on(prepared.execute())?;
+
     duckdb.verify(q, sql, &result.rows)
 }
 
@@ -68,6 +69,7 @@ fn composition() -> Result<()> {
     let gpu = pollster::block_on(clickbench::context(wgpu::Features::SHADER_INT64))?;
     let mut db = Database::new(&gpu)?;
     pollster::block_on(clickbench::load(&gpu, &mut db, folder))?;
+
     let mut duckdb = Worker::duckdb("clickbench", folder)?;
     let queries = include_str!("composition/queries.sql");
     assert_eq!(queries.lines().count(), 27);
@@ -95,20 +97,24 @@ fn composition() -> Result<()> {
             .verify(q, sql, &rows)
             .with_context(|| format!("query {q}: {sql}"))?;
     }
+
     Ok(())
 }
 
 #[test]
 fn nullable_batches() -> Result<()> {
     use nazare::{DataType, Table};
+
     let gpu = pollster::block_on(clickbench::context(wgpu::Features::SHADER_INT64))?;
     let mut db = Database::new(&gpu)?;
+
     let fields = [
         ("g", DataType::U32),
         ("id", DataType::U32),
         ("x", DataType::I32),
     ];
     let mut events = Table::new(fields)?;
+
     for data in [
         r#"{"g":1,"id":5,"x":-3}
 {"g":1,"id":null,"x":2}
@@ -120,7 +126,9 @@ fn nullable_batches() -> Result<()> {
         let batch = pollster::block_on(Table::from_jsonl(&gpu, data.as_bytes(), fields))?;
         events.push(batch.batches()[0].clone())?;
     }
+
     db.register_table("events", events)?;
+
     let cases = [
         (
             "SELECT COUNT(*) FROM events a WHERE a.id IN (SELECT b.id FROM events b WHERE EXISTS (SELECT 1 FROM events c WHERE c.id=b.id AND c.x>4))",
@@ -207,9 +215,11 @@ fn nullable_batches() -> Result<()> {
             "NULL",
         ),
     ];
+
     for (sql, expected) in cases {
         let plan = db.prepare(sql).with_context(|| sql)?;
         let result = pollster::block_on(plan.execute()).with_context(|| sql)?;
+
         let rows = result
             .rows
             .iter()
@@ -221,8 +231,10 @@ fn nullable_batches() -> Result<()> {
             })
             .collect::<Vec<_>>()
             .join("|");
+
         assert_eq!(rows, expected, "{sql}");
     }
+
     Ok(())
 }
 
@@ -236,6 +248,7 @@ fn recursive_plans() -> Result<()> {
     let mut db = Database::new(&gpu)?;
     pollster::block_on(clickbench::load(&gpu, &mut db, folder))?;
     let mut duckdb = Worker::duckdb("clickbench", folder)?;
+
     let statements = [
         "SELECT c.home, SUM(t.total) AS s FROM (SELECT CounterID, SUM(ResolutionWidth) AS total FROM hits GROUP BY CounterID HAVING SUM(ResolutionWidth)>20) t JOIN cohort c ON t.CounterID=c.cid GROUP BY c.home ORDER BY c.home",
         "SELECT a.k, SUM(a.w), SUM(b.n) FROM (SELECT CounterID AS k, SUM(ResolutionWidth) AS w FROM hits GROUP BY CounterID) a JOIN (SELECT CounterID AS k, COUNT(*) AS n FROM hits GROUP BY CounterID) b ON a.k=b.k GROUP BY a.k ORDER BY a.k",
@@ -258,11 +271,13 @@ fn recursive_plans() -> Result<()> {
         "SELECT SUM(w) FROM (SELECT CounterID, SUM(ResolutionWidth) AS w FROM hits GROUP BY CounterID HAVING SUM(ResolutionWidth)>20 ORDER BY w DESC, CounterID LIMIT 2) x",
         "SELECT SUM(w) FROM (SELECT CounterID, ResolutionWidth AS w FROM hits ORDER BY w DESC, CounterID LIMIT 3) x",
     ];
+
     for (i, sql) in statements.iter().enumerate() {
         let query = db.prepare(sql).with_context(|| *sql)?;
         query.physical_plan().validate(db.catalog())?;
         let description = query.explain();
         assert!(description.contains("result <-"));
+
         let rows = pollster::block_on(query.execute()).with_context(|| *sql)?;
         assert_eq!(pollster::block_on(query.execute())?, rows, "{sql}");
         duckdb
@@ -285,6 +300,7 @@ fn recursive_plans() -> Result<()> {
         .filter(col("cid").is_null())?;
     let unmatched = pollster::block_on(db.execute_plan(count_rows(outer)?))?;
     assert_eq!(unmatched.rows[0][0].to_string(), "3");
+
     for strategy in [JoinAlgorithm::Hash, JoinAlgorithm::DirectAddress] {
         let right = catalog
             .scan("cohort")?
@@ -304,6 +320,7 @@ fn recursive_plans() -> Result<()> {
         let matched = pollster::block_on(db.execute_plan(count_rows(member)?))?;
         assert_eq!(matched.rows[0][0].to_string(), "4");
     }
+
     let grouped = catalog.scan("hits")?.aggregate(
         AggregateAlgorithm::Hash,
         [("id", col("CounterID"))],
@@ -316,6 +333,7 @@ fn recursive_plans() -> Result<()> {
         JoinAlgorithm::Hash,
         [(col("id"), col("cid"))],
     )?;
+
     let plan = joined
         .aggregate(
             AggregateAlgorithm::Dense,
@@ -327,11 +345,13 @@ fn recursive_plans() -> Result<()> {
             descending: false,
             nulls_first: false,
         }])?;
+
     assert!(matches!(plan.operator(), PhysicalOperator::Sort { .. }));
     let expected = pollster::block_on(db.sql(statements[0]))?;
     assert_eq!(
         pollster::block_on(db.execute_plan(plan))?.rows,
         expected.rows
     );
+
     Ok(())
 }
