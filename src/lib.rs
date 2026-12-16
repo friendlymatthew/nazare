@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod gpu;
+pub mod query;
 pub mod storage;
 pub mod units;
 

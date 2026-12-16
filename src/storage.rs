@@ -7,6 +7,7 @@ use bytemuck::Pod;
 use std::{
     any::{TypeId, type_name},
     collections::HashSet,
+    sync::Arc,
 };
 
 #[derive(Debug)]
@@ -14,6 +15,8 @@ pub struct Field {
     pub name: String,
     pub data_type: DataType,
 }
+
+pub type FieldRef = Arc<Field>;
 
 #[derive(Debug)]
 pub enum ColumnStorage {
@@ -27,7 +30,7 @@ pub enum ColumnStorage {
 
 #[derive(Debug)]
 pub struct Column {
-    field: Field,
+    field: FieldRef,
     storage: ColumnStorage,
     row_count: usize,
 }
@@ -41,7 +44,7 @@ impl Column {
 
     fn from_fixed_buffer<T: Pod>(field: Field, buffer: Buffer<T>) -> Self {
         Self {
-            field,
+            field: Arc::new(field),
             row_count: buffer.len(),
             storage: ColumnStorage::FixedWidth(buffer.into_raw()),
         }
@@ -73,7 +76,7 @@ impl Column {
         );
 
         Ok(Self {
-            field,
+            field: Arc::new(field),
             row_count,
             storage: ColumnStorage::VariableWidth { offsets, values },
         })
@@ -95,7 +98,7 @@ impl Column {
         )
     }
 
-    pub fn field(&self) -> &Field {
+    pub fn field(&self) -> &FieldRef {
         &self.field
     }
 
@@ -199,7 +202,7 @@ impl Table {
         &self.columns
     }
 
-    pub fn fields(&self) -> impl Iterator<Item = &Field> {
+    pub fn fields(&self) -> impl Iterator<Item = &FieldRef> {
         self.columns.iter().map(Column::field)
     }
 
