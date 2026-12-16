@@ -1,5 +1,5 @@
-//! Scalar values and typed GPU buffers.
 pub mod gpu;
+pub mod storage;
 pub mod units;
 
 mod scalar;

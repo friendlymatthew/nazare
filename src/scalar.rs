@@ -9,8 +9,6 @@ pub enum ScalarValue {
     U32 { units: u32, scale: u8 },
     I64 { units: i64, scale: u8 },
     U64 { units: u64, scale: u8 },
-    // F32(f32),
-    // F64(f64),
     Date(i32),
     Timestamp(i64),
     Utf8(String),
@@ -25,8 +23,6 @@ impl ScalarValue {
             Self::U32 { scale, .. } => DataType::integer(IntegerType::U32, *scale),
             Self::I64 { scale, .. } => DataType::integer(IntegerType::I64, *scale),
             Self::U64 { scale, .. } => DataType::integer(IntegerType::U64, *scale),
-            // Self::F32(_) => DataType::F32,
-            // Self::F64(_) => DataType::F64,
             Self::Date(_) => DataType::Date,
             Self::Timestamp(_) => DataType::Timestamp,
             Self::Utf8(_) => DataType::Utf8,
@@ -59,18 +55,6 @@ impl From<bool> for ScalarValue {
     }
 }
 
-// impl From<f32> for ScalarValue {
-//     fn from(value: f32) -> Self {
-//         Self::F32(value)
-//     }
-// }
-//
-// impl From<f64> for ScalarValue {
-//     fn from(value: f64) -> Self {
-//         Self::F64(value)
-//     }
-// }
-
 impl From<String> for ScalarValue {
     fn from(value: String) -> Self {
         Self::Utf8(value)
@@ -92,8 +76,6 @@ impl fmt::Display for ScalarValue {
             Self::U32 { units, scale } => (i128::from(*units), *scale),
             Self::I64 { units, scale } => (i128::from(*units), *scale),
             Self::U64 { units, scale } => (i128::from(*units), *scale),
-            // Self::F32(v) => return v.fmt(f),
-            // Self::F64(v) => return v.fmt(f),
             Self::Date(days) => return days.fmt(f),
             Self::Timestamp(micros) => return micros.fmt(f),
             Self::Utf8(text) => return f.write_str(text),
@@ -150,8 +132,6 @@ mod tests {
     #[test]
     fn native_values_convert_to_matching_variants() {
         assert_eq!(ScalarValue::from(true), ScalarValue::Boolean(true));
-        // assert_eq!(ScalarValue::from(1.5f32), ScalarValue::F32(1.5));
-        // assert_eq!(ScalarValue::from(1.5f64), ScalarValue::F64(1.5));
         let text = String::from("café");
         assert_eq!(
             ScalarValue::from(text.as_str()),

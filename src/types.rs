@@ -9,17 +9,15 @@ pub enum IntegerType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DataType {
     Boolean,
-    /// value is the stored integer multiplied by 10^(-scale).
-    /// note: a scale of zero represents an ordinary integer.
+    /// value is the stored integer multiplied by 10^(-scale)
+    /// note: a scale of zero represents an ordinary integer
     Integer {
         kind: IntegerType,
         scale: u8,
     },
-    // F32,
-    // F64,
-    /// signed days since the Unix epoch
+    /// signed days since the unix epoch
     Date,
-    /// signed microseconds since the Unix epoch.
+    /// signed microseconds since the unix epoch
     Timestamp,
     Utf8,
 }
