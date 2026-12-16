@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      metal:
+        description: Run on a paid macOS GPU runner (requires Team or Enterprise Cloud)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rustfmt:
+    name: Rust formatting
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo fmt --all -- --check
+
+  ruff:
+    name: Python formatting
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: pipx run --spec ruff==0.17.7 ruff format --check .
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    name: Tests (${{ inputs.metal && 'Metal' || 'Lavapipe' }})
+    runs-on: ${{ inputs.metal && 'macos-latest-xlarge' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install software Vulkan (Lavapipe)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      # GPU tests are ignored by default for machines without an adapter.
+      - run: cargo test --locked -- --include-ignored
