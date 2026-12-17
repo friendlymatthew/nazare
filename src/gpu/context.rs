@@ -42,13 +42,24 @@ impl GpuContext {
             .await
             .context("creating a GPU device")?;
 
+        Ok(Self::from_device(device, queue))
+    }
+
+    /// For compilation tests only. The no-op backend cannot execute shaders.
+    #[cfg(test)]
+    pub(crate) fn noop() -> Self {
+        let (device, queue) = Device::noop(&Default::default());
+        Self::from_device(device, queue)
+    }
+
+    fn from_device(device: Device, queue: wgpu::Queue) -> Self {
         let limits = device.limits();
 
         let max_storage_buffer_bytes = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
 
-        Ok(Self {
+        Self {
             scratch: Default::default(),
             device,
             queue,
@@ -56,7 +67,7 @@ impl GpuContext {
                 max_storage_buffer_bytes,
                 max_storage_bindings: limits.max_storage_buffers_per_shader_stage as usize,
             },
-        })
+        }
     }
 
     pub fn limits(&self) -> GpuLimits {

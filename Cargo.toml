@@ -20,3 +20,7 @@ sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
 
 [lints.clippy]
 self_named_module_files = "deny"
+
+[dev-dependencies]
+insta = "1"
+wgpu = { version = "31.0.1", default-features = false, features = ["noop"] }

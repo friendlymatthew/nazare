@@ -159,22 +159,28 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) grou
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(super) fn validate(dispatch: &Dispatch) {
     use wgpu::naga::{
         front::wgsl,
         valid::{Capabilities, ValidationFlags, Validator},
     };
 
-    fn validate(dispatch: &Dispatch) {
-        let module = wgsl::parse_str(&dispatch.source)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&dispatch.source)));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap();
-        assert_eq!(module.global_variables.len(), dispatch.bindings.len() + 1);
-    }
+    let module = wgsl::parse_str(&dispatch.source)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&dispatch.source)));
+    Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .unwrap();
+    let bindings = module
+        .global_variables
+        .iter()
+        .filter(|(_, var)| var.binding.is_some())
+        .count();
+    assert_eq!(bindings, dispatch.bindings.len() + 1);
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
     #[test]
     fn bitmap_shader_reuses_bindings_and_keeps_values_out_of_source() -> Result<()> {
         let build = |rows, cutoff| {

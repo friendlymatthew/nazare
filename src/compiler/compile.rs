@@ -348,9 +348,62 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a gpu"]
+    fn snapshot_filtered_utf8_and_packed_output() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        // Cross a workgroup boundary to exercise the recursive scan and its tail.
+        let qty = Field {
+            name: "qty".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_packed(&gpu, qty, &[12; 257])?,
+                Column::upload_utf8(&gpu, "note", &["abc"; 257])?,
+            ])?,
+        )?;
+        let plan = compile_sql(
+            &gpu,
+            &catalog,
+            "select qty, note from orders where qty > 10",
+        )?;
+        let (summary, wgsl) = crate::compiler::snapshot::render(&plan);
+        insta::assert_snapshot!(summary, @r"
+        b0: input 132 bytes
+        b1: input 1032 bytes
+        b2: input 771 bytes
+        b3: scratch 132 bytes Zeroed
+        b4: scratch 1032 bytes Uninitialized
+        b5: scratch 771 bytes Zeroed
+        b6: scratch 4 bytes Uninitialized
+        b7: scratch 36 bytes Uninitialized
+        b8: scratch 8 bytes Uninitialized
+        b9: scratch 4 bytes Uninitialized
+        b10: scratch 1028 bytes Uninitialized
+        b11: scratch 8 bytes Uninitialized
+
+        dispatches: 8
+        0: shader 0 groups=2 bindings=[b0, b7, b8] params=[257, 10]
+        1: shader 1 groups=1 bindings=[b8, b9] params=[2]
+        2: shader 2 groups=2 bindings=[b7, b8, b3, b0] params=[257]
+        3: shader 3 groups=2 bindings=[b7, b1, b10] params=[257]
+        4: shader 1 groups=2 bindings=[b10, b11] params=[257]
+        5: shader 1 groups=1 bindings=[b11, b6] params=[2]
+        6: shader 4 groups=2 bindings=[b10, b11] params=[257]
+        7: shader 5 groups=2 bindings=[b7, b8, b10, b1, b2, b4, b5] params=[257]
+
+        rows: Computed(BufferId(9))
+        qty Integer { kind: I32, scale: 0 }: Words { values: BufferId(3), bits: 4 }
+        note Utf8: Utf8 { offsets: BufferId(4), values: BufferId(5), byte_count: Some(BufferId(6)) }
+        ");
+        crate::compiler::snapshot::assert_filtered_orders_wgsl(&wgsl);
+        Ok(())
+    }
+
+    #[test]
     fn cloned_handles_share_a_resource_across_filter_and_output() -> Result<()> {
-        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let gpu = GpuContext::noop();
         let buffer = gpu.upload_buffer(&[1i32, 2, 3])?;
         let field = |name: &str| Field {
             name: name.into(),
@@ -387,9 +440,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a gpu"]
     fn direct_scan_preserves_encodings_and_shares_aliased_buffers() -> Result<()> {
-        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();
         let integer = |name: &str| Field {
             name: name.into(),
@@ -413,6 +465,24 @@ mod tests {
         )?;
         drop(catalog);
 
+        let (summary, wgsl) = crate::compiler::snapshot::render(&compiled);
+        insta::assert_snapshot!(summary, @r"
+        b0: input 4 bytes
+        b1: input 12 bytes
+        b2: input 11 bytes
+        b3: input 4 bytes
+        b4: input 8 bytes
+
+        dispatches: 0
+
+        rows: Known(2)
+        country Utf8: dictionary Words { values: BufferId(0), bits: 1 }
+        city Utf8: Utf8 { offsets: BufferId(1), values: BufferId(2), byte_count: None }
+        population Integer { kind: I32, scale: 0 }: Words { values: BufferId(3), bits: 4 }
+        id Integer { kind: I32, scale: 0 }: Words { values: BufferId(4), bits: 32 }
+        label Utf8: dictionary Words { values: BufferId(0), bits: 1 }
+        ");
+        assert!(wgsl.is_empty());
         assert!(compiled.dispatches.is_empty());
         assert_eq!(compiled.resources.len(), 5);
         assert!(
@@ -453,9 +523,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a gpu"]
     fn rejects_unsupported_text_filters_and_computed_outputs() -> Result<()> {
-        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();
         catalog.register(
             "places",
@@ -479,16 +548,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires a gpu"]
-    fn deferred_predicate_matches_inline_filter_without_an_intermediate_buffer() -> Result<()> {
-        let gpu = pollster::block_on(GpuContext::try_new())?;
+    fn deferred_filter_plan(gpu: &GpuContext) -> Result<(CompiledPlan, Catalog)> {
         let mut catalog = Catalog::default();
         let qty = Field {
             name: "qty".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
-        let column = Column::upload_fixed(&gpu, qty, &[1i32, 3, 2])?;
+        let column = Column::upload_fixed(gpu, qty, &[1i32, 3, 2])?;
         catalog.register("orders", Table::new([column])?)?;
 
         // consume the projected boolean in a filter and return only the original quantity
@@ -505,16 +571,43 @@ mod tests {
         });
 
         let plan = compile(&physical, gpu.limits())?;
+        Ok((plan, catalog))
+    }
+
+    #[test]
+    fn deferred_predicate_matches_inline_filter_without_an_intermediate_buffer() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let (plan, catalog) = deferred_filter_plan(&gpu)?;
         let inline = compile_sql(&gpu, &catalog, "select qty from orders where qty > 1")?;
+        let (summary, wgsl) = crate::compiler::snapshot::render(&plan);
+        let (inline_summary, inline_wgsl) = crate::compiler::snapshot::render(&inline);
+        assert_eq!(summary, inline_summary);
+        assert_eq!(wgsl, inline_wgsl);
 
-        assert_eq!(plan.resources.len(), inline.resources.len());
-        assert_eq!(plan.dispatches.len(), inline.dispatches.len());
-        for (actual, expected) in plan.dispatches.iter().zip(&inline.dispatches) {
-            assert_eq!(actual.source, expected.source);
-            assert_eq!(actual.bindings, expected.bindings);
-            assert_eq!(actual.parameters, expected.parameters);
-        }
+        // Pin the allocation budget in case both paths start materializing the predicate.
+        insta::assert_snapshot!(summary, @r"
+        b0: input 12 bytes
+        b1: scratch 12 bytes Uninitialized
+        b2: scratch 4 bytes Uninitialized
+        b3: scratch 4 bytes Uninitialized
+        b4: scratch 4 bytes Uninitialized
 
+        dispatches: 3
+        0: shader 0 groups=1 bindings=[b0, b2, b3] params=[3, 1]
+        1: shader 1 groups=1 bindings=[b3, b4] params=[1]
+        2: shader 2 groups=1 bindings=[b2, b3, b1, b0] params=[3]
+
+        rows: Computed(BufferId(4))
+        qty Integer { kind: I32, scale: 0 }: Words { values: BufferId(1), bits: 32 }
+        ");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn deferred_predicate_returns_matching_rows() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let (plan, _) = deferred_filter_plan(&gpu)?;
         let result = crate::execution::PreparedQuery::new(&gpu, plan)?.execute()?;
         assert_eq!(
             result.rows,

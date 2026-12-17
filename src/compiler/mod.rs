@@ -3,6 +3,8 @@ mod compile;
 mod expr;
 mod kernel;
 mod scan;
+#[cfg(test)]
+mod snapshot;
 
 pub use compile::{
     BufferId, BufferLayout, CompiledPlan, Dispatch, Initialization, MaterializedColumn,
