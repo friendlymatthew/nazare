@@ -2,7 +2,7 @@ use std::{collections::HashMap, mem, ops::ControlFlow};
 
 use super::{
     expr::Expr,
-    logical::{ColumnId, LogicalPlan, ScanColumn},
+    logical::{AggregateFunction, ColumnId, LogicalPlan, ScanColumn},
 };
 
 #[derive(Default)]
@@ -42,7 +42,9 @@ pub fn optimizer(mut plan: LogicalPlan) -> LogicalPlan {
 fn eliminate_projection(plan: &mut LogicalPlan) {
     let (input, assignments) = match plan {
         LogicalPlan::Scan { .. } => return,
-        LogicalPlan::Filter { input, .. } => return eliminate_projection(input),
+        LogicalPlan::Filter { input, .. } | LogicalPlan::Aggregate { input, .. } => {
+            return eliminate_projection(input);
+        }
         LogicalPlan::Projection { input, assignments } => (input, assignments),
     };
 
@@ -110,6 +112,20 @@ fn prune_columns(plan: &mut LogicalPlan, required: &mut RequiredColumns) {
     match plan {
         LogicalPlan::Scan { columns, .. } => {
             columns.retain(|column| required.contains(column.output.id));
+        }
+        LogicalPlan::Aggregate { input, aggregates } => {
+            for aggregate in aggregates {
+                match &aggregate.function {
+                    AggregateFunction::Count => {}
+                    AggregateFunction::Sum(expr)
+                    | AggregateFunction::Min(expr)
+                    | AggregateFunction::Max(expr) => {
+                        expr.visit_columns(&mut |id| required.insert(id))
+                    }
+                }
+            }
+
+            prune_columns(input, required);
         }
         LogicalPlan::Filter { input, predicate } => {
             predicate.visit_columns(&mut |id| required.insert(id));

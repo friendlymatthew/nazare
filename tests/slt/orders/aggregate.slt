@@ -1,0 +1,36 @@
+# counts of non-nullable columns match the table row count
+query II
+SELECT COUNT(*), COUNT(quantity) AS populated FROM orders;
+----
+10 10
+
+# combine aggregates over packed and fixed-width columns
+query IIIII
+SELECT COUNT(*), SUM(quantity), MIN(quantity), MAX(quantity), SUM(id) FROM orders;
+----
+10 111 0 25 55
+
+# filter and evaluate computed inputs before reducing
+query IIII
+SELECT COUNT(*), SUM(quantity * 2) AS doubled, MIN(quantity - 20), MAX(id)
+FROM orders WHERE quantity > 10;
+----
+4 152 -5 9
+
+# a global aggregate always returns a row
+query IIII
+SELECT COUNT(*), SUM(quantity), MIN(id), MAX(quantity) FROM orders WHERE quantity > 25;
+----
+0 NULL NULL NULL
+
+# repeated aggregates keep their output positions
+query III
+SELECT MAX(quantity), SUM(quantity), MAX(quantity) FROM orders WHERE id = 4;
+----
+10 10 10
+
+# count matches without projecting rows
+query I
+SELECT COUNT(*) FROM orders WHERE quantity = 10;
+----
+2

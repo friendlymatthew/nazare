@@ -42,6 +42,20 @@ pub struct Assignment {
 }
 
 #[derive(Debug, Clone)]
+pub struct Aggregate {
+    pub output: LogicalField,
+    pub function: AggregateFunction,
+}
+
+#[derive(Debug, Clone)]
+pub enum AggregateFunction {
+    Count,
+    Sum(Expr),
+    Min(Expr),
+    Max(Expr),
+}
+
+#[derive(Debug, Clone)]
 pub enum LogicalPlan {
     Scan {
         table: TableId,
@@ -50,6 +64,10 @@ pub enum LogicalPlan {
     Filter {
         input: Box<LogicalPlan>,
         predicate: Expr,
+    },
+    Aggregate {
+        input: Box<LogicalPlan>,
+        aggregates: Vec<Aggregate>,
     },
     Projection {
         input: Box<LogicalPlan>,
@@ -68,6 +86,9 @@ impl LogicalPlan {
             Self::Scan { columns, .. } => columns
                 .iter()
                 .try_for_each(|column| visitor(&column.output)),
+            Self::Aggregate { aggregates, .. } => {
+                aggregates.iter().try_for_each(|a| visitor(&a.output))
+            }
             Self::Projection { assignments, .. } => assignments
                 .iter()
                 .try_for_each(|assignment| visitor(&assignment.output)),

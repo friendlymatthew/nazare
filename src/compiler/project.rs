@@ -51,6 +51,9 @@ fn word_access(bits: u32) -> Access {
 impl Scatter {
     fn destination(&mut self, source: BufferLayout, compiler: &mut Compiler<'_>) -> BufferLayout {
         match source {
+            BufferLayout::Constant(_) | BufferLayout::Aggregate { .. } => {
+                unreachable!("aggregate outputs are terminal")
+            }
             BufferLayout::Words { values, bits } => {
                 let output = self.words.entry((values, bits)).or_insert_with(|| {
                     let bytes = compiler.capacity(values);

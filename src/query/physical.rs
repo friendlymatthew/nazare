@@ -4,7 +4,7 @@ use crate::{
     catalog::{Catalog, TableId},
     query::{
         expr::Expr,
-        logical::{Assignment, LogicalField, LogicalPlan, ScanColumn},
+        logical::{Aggregate, Assignment, LogicalField, LogicalPlan, ScanColumn},
     },
     storage::Column,
 };
@@ -51,6 +51,7 @@ pub enum Operator<'a> {
 
 #[derive(Debug)]
 pub enum Output<'a> {
+    Aggregate(&'a [Aggregate]),
     Materialize {
         fields: Vec<&'a LogicalField>,
         strategy: Materialization,
@@ -102,6 +103,15 @@ impl<'a> PhysicalPlanner<'a> {
     fn plan_node(&self, node: &'a LogicalPlan) -> Result<Pipeline<'a>> {
         match node {
             LogicalPlan::Scan { table, columns } => self.plan_scan(*table, columns),
+            LogicalPlan::Aggregate { input, aggregates } => {
+                let mut pipeline = self.plan_node(input)?;
+                ensure!(
+                    matches!(pipeline.output, Output::Materialize { .. }),
+                    "nested aggregates are unsupported"
+                );
+                pipeline.output = Output::Aggregate(aggregates);
+                Ok(pipeline)
+            }
             LogicalPlan::Filter { input, predicate } => self.plan_filter(input, predicate),
             LogicalPlan::Projection { input, assignments } => {
                 self.plan_projection(input, assignments)
@@ -113,7 +123,9 @@ impl<'a> PhysicalPlanner<'a> {
         let mut pipeline = self.plan_node(input)?;
         pipeline.operators.push(Operator::Filter { predicate });
 
-        let Output::Materialize { strategy, .. } = &mut pipeline.output;
+        let Output::Materialize { strategy, .. } = &mut pipeline.output else {
+            anyhow::bail!("cannot apply a row operator after aggregation")
+        };
         *strategy = Materialization::Compact(self.compaction);
 
         Ok(pipeline)
@@ -127,7 +139,9 @@ impl<'a> PhysicalPlanner<'a> {
         let mut pipeline = self.plan_node(input)?;
         pipeline.operators.push(Operator::Project { assignments });
 
-        let Output::Materialize { fields, .. } = &mut pipeline.output;
+        let Output::Materialize { fields, .. } = &mut pipeline.output else {
+            anyhow::bail!("cannot apply a row operator after aggregation")
+        };
         fields.clear();
         fields.extend(assignments.iter().map(|a| &a.output));
 
@@ -230,7 +244,9 @@ mod tests {
         assert_eq!(*row_count, 2);
         assert!(pipeline.operators.is_empty());
 
-        let Output::Materialize { fields, strategy } = &pipeline.output;
+        let Output::Materialize { fields, strategy } = &pipeline.output else {
+            panic!("expected materialization")
+        };
         assert_eq!(*strategy, Materialization::Direct);
         assert_eq!(fields.len(), columns.len());
 
@@ -283,7 +299,9 @@ mod tests {
             panic!("expected a filter and projection")
         };
 
-        let Output::Materialize { fields, strategy } = &pipeline.output;
+        let Output::Materialize { fields, strategy } = &pipeline.output else {
+            panic!("expected materialization")
+        };
         assert_eq!(fields.len(), 1);
         assert!(ptr::eq(fields[0], &assignment.output));
         assert_eq!(*strategy, Materialization::Compact(Compaction::Stable));
@@ -316,7 +334,9 @@ mod tests {
             panic!("expected projection")
         };
 
-        let Output::Materialize { fields, strategy } = &pipeline.output;
+        let Output::Materialize { fields, strategy } = &pipeline.output else {
+            panic!("expected materialization")
+        };
         assert_eq!(fields.len(), 3);
         assert!(ptr::eq(fields[1], &assignments[1].output));
         assert_eq!(*strategy, Materialization::Direct);

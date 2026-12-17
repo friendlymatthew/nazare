@@ -1,3 +1,4 @@
+mod aggregate;
 mod compact;
 mod compile;
 mod expr;

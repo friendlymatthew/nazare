@@ -29,8 +29,10 @@ pub(super) fn output_ranges(
     let rows = rows as u64;
     output.columns.iter().flat_map(move |column| {
         let (first, second) = match column.value.layout {
+            BufferLayout::Constant(_) => (None, None),
+            BufferLayout::Aggregate { values, .. } => (Some((values.0, None)), None),
             BufferLayout::Words { values, bits } => (
-                (values.0, Some((rows * u64::from(bits)).div_ceil(32) * 4)),
+                Some((values.0, Some((rows * u64::from(bits)).div_ceil(32) * 4))),
                 None,
             ),
             BufferLayout::Utf8 {
@@ -38,11 +40,11 @@ pub(super) fn output_ranges(
                 values,
                 byte_count,
             } => (
-                (offsets.0, Some((rows + 1) * 4)),
+                Some((offsets.0, Some((rows + 1) * 4))),
                 Some((values.0, byte_count.and_then(|id| bytes(id.0)))),
             ),
         };
-        std::iter::once(first).chain(second)
+        first.into_iter().chain(second)
     })
 }
 
@@ -73,6 +75,22 @@ fn decode_value<'a>(
 ) -> Result<ScalarValue> {
     let ty = column.field.data_type;
     Ok(match column.value.layout {
+        BufferLayout::Constant(Some(value)) => scalar(ty, value)?,
+        BufferLayout::Constant(None) => ScalarValue::Null(ty),
+        BufferLayout::Aggregate { values, offset } => {
+            let data = words(values);
+            if offset == 0 {
+                ScalarValue::from(u64::from(data[0]))
+            } else if data[0] == 0 {
+                ScalarValue::Null(ty)
+            } else {
+                let mut bits = u64::from(data[offset]);
+                if ty.fixed_width_bytes() == Some(8) {
+                    bits |= u64::from(data[offset + 1]) << 32;
+                }
+                scalar(ty, bits)?
+            }
+        }
         BufferLayout::Words { values, bits } => {
             let data = words(values);
             let value = match bits {

@@ -2,7 +2,9 @@ use std::{ops::ControlFlow, sync::Arc};
 
 use super::{
     expr::{BinaryOp, Expr, UnaryOp},
-    logical::{Assignment, ColumnId, LogicalField, LogicalPlan, ScanColumn},
+    logical::{
+        Aggregate, AggregateFunction, Assignment, ColumnId, LogicalField, LogicalPlan, ScanColumn,
+    },
 };
 use crate::{DataType, IntegerType, ScalarValue, catalog::Catalog, storage::Field};
 use anyhow::{Context, Result, bail, ensure};
@@ -82,6 +84,33 @@ impl<'a> Binder<'a> {
 
         if let Some(predicate) = &select.selection {
             plan = self.try_bind_filter(plan, predicate)?;
+        }
+
+        if select
+            .projection
+            .iter()
+            .any(|item| aggregate_call(item).is_some())
+        {
+            let mut aggregates = Vec::with_capacity(select.projection.len());
+
+            for item in &select.projection {
+                let (call, alias) = aggregate_call(item)
+                    .context("global aggregates cannot be mixed with row projections")?;
+                let (function, data_type) = bind_aggregate(call, &plan)?;
+
+                let name = alias.map_or_else(|| call.to_string(), |a| a.value.clone());
+                let output = LogicalField {
+                    id: self.try_allocate_column_id()?,
+                    field_ref: Arc::new(Field { name, data_type }),
+                };
+
+                aggregates.push(Aggregate { output, function });
+            }
+
+            return Ok(LogicalPlan::Aggregate {
+                input: Box::new(plan),
+                aggregates,
+            });
         }
 
         self.try_bind_projection(plan, &select.projection)
@@ -272,6 +301,86 @@ fn resolve_column<'a>(input: &'a LogicalPlan, name: &str) -> Result<&'a LogicalF
     ensure!(result.is_continue(), "ambiguous column {name}");
 
     found.with_context(|| format!("unknown column {name}"))
+}
+
+fn aggregate_call(item: &ast::SelectItem) -> Option<(&ast::Function, Option<&ast::Ident>)> {
+    match item {
+        ast::SelectItem::UnnamedExpr(ast::Expr::Function(call)) => Some((call, None)),
+        ast::SelectItem::ExprWithAlias {
+            expr: ast::Expr::Function(call),
+            alias,
+        } => Some((call, Some(alias))),
+        _ => None,
+    }
+}
+
+fn bind_aggregate(
+    call: &ast::Function,
+    input: &LogicalPlan,
+) -> Result<(AggregateFunction, DataType)> {
+    use ast::FunctionArgExpr as Arg;
+
+    let ast::FunctionArguments::List(args) = &call.args else {
+        bail!("expected aggregate arguments");
+    };
+
+    ensure!(
+        matches!(
+            args.duplicate_treatment,
+            None | Some(ast::DuplicateTreatment::All)
+        ) && args.clauses.is_empty()
+            && call.filter.is_none()
+            && call.over.is_none()
+            && call.null_treatment.is_none()
+            && call.within_group.is_empty()
+            && matches!(call.parameters, ast::FunctionArguments::None)
+            && !call.uses_odbc_syntax,
+        "unsupported aggregate modifier: {call}"
+    );
+
+    let [ast::FunctionArg::Unnamed(arg)] = args.args.as_slice() else {
+        bail!("expected one aggregate argument");
+    };
+
+    let name = call.name.to_string().to_ascii_lowercase();
+    if name == "count" {
+        // stored columns are non-nullable, so counting a column needs no data binding
+        match arg {
+            Arg::Wildcard => {}
+            Arg::Expr(ast::Expr::Identifier(id)) => {
+                resolve_column(input, &id.value)?;
+            }
+            _ => bail!("count requires * or a column"),
+        }
+
+        return Ok((
+            AggregateFunction::Count,
+            DataType::integer(IntegerType::U64, 0),
+        ));
+    }
+
+    let Arg::Expr(arg) = arg else {
+        bail!("expected a numeric aggregate argument")
+    };
+
+    let expr = bind_expr(arg, input)?;
+    let ty = expr.data_type();
+    let DataType::Integer { kind, scale } = ty else {
+        bail!("expected an integer aggregate argument")
+    };
+
+    let wide = match kind {
+        IntegerType::I32 => IntegerType::I64,
+        IntegerType::U32 => IntegerType::U64,
+        _ => bail!("aggregates require 32-bit integer inputs"),
+    };
+
+    Ok(match name.as_str() {
+        "sum" => (AggregateFunction::Sum(expr), DataType::integer(wide, scale)),
+        "min" => (AggregateFunction::Min(expr), ty),
+        "max" => (AggregateFunction::Max(expr), ty),
+        _ => bail!("unsupported aggregate: {name}"),
+    })
 }
 
 fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {

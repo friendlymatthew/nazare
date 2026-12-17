@@ -43,6 +43,7 @@ impl<'a> PreparedQuery<'a> {
 
         let first_read = match plan.output.row_count {
             RowCount::Known(0) => None,
+            RowCount::Known(_) if plan.output.buffers().next().is_none() => None,
             RowCount::Known(rows) => {
                 let ranges = output_ranges(&plan.output, rows, |_| None);
                 Some(Readback::new(gpu, buffers, ranges)?)
@@ -67,7 +68,10 @@ impl<'a> PreparedQuery<'a> {
         let gpu = self.gpu;
         let output = &self.output;
         let Some(first) = &self.first_read else {
-            return decode_rows(output, 0, |_| &[]);
+            let RowCount::Known(rows) = output.row_count else {
+                unreachable!()
+            };
+            return decode_rows(output, rows, |_| &[]);
         };
 
         let submission = gpu::submit(gpu, &self.kernels, &self.resources.clear, first);

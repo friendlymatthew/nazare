@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{compact, kernel::KernelBuilder, project};
+use super::{aggregate, compact, kernel::KernelBuilder, project};
 use crate::{
     gpu::{GpuLimits, RawBuffer},
     query::{
@@ -80,6 +80,10 @@ pub struct MaterializedColumn {
 /// physical representation shared by shader generation and readback
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BufferLayout {
+    /// one scalar known at compile time, including null for empty aggregates
+    Constant(Option<u64>),
+    /// one word offset in the final reduction record, with count at offset zero
+    Aggregate { values: BufferId, offset: usize },
     /// fixed values, packed integers or dictionary codes
     Words { values: BufferId, bits: u32 },
     Utf8 {
@@ -92,6 +96,8 @@ pub enum BufferLayout {
 impl BufferLayout {
     pub fn buffers(self) -> impl Iterator<Item = BufferId> {
         let ids = match self {
+            Self::Constant(_) => [None; 3],
+            Self::Aggregate { values, .. } => [Some(values), None, None],
             Self::Words { values, .. } => [Some(values), None, None],
             Self::Utf8 {
                 offsets,
@@ -232,7 +238,12 @@ impl<'a> Compiler<'a> {
         rows: usize,
         predicates: &[&Expr],
     ) -> Result<OutputLayout> {
-        let Output::Materialize { fields, strategy } = output;
+        let (fields, strategy) = match output {
+            Output::Aggregate(aggregates) => {
+                return aggregate::compile(self, rows, predicates, aggregates);
+            }
+            Output::Materialize { fields, strategy } => (fields, strategy),
+        };
         ensure!(
             predicates.is_empty() == matches!(strategy, Materialization::Direct),
             "inconsistent materialization strategy"
@@ -619,7 +630,9 @@ mod tests {
         let logical = Binder::new(&catalog).try_bind(&stmt)?;
         let mut physical = PhysicalPlanner::new(&catalog).plan(&logical)?;
         let pipeline = &mut physical.pipelines[0];
-        let Output::Materialize { fields, strategy } = &mut pipeline.output;
+        let Output::Materialize { fields, strategy } = &mut pipeline.output else {
+            panic!("expected materialization")
+        };
         let predicate = Expr::from(fields.pop().unwrap());
         *strategy = Materialization::Compact(Default::default());
         pipeline.operators.push(Operator::Filter {
