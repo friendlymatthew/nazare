@@ -219,7 +219,6 @@ impl<'a> PhysicalPlanner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::logical::{AggregateFunction, AggregateValue};
     use crate::{
         DataType, IntegerType,
         gpu::GpuContext,
@@ -230,7 +229,7 @@ mod tests {
     use std::ptr;
 
     fn places() -> Result<Catalog> {
-        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();
         let population = Field {
             name: "population".into(),
@@ -265,49 +264,77 @@ mod tests {
         let column = Column::upload_packed(&gpu, key, &[1, 2, 1])?;
         catalog.register("items", Table::new([column])?)?;
 
-        for suffix in ["", " group by k"] {
-            let sql = format!("select count(*) as n, count(k) as copies from items{suffix}");
-            let logical = optimize(&catalog, &sql)?;
-            let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
-            let pipeline = &plan.pipelines[0];
+        let planner = PhysicalPlanner::new(&catalog);
+        let sql = "select count(*) as n, count(k) as copies from items";
+        let global = optimize(&catalog, sql)?;
+        insta::assert_snapshot!(planner.plan(&global)?, @"
+        Pipeline 0
+          Scan rows=3
+          GlobalAggregate
+            n = COUNT(*)
+            copies = COUNT(*)
+        ");
 
-            let Output::Aggregate { strategy, outputs } = &pipeline.output else {
-                panic!("expected aggregation");
-            };
-            let Input::Scan { columns, .. } = &pipeline.input else {
-                panic!("expected scan");
-            };
-
-            assert_eq!(outputs.len(), 2);
-            assert_eq!(outputs[0].field.field_ref.name, "n");
-            assert_eq!(outputs[1].field.field_ref.name, "copies");
-            for output in *outputs {
-                assert!(matches!(
-                    output.value,
-                    AggregateValue::Function(AggregateFunction::Count)
-                ));
-            }
-
-            if suffix.is_empty() {
-                assert_eq!(*strategy, AggregateStrategy::Global);
-                assert!(columns.is_empty());
-            } else {
-                // the key is needed to form groups even though it isn't projected
-                assert_eq!(columns.len(), 1);
-                assert_eq!(
-                    *strategy,
-                    AggregateStrategy::Grouped {
-                        key: columns[0].output.id,
-                    }
-                );
-            }
-        }
+        // the key is needed to form groups even though it isn't projected
+        let grouped = optimize(&catalog, &format!("{sql} group by k"))?;
+        insta::assert_snapshot!(planner.plan(&grouped)?, @"
+        Pipeline 0
+          Scan rows=3
+            #0 = k
+          GroupedAggregate key=#0
+            n = COUNT(*)
+            copies = COUNT(*)
+        ");
 
         Ok(())
     }
 
     #[test]
-    #[ignore = "requires a gpu"]
+    fn plans_filtered_aggregates() -> Result<()> {
+        let catalog = places()?;
+        let logical = optimize(
+            &catalog,
+            "select sum(population * 2) as total, min(population) as smallest,
+                    max(population) as largest, sum(population * 2) as repeated
+             from places where population > 3000000",
+        )?;
+        let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        insta::assert_snapshot!(plan, @"
+        Pipeline 0
+          Scan rows=2
+            #0 = population
+          Filter (#0 > 3000000)
+          GlobalAggregate
+            total = SUM((#0 * 2))
+            smallest = MIN(#0)
+            largest = MAX(#0)
+            repeated = SUM((#0 * 2))
+        ");
+
+        Ok(())
+    }
+
+    #[test]
+    fn plans_projected_group_key() -> Result<()> {
+        let catalog = places()?;
+        let logical = optimize(
+            &catalog,
+            "select count(*) as n, population as size from places group by population",
+        )?;
+        let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        insta::assert_snapshot!(plan, @"
+        Pipeline 0
+          Scan rows=2
+            #0 = population
+          GroupedAggregate key=#0
+            n = COUNT(*)
+            size = #0
+        ");
+
+        Ok(())
+    }
+
+    #[test]
     fn plans_optimized_scan() -> Result<()> {
         let catalog = places()?;
         let logical = optimize(
@@ -315,6 +342,17 @@ mod tests {
             "select country, city, country as name from places",
         )?;
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        insta::assert_snapshot!(plan, @"
+        Pipeline 0
+          Scan rows=2
+            #3 = country
+            #4 = city
+            #5 = country
+          Materialize Direct
+            country = #3
+            city = #4
+            name = #5
+        ");
 
         let [pipeline] = plan.pipelines.as_slice() else {
             panic!("expected one pipeline");
@@ -353,11 +391,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a gpu"]
     fn plans_filtered_projection() -> Result<()> {
         let catalog = places()?;
         let logical = optimize(&catalog, "select city from places where country = 'France'")?;
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        insta::assert_snapshot!(plan, @r#"
+        Pipeline 0
+          Scan rows=2
+            #1 = city
+            #2 = country
+          Filter (#2 = "France")
+          Project
+            #3 = #1
+          Materialize Compact(Stable)
+            city = #3
+        "#);
 
         let [pipeline] = plan.pipelines.as_slice() else {
             panic!("expected one pipeline");
@@ -394,7 +442,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a gpu"]
     fn borrows_projection_including_computed_values() -> Result<()> {
         let catalog = places()?;
         let logical = optimize(
@@ -402,6 +449,20 @@ mod tests {
             "select city as place, population > 3000000 as large, city from places",
         )?;
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        insta::assert_snapshot!(plan, @"
+        Pipeline 0
+          Scan rows=2
+            #0 = population
+            #1 = city
+          Project
+            #3 = #1
+            #4 = (#0 > 3000000)
+            #5 = #1
+          Materialize Direct
+            place = #3
+            large = #4
+            city = #5
+        ");
         let pipeline = &plan.pipelines[0];
 
         let LogicalPlan::Projection { assignments, .. } = &logical else {
@@ -428,7 +489,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a gpu"]
     fn rejects_invalid_scan() -> Result<()> {
         let mut catalog = places()?;
         let logical = optimize(&catalog, "select city from places")?;
