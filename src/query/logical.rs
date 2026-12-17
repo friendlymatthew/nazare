@@ -41,7 +41,7 @@ pub struct Assignment {
     pub expr: Expr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AggregateFunction {
     Count,
     Sum(Expr),

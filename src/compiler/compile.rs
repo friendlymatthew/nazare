@@ -8,9 +8,7 @@ use crate::{
     query::{
         expr::Expr,
         logical::ColumnId,
-        physical::{
-            AggregateStrategy, Input, Materialization, Operator, Output, PhysicalPlan, Pipeline,
-        },
+        physical::{Input, Materialization, Operator, Output, PhysicalPlan, Pipeline},
     },
     storage::{Column, ColumnStorage, Dictionary, FieldRef},
 };
@@ -84,8 +82,12 @@ pub struct MaterializedColumn {
 pub enum BufferLayout {
     /// one scalar known at compile time, including null for empty aggregates
     Constant(Option<u64>),
-    /// one word offset in the final reduction record, with count at offset zero
-    Aggregate { values: BufferId, offset: usize },
+    /// word offset and stride in reduction records with count at offset zero
+    Aggregate {
+        values: BufferId,
+        offset: usize,
+        stride: usize,
+    },
     /// fixed values, packed integers or dictionary codes
     Words { values: BufferId, bits: u32 },
     Utf8 {
@@ -242,14 +244,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<OutputLayout> {
         let (fields, strategy) = match output {
             Output::Aggregate { strategy, outputs } => {
-                return match strategy {
-                    AggregateStrategy::Global => {
-                        aggregate::compile(self, rows, predicates, outputs)
-                    }
-                    AggregateStrategy::Grouped { .. } => {
-                        bail!("grouped aggregation execution is not supported yet")
-                    }
-                };
+                return aggregate::compile(self, rows, predicates, *strategy, outputs);
             }
             Output::Materialize { fields, strategy } => (fields, strategy),
         };

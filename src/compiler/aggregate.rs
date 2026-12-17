@@ -13,46 +13,136 @@ use crate::{
     query::{
         expr::Expr,
         logical::{AggregateFunction, AggregateOutput, AggregateValue},
+        physical::AggregateStrategy,
     },
 };
 
 const BLOCK: usize = 128;
 
-// each block writes one record: a shared count, two words per sum and one per extremum
-struct Reduction<'a> {
-    function: &'a AggregateFunction,
-    offset: usize,
+// word zero counts contributing rows even when count is omitted from select
+pub(super) struct AccumulatorPlan<'a> {
+    pub width: usize,
+    pub reductions: Vec<Reduction<'a>>,
+    pub outputs: Vec<Source>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Key,
+    State(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReductionOp {
+    Sum,
+    Min,
+    Max,
+}
+
+pub(super) struct Reduction<'a> {
+    pub op: ReductionOp,
+    pub argument: &'a Expr,
+    pub offset: usize,
+}
+
+impl<'a> AccumulatorPlan<'a> {
+    fn new(outputs: &'a [AggregateOutput]) -> Self {
+        let mut plan = Self {
+            width: 1,
+            reductions: Vec::new(),
+            outputs: Vec::with_capacity(outputs.len()),
+        };
+
+        for output in outputs {
+            let source = match &output.value {
+                AggregateValue::Key(_) => Source::Key,
+                AggregateValue::Function(function) => Source::State(plan.register(function)),
+            };
+
+            plan.outputs.push(source);
+        }
+
+        plan
+    }
+
+    fn register(&mut self, function: &'a AggregateFunction) -> usize {
+        let (op, argument) = match function {
+            AggregateFunction::Count => return 0,
+            AggregateFunction::Sum(arg) => (ReductionOp::Sum, arg),
+            AggregateFunction::Min(arg) => (ReductionOp::Min, arg),
+            AggregateFunction::Max(arg) => (ReductionOp::Max, arg),
+        };
+
+        if let Some(existing) = self
+            .reductions
+            .iter()
+            .find(|r| r.op == op && r.argument == argument)
+        {
+            return existing.offset;
+        }
+
+        let offset = self.width;
+        self.width += match op {
+            ReductionOp::Sum => 2,
+            ReductionOp::Min | ReductionOp::Max => 1,
+        };
+
+        self.reductions.push(Reduction {
+            op,
+            argument,
+            offset,
+        });
+        offset
+    }
 }
 
 pub(super) fn compile(
     compiler: &mut Compiler<'_>,
     rows: usize,
     predicates: &[&Expr],
+    strategy: AggregateStrategy,
     outputs: &[AggregateOutput],
 ) -> Result<OutputLayout> {
-    let mut width = 1;
-    let mut reductions = Vec::new();
+    let plan = AccumulatorPlan::new(outputs);
 
-    for output in outputs {
-        let AggregateValue::Function(function) = &output.value else {
-            anyhow::bail!("global aggregation has no grouping key");
-        };
+    let (layouts, row_count) = match strategy {
+        AggregateStrategy::Global => {
+            let layouts = global(compiler, rows, predicates, &plan)?;
+            (layouts, RowCount::Known(1))
+        }
+        AggregateStrategy::Grouped { .. } => {
+            anyhow::bail!("grouped aggregation execution is not supported yet")
+        }
+    };
 
-        let offset = match function {
-            AggregateFunction::Count => 0,
-            _ => {
-                let offset = width;
-                width += if matches!(function, AggregateFunction::Sum(_)) {
-                    2
-                } else {
-                    1
-                };
-                offset
-            }
-        };
+    ensure!(
+        outputs.len() == layouts.len(),
+        "aggregate output count mismatch"
+    );
 
-        reductions.push(Reduction { function, offset });
+    let mut columns = Vec::with_capacity(outputs.len());
+
+    for (output, layout) in outputs.iter().zip(layouts) {
+        columns.push(OutputColumn {
+            field: output.field.field_ref.clone(),
+            value: MaterializedColumn {
+                layout,
+                dictionary: None,
+            },
+        });
     }
+
+    Ok(OutputLayout { columns, row_count })
+}
+
+fn global(
+    compiler: &mut Compiler<'_>,
+    rows: usize,
+    predicates: &[&Expr],
+    plan: &AccumulatorPlan<'_>,
+) -> Result<Vec<BufferLayout>> {
+    let width = plan.width;
+    let reductions = &plan.reductions;
 
     let values = if rows == 0 {
         // validate predicates even when the table has no rows to dispatch
@@ -60,7 +150,7 @@ pub(super) fn compile(
             compiler,
             &mut KernelBuilder::new(BLOCK as u32)?,
             predicates,
-            &reductions,
+            reductions,
         )?;
 
         None
@@ -100,10 +190,10 @@ pub(super) fn compile(
                     }}"
                 ));
             } else {
-                load_rows(compiler, &mut kernel, predicates, &reductions)?;
+                load_rows(compiler, &mut kernel, predicates, reductions)?;
             }
 
-            reduce(&mut kernel, &reductions, width, output)?;
+            reduce(&mut kernel, reductions, width, output)?;
             let globals = format!("var<workgroup> state: array<array<u32, {width}>, {BLOCK}>;");
             compiler
                 .dispatches
@@ -118,30 +208,23 @@ pub(super) fn compile(
         }
     };
 
-    let columns = outputs
+    plan.outputs
         .iter()
-        .zip(reductions)
-        .map(|(output, reduction)| {
-            let offset = reduction.offset;
-            let layout = match values {
-                Some(values) => BufferLayout::Aggregate { values, offset },
-                None => BufferLayout::Constant((offset == 0).then_some(rows as u64)),
+        .map(|source| {
+            let Source::State(offset) = *source else {
+                anyhow::bail!("global aggregation has no grouping key");
             };
 
-            OutputColumn {
-                field: output.field.field_ref.clone(),
-                value: MaterializedColumn {
-                    layout,
-                    dictionary: None,
+            Ok(match values {
+                Some(values) => BufferLayout::Aggregate {
+                    values,
+                    offset,
+                    stride: width,
                 },
-            }
+                None => BufferLayout::Constant((offset == 0).then_some(rows as u64)),
+            })
         })
-        .collect();
-
-    Ok(OutputLayout {
-        columns,
-        row_count: RowCount::Known(1),
-    })
+        .collect()
 }
 
 fn load_rows(
@@ -168,25 +251,15 @@ fn load_rows(
     ));
 
     for reduction in reductions {
-        let arg = match reduction.function {
-            AggregateFunction::Count => continue,
-            AggregateFunction::Sum(arg)
-            | AggregateFunction::Min(arg)
-            | AggregateFunction::Max(arg) => arg,
-        };
+        let arg = reduction.argument;
 
         let offset = reduction.offset;
         let value = expr::lower(arg, compiler, kernel)?;
         let word = expr::encode_word(&value, arg.data_type())?;
         kernel.emit(format_args!("state[lane][{offset}] = {word};"));
 
-        if matches!(reduction.function, AggregateFunction::Sum(_)) {
-            // sign extend before summation so negative inputs and carries are exact
-            let high = if signed(arg) {
-                format!("select(0u, 0xffffffffu, state[lane][{offset}] >= 0x80000000u)")
-            } else {
-                "0u".into()
-            };
+        if reduction.op == ReductionOp::Sum {
+            let high = sum_high_word(arg, &format!("state[lane][{offset}]"));
             kernel.emit(format_args!("state[lane][{}] = {high};", offset + 1));
         }
     }
@@ -196,7 +269,16 @@ fn load_rows(
     Ok(())
 }
 
-fn signed(arg: &Expr) -> bool {
+// sign extend each input before adding the carry from the low word
+pub(super) fn sum_high_word(arg: &Expr, low: &str) -> String {
+    if signed(arg) {
+        format!("select(0u, 0xffffffffu, {low} >= 0x80000000u)")
+    } else {
+        "0u".into()
+    }
+}
+
+pub(super) fn signed(arg: &Expr) -> bool {
     matches!(
         arg.data_type(),
         DataType::Integer {
@@ -230,9 +312,8 @@ fn reduce(
 
     for reduction in reductions {
         let i = reduction.offset;
-        match reduction.function {
-            AggregateFunction::Count => {}
-            AggregateFunction::Sum(_) => {
+        match reduction.op {
+            ReductionOp::Sum => {
                 let hi = i + 1;
 
                 kernel.emit(format_args!(
@@ -243,8 +324,9 @@ fn reduce(
                         state[lane][{i}] = low{i};"
                 ));
             }
-            AggregateFunction::Min(arg) | AggregateFunction::Max(arg) => {
-                let op = if matches!(reduction.function, AggregateFunction::Min(_)) {
+            ReductionOp::Min | ReductionOp::Max => {
+                let arg = reduction.argument;
+                let op = if reduction.op == ReductionOp::Min {
                     "min"
                 } else {
                     "max"
@@ -335,11 +417,34 @@ mod tests {
         1: shader 1 groups=1 bindings=[b1, b2] params=[2]
 
         rows: Known(1)
-        count(*) Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(2), offset: 0 }
-        sum(x * 2) Integer { kind: I64, scale: 0 }: Aggregate { values: BufferId(2), offset: 1 }
-        min(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 3 }
-        max(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 4 }
+        count(*) Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(2), offset: 0, stride: 5 }
+        sum(x * 2) Integer { kind: I64, scale: 0 }: Aggregate { values: BufferId(2), offset: 1, stride: 5 }
+        min(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 3, stride: 5 }
+        max(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 4, stride: 5 }
         ");
+
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_functions_share_state_across_aliases() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let compiled = plan(
+            &gpu,
+            &[1, 2],
+            "select sum(x + 1) as a, min(x), sum(x + 1) as b, max(x), sum(x) from numbers",
+        )?;
+
+        let columns = &compiled.output.columns;
+        assert_eq!(columns[0].field.name, "a");
+        assert_eq!(columns[2].field.name, "b");
+
+        for (column, expected) in columns.iter().zip([1, 3, 1, 4, 5]) {
+            let BufferLayout::Aggregate { offset, .. } = column.value.layout else {
+                panic!("expected aggregate state");
+            };
+            assert_eq!(offset, expected);
+        }
 
         Ok(())
     }

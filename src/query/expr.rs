@@ -32,7 +32,7 @@ pub enum UnaryOp {
 }
 
 /// a scalar expression over the input's logical columns
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Column {
         id: ColumnId,

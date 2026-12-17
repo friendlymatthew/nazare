@@ -30,7 +30,9 @@ pub(super) fn output_ranges(
     output.columns.iter().flat_map(move |column| {
         let (first, second) = match column.value.layout {
             BufferLayout::Constant(_) => (None, None),
-            BufferLayout::Aggregate { values, .. } => (Some((values.0, None)), None),
+            BufferLayout::Aggregate { values, stride, .. } => {
+                (Some((values.0, Some(rows * stride as u64 * 4))), None)
+            }
             BufferLayout::Words { values, bits } => (
                 Some((values.0, Some((rows * u64::from(bits)).div_ceil(32) * 4))),
                 None,
@@ -77,8 +79,12 @@ fn decode_value<'a>(
     Ok(match column.value.layout {
         BufferLayout::Constant(Some(value)) => scalar(ty, value)?,
         BufferLayout::Constant(None) => ScalarValue::Null(ty),
-        BufferLayout::Aggregate { values, offset } => {
-            let data = words(values);
+        BufferLayout::Aggregate {
+            values,
+            offset,
+            stride,
+        } => {
+            let data = &words(values)[row * stride..];
             if offset == 0 {
                 ScalarValue::from(u64::from(data[0]))
             } else if data[0] == 0 {
