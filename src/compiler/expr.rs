@@ -45,6 +45,11 @@ pub(super) fn lower(
             left, op, right, ..
         } => {
             let token = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Subtract => "-",
+                BinaryOp::Multiply => "*",
+                BinaryOp::Divide => "/",
+                BinaryOp::Modulo => "%",
                 BinaryOp::Equal => "==",
                 BinaryOp::NotEqual => "!=",
                 BinaryOp::LessThan => "<",
@@ -53,7 +58,6 @@ pub(super) fn lower(
                 BinaryOp::GreaterThanOrEqual => ">=",
                 BinaryOp::And => "&&",
                 BinaryOp::Or => "||",
-                _ => bail!("unsupported filter operator: {op:?}"),
             };
 
             let lhs = lower(left, compiler, kernel)?;

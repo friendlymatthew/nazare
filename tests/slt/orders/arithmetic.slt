@@ -1,0 +1,20 @@
+# integer division truncates toward zero and the remainder follows the dividend
+query III
+SELECT quantity, (quantity - 10) / 3 AS quotient, (quantity - 10) % 3 AS remainder
+FROM orders WHERE id <= 5;
+----
+5 -1 -2
+15 1 2
+20 3 1
+10 0 0
+0 -3 -1
+
+# use a literal divisor in the filter and project a nested expression
+query II
+SELECT id, (quantity + 1) * 2 AS doubled FROM orders WHERE quantity % 2 = 0;
+----
+3 42
+4 22
+5 2
+7 22
+9 34

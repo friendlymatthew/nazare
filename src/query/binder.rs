@@ -328,45 +328,91 @@ fn bind_binary(op: &ast::BinaryOperator, mut left: Expr, mut right: Expr) -> Res
         Sql::GtEq => BinaryOp::GreaterThanOrEqual,
         Sql::And => BinaryOp::And,
         Sql::Or => BinaryOp::Or,
-        _ => bail!("unsupported binary operator: {op}"),
+        Sql::Plus => BinaryOp::Add,
+        Sql::Minus => BinaryOp::Subtract,
+        Sql::Multiply => BinaryOp::Multiply,
+        Sql::Divide => BinaryOp::Divide,
+        Sql::Modulo => BinaryOp::Modulo,
+        _ => bail!("unsupported binary op {op:?}"),
     };
 
-    if matches!(op, BinaryOp::And | BinaryOp::Or) {
-        ensure!(
-            left.data_type() == DataType::Boolean && right.data_type() == DataType::Boolean,
-            "logical operators require boolean operands"
-        );
-    } else {
-        coerce_integer_literal(&mut left, right.data_type())?;
-        coerce_integer_literal(&mut right, left.data_type())?;
-        ensure!(
-            left.data_type() == right.data_type(),
-            "incompatible comparison types: {:?} and {:?}",
-            left.data_type(),
-            right.data_type()
-        );
-    }
+    let result_type = match op {
+        BinaryOp::And | BinaryOp::Or => {
+            ensure!(
+                left.data_type() == DataType::Boolean && right.data_type() == DataType::Boolean,
+                "logical operators require boolean operands"
+            );
+
+            DataType::Boolean
+        }
+
+        _ => {
+            coerce_integer_literal(&mut left, right.data_type())?;
+            coerce_integer_literal(&mut right, left.data_type())?;
+
+            let ty = left.data_type();
+
+            ensure!(ty == right.data_type(), "incompatible operand types");
+
+            match op {
+                BinaryOp::Add
+                | BinaryOp::Subtract
+                | BinaryOp::Multiply
+                | BinaryOp::Divide
+                | BinaryOp::Modulo => {
+                    ensure!(
+                        matches!(
+                            ty,
+                            DataType::Integer {
+                                kind: IntegerType::I32 | IntegerType::U32,
+                                scale: 0,
+                            }
+                        ),
+                        "arithmetic requires unscaled 32-bit integers"
+                    );
+
+                    // restrict divisors until kernels can report arithmetic errors :P
+                    if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
+                        let nonzero = match &right {
+                            Expr::Literal(ScalarValue::I32 { units, .. }) => *units != 0,
+                            Expr::Literal(ScalarValue::U32 { units, .. }) => *units != 0,
+                            _ => bail!("only literal divisors are supported"),
+                        };
+
+                        ensure!(nonzero, "division by zero");
+                    }
+
+                    ty
+                }
+                _ => DataType::Boolean,
+            }
+        }
+    };
 
     Ok(Expr::Binary {
         left: Box::new(left),
         op,
         right: Box::new(right),
-        result_type: DataType::Boolean,
+        result_type,
     })
 }
 
-// rescale whole-number literals exactly before comparing them to stored integers
+// match whole-number literals to the other operand's integer type and scale
 fn coerce_integer_literal(expr: &mut Expr, target: DataType) -> Result<()> {
     let Expr::Literal(ScalarValue::U64 { units, scale: 0 }) = expr else {
         return Ok(());
     };
+
     let DataType::Integer { kind, scale } = target else {
         return Ok(());
     };
+
     let mut units = *units;
+
     for _ in 0..scale {
         units = units.checked_mul(10).context("scaled literal overflow")?;
     }
+
     *expr = Expr::Literal(match kind {
         IntegerType::I32 => ScalarValue::I32 {
             units: units.try_into()?,
@@ -382,6 +428,7 @@ fn coerce_integer_literal(expr: &mut Expr, target: DataType) -> Result<()> {
         },
         IntegerType::U64 => ScalarValue::U64 { units, scale },
     });
+
     Ok(())
 }
 
@@ -396,6 +443,44 @@ mod tests {
 
     fn parse(sql: &str) -> Statement {
         Parser::parse_sql(&GenericDialect, sql).unwrap().remove(0)
+    }
+
+    #[test]
+    fn division_and_modulo_require_nonzero_literals() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = |name: &str, kind| Field {
+            name: name.into(),
+            data_type: DataType::integer(kind, 0),
+        };
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, field("qty", IntegerType::I32), &[5i32])?,
+                Column::upload_fixed(&gpu, field("id", IntegerType::U32), &[1u32])?,
+            ])?,
+        )?;
+
+        for (name, kind) in [("qty", IntegerType::I32), ("id", IntegerType::U32)] {
+            for op in ["/", "%"] {
+                let bind = |rhs: &str| {
+                    let sql = format!("select {name} {op} {rhs} as result from orders");
+                    Binder::new(&catalog).try_bind(&parse(&sql))
+                };
+                let LogicalPlan::Projection { assignments, .. } = bind("2")? else {
+                    panic!("expected projection")
+                };
+                assert_eq!(assignments[0].expr.data_type(), DataType::integer(kind, 0));
+                assert_eq!(bind("0").unwrap_err().to_string(), "division by zero");
+                for rhs in [name, &format!("({name} + 1)")] {
+                    assert_eq!(
+                        bind(rhs).unwrap_err().to_string(),
+                        "only literal divisors are supported"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
