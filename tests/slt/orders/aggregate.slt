@@ -34,3 +34,10 @@ query I
 SELECT COUNT(*) FROM orders WHERE quantity = 10;
 ----
 2
+
+# share a computed argument across distinct aggregates after filtering
+query III
+SELECT SUM(id * quantity), MAX(id * quantity), MIN(id * quantity)
+FROM orders WHERE quantity > 10;
+----
+384 150 30

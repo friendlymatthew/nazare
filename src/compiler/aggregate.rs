@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::{
     BufferId, BufferLayout, MaterializedColumn, OutputColumn, OutputLayout, RowCount,
@@ -12,175 +12,156 @@ use crate::{
     DataType, IntegerType,
     query::{
         expr::Expr,
-        logical::{AggregateFunction, AggregateOutput, AggregateValue},
-        physical::AggregateStrategy,
+        physical::{
+            Accumulator, AggregateInput, AggregatePlan, AggregateSchedule, ExprId, FinalizeExpr,
+            Grid, ReductionOp,
+        },
     },
 };
 
-const BLOCK: usize = 128;
-
-// word zero counts contributing rows even when count is omitted from select
-pub(super) struct AccumulatorPlan<'a> {
-    pub width: usize,
-    pub reductions: Vec<Reduction<'a>>,
-    pub outputs: Vec<Source>,
+// word zero counts contributing rows and each sum occupies two words
+struct AccumulatorLayout {
+    width: usize,
+    offsets: Vec<usize>,
+    reductions: Vec<Reduction>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Source {
-    Key,
-    State(usize),
+struct Reduction {
+    op: ReductionOp,
+    argument: ExprId,
+    signed: bool,
+    offset: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReductionOp {
-    Sum,
-    Min,
-    Max,
-}
+impl AccumulatorLayout {
+    fn new(plan: &AggregatePlan<'_>) -> Result<Self> {
+        let mut width = 1;
+        let mut offsets = Vec::with_capacity(plan.accumulators.len());
+        let mut reductions = Vec::new();
 
-pub(super) struct Reduction<'a> {
-    pub op: ReductionOp,
-    pub argument: &'a Expr,
-    pub offset: usize,
-}
-
-impl<'a> AccumulatorPlan<'a> {
-    fn new(outputs: &'a [AggregateOutput]) -> Self {
-        let mut plan = Self {
-            width: 1,
-            reductions: Vec::new(),
-            outputs: Vec::with_capacity(outputs.len()),
-        };
-
-        for output in outputs {
-            let source = match &output.value {
-                AggregateValue::Key(_) => Source::Key,
-                AggregateValue::Function(function) => Source::State(plan.register(function)),
-            };
-
-            plan.outputs.push(source);
+        for &accumulator in &plan.accumulators {
+            match accumulator {
+                Accumulator::Count => offsets.push(0),
+                Accumulator::Reduce(op, argument) => {
+                    let expr = plan
+                        .schedule
+                        .input()
+                        .expressions
+                        .get(argument.0)
+                        .context("unknown aggregate expression")?;
+                    offsets.push(width);
+                    reductions.push(Reduction {
+                        op,
+                        argument,
+                        signed: signed(expr),
+                        offset: width,
+                    });
+                    width += accumulator.words();
+                }
+            }
         }
 
-        plan
-    }
-
-    fn register(&mut self, function: &'a AggregateFunction) -> usize {
-        let (op, argument) = match function {
-            AggregateFunction::Count => return 0,
-            AggregateFunction::Sum(arg) => (ReductionOp::Sum, arg),
-            AggregateFunction::Min(arg) => (ReductionOp::Min, arg),
-            AggregateFunction::Max(arg) => (ReductionOp::Max, arg),
-        };
-
-        if let Some(existing) = self
-            .reductions
-            .iter()
-            .find(|r| r.op == op && r.argument == argument)
-        {
-            return existing.offset;
-        }
-
-        let offset = self.width;
-        self.width += match op {
-            ReductionOp::Sum => 2,
-            ReductionOp::Min | ReductionOp::Max => 1,
-        };
-
-        self.reductions.push(Reduction {
-            op,
-            argument,
-            offset,
-        });
-        offset
+        Ok(Self {
+            width,
+            offsets,
+            reductions,
+        })
     }
 }
 
 pub(super) fn compile(
     compiler: &mut Compiler<'_>,
-    rows: usize,
-    predicates: &[&Expr],
-    strategy: AggregateStrategy,
-    outputs: &[AggregateOutput],
+    plan: &AggregatePlan<'_>,
 ) -> Result<OutputLayout> {
-    let plan = AccumulatorPlan::new(outputs);
-
-    let (layouts, row_count) = match strategy {
-        AggregateStrategy::Global => {
-            let layouts = global(compiler, rows, predicates, &plan)?;
-            (layouts, RowCount::Known(1))
+    let layout = AccumulatorLayout::new(plan)?;
+    let states: Vec<BufferLayout> = match &plan.schedule {
+        AggregateSchedule::Metadata { input, values } => {
+            expr::validate(compiler, &input.predicates)?;
+            expr::validate(compiler, &input.expressions)?;
+            values.iter().copied().map(BufferLayout::Constant).collect()
         }
-        AggregateStrategy::Grouped { .. } => {
+        AggregateSchedule::Reduce {
+            input,
+            rows,
+            partials,
+        } => {
+            let mut state = pass(compiler, *rows, &layout, ReductionInput::Rows(input))?;
+            for &grid in partials {
+                state = pass(compiler, grid, &layout, ReductionInput::Partials(state))?;
+            }
+            layout
+                .offsets
+                .iter()
+                .map(|&offset| BufferLayout::Aggregate {
+                    values: state,
+                    offset,
+                    stride: layout.width,
+                })
+                .collect()
+        }
+        AggregateSchedule::Grouped { .. } => {
             anyhow::bail!("grouped aggregation execution is not supported yet")
         }
     };
 
-    ensure!(
-        outputs.len() == layouts.len(),
-        "aggregate output count mismatch"
-    );
+    let mut columns = Vec::with_capacity(plan.outputs.len());
 
-    let mut columns = Vec::with_capacity(outputs.len());
+    for output in &plan.outputs {
+        let FinalizeExpr::State(id) = output.value else {
+            anyhow::bail!("global aggregation has no grouping key");
+        };
+        let buffer = *states.get(id.0).context("unknown accumulator")?;
 
-    for (output, layout) in outputs.iter().zip(layouts) {
         columns.push(OutputColumn {
             field: output.field.field_ref.clone(),
             value: MaterializedColumn {
-                layout,
+                layout: buffer,
                 dictionary: None,
             },
         });
     }
 
-    Ok(OutputLayout { columns, row_count })
+    Ok(OutputLayout {
+        columns,
+        row_count: RowCount::Known(1),
+    })
 }
 
-fn global(
+enum ReductionInput<'a> {
+    Rows(&'a AggregateInput<'a>),
+    Partials(BufferId),
+}
+
+fn pass(
     compiler: &mut Compiler<'_>,
-    rows: usize,
-    predicates: &[&Expr],
-    plan: &AccumulatorPlan<'_>,
-) -> Result<Vec<BufferLayout>> {
-    let width = plan.width;
-    let reductions = &plan.reductions;
+    grid: Grid,
+    layout: &AccumulatorLayout,
+    input: ReductionInput<'_>,
+) -> Result<BufferId> {
+    let width = layout.width;
+    ensure!(
+        grid.lanes * width * 4 + 4 <= compiler.limits.max_workgroup_storage_bytes,
+        "too many aggregate values for workgroup memory"
+    );
+    ensure!(
+        grid.lanes.is_power_of_two(),
+        "reduction requires a power-of-two workgroup size"
+    );
+    let blocks = grid.blocks();
+    let bytes = (blocks * width * 4) as u64;
+    ensure!(
+        bytes <= compiler.limits.max_storage_buffer_bytes,
+        "aggregate partials exceed storage buffer limit"
+    );
 
-    let values = if rows == 0 {
-        // validate predicates even when the table has no rows to dispatch
-        load_rows(
-            compiler,
-            &mut KernelBuilder::new(BLOCK as u32)?,
-            predicates,
-            reductions,
-        )?;
+    let output = compiler.scratch(bytes);
+    let mut kernel = KernelBuilder::new(grid)?;
 
-        None
-    } else if width == 1 && predicates.is_empty() {
-        None
-    } else {
-        // reserve space for the uniform block count in finish_blocks
-        ensure!(
-            BLOCK * width * 4 + 4 <= 16384,
-            "too many aggregate values for workgroup memory"
-        );
-
-        let mut len = rows;
-        let mut input = None;
-
-        loop {
-            let blocks = len.div_ceil(BLOCK);
-            let bytes = (blocks * width * 4) as u64;
-            ensure!(
-                bytes <= compiler.limits.max_storage_buffer_bytes,
-                "aggregate partials exceed storage buffer limit"
-            );
-
-            let output = compiler.scratch(bytes);
-            let mut kernel = KernelBuilder::new(BLOCK as u32)?;
-
-            if let Some(input) = input {
-                let src = kernel.bind(input, Access::Read)?;
-                kernel.emit(format_args!(
-                    "
+    match input {
+        ReductionInput::Partials(input) => {
+            let src = kernel.bind(input, Access::Read)?;
+            kernel.emit(format_args!(
+                "
                     if row < params[0] {{
                         for (var i = 0u; i < {width}u; i++) {{
                             state[lane][i] = {src}[row * {width}u + i];
@@ -188,54 +169,27 @@ fn global(
                     }} else {{
                         state[lane][0] = 0u;
                     }}"
-                ));
-            } else {
-                load_rows(compiler, &mut kernel, predicates, reductions)?;
-            }
-
-            reduce(&mut kernel, reductions, width, output)?;
-            let globals = format!("var<workgroup> state: array<array<u32, {width}>, {BLOCK}>;");
-            compiler
-                .dispatches
-                .push(kernel.finish_blocks(len, &globals)?);
-
-            if blocks == 1 {
-                break Some(output);
-            }
-
-            len = blocks;
-            input = Some(output);
+            ));
         }
-    };
+        ReductionInput::Rows(input) => load_rows(compiler, &mut kernel, input, layout)?,
+    }
 
-    plan.outputs
-        .iter()
-        .map(|source| {
-            let Source::State(offset) = *source else {
-                anyhow::bail!("global aggregation has no grouping key");
-            };
-
-            Ok(match values {
-                Some(values) => BufferLayout::Aggregate {
-                    values,
-                    offset,
-                    stride: width,
-                },
-                None => BufferLayout::Constant((offset == 0).then_some(rows as u64)),
-            })
-        })
-        .collect()
+    reduce(&mut kernel, &layout.reductions, width, output)?;
+    let lanes = grid.lanes;
+    let globals = format!("var<workgroup> state: array<array<u32, {width}>, {lanes}>;");
+    compiler.dispatches.push(kernel.finish_blocks(&globals)?);
+    Ok(output)
 }
 
 fn load_rows(
     compiler: &Compiler<'_>,
     kernel: &mut KernelBuilder,
-    predicates: &[&Expr],
-    reductions: &[Reduction<'_>],
+    input: &AggregateInput<'_>,
+    layout: &AccumulatorLayout,
 ) -> Result<()> {
     let mut condition = String::from("row < params[0]");
 
-    for predicate in predicates {
+    for predicate in &input.predicates {
         write!(
             condition,
             " && ({})",
@@ -250,16 +204,19 @@ fn load_rows(
             state[lane][0] = 1u;"
     ));
 
-    for reduction in reductions {
-        let arg = reduction.argument;
-
-        let offset = reduction.offset;
+    for (id, arg) in input.expressions.iter().enumerate() {
         let value = expr::lower(arg, compiler, kernel)?;
         let word = expr::encode_word(&value, arg.data_type())?;
-        kernel.emit(format_args!("state[lane][{offset}] = {word};"));
+        kernel.emit(format_args!("let expr{id} = {word};"));
+    }
+
+    for reduction in &layout.reductions {
+        let offset = reduction.offset;
+        let id = reduction.argument.0;
+        kernel.emit(format_args!("state[lane][{offset}] = expr{id};"));
 
         if reduction.op == ReductionOp::Sum {
-            let high = sum_high_word(arg, &format!("state[lane][{offset}]"));
+            let high = sum_high_word(reduction.signed, &format!("expr{id}"));
             kernel.emit(format_args!("state[lane][{}] = {high};", offset + 1));
         }
     }
@@ -270,15 +227,15 @@ fn load_rows(
 }
 
 // sign extend each input before adding the carry from the low word
-pub(super) fn sum_high_word(arg: &Expr, low: &str) -> String {
-    if signed(arg) {
+fn sum_high_word(signed: bool, low: &str) -> String {
+    if signed {
         format!("select(0u, 0xffffffffu, {low} >= 0x80000000u)")
     } else {
         "0u".into()
     }
 }
 
-pub(super) fn signed(arg: &Expr) -> bool {
+fn signed(arg: &Expr) -> bool {
     matches!(
         arg.data_type(),
         DataType::Integer {
@@ -290,7 +247,7 @@ pub(super) fn signed(arg: &Expr) -> bool {
 
 fn reduce(
     kernel: &mut KernelBuilder,
-    reductions: &[Reduction<'_>],
+    reductions: &[Reduction],
     width: usize,
     output: BufferId,
 ) -> Result<()> {
@@ -307,7 +264,7 @@ fn reduce(
                         state[lane] = state[other];
                     }} else {{
                         state[lane][0] += state[other][0];",
-        BLOCK / 2
+        kernel.lanes() / 2
     ));
 
     for reduction in reductions {
@@ -325,13 +282,12 @@ fn reduce(
                 ));
             }
             ReductionOp::Min | ReductionOp::Max => {
-                let arg = reduction.argument;
                 let op = if reduction.op == ReductionOp::Min {
                     "min"
                 } else {
                     "max"
                 };
-                let ty = if signed(arg) { "i32" } else { "u32" };
+                let ty = if reduction.signed { "i32" } else { "u32" };
 
                 kernel.emit(format_args!("
                         state[lane][{i}] = u32({op}({ty}(state[lane][{i}]), {ty}(state[other][{i}])));"));
@@ -358,6 +314,7 @@ fn reduce(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::physical::REDUCE_BLOCK as BLOCK;
     use crate::{
         ScalarValue,
         catalog::Catalog,
@@ -382,9 +339,44 @@ mod tests {
         let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
 
         compiler::compile(
-            &PhysicalPlanner::new(&catalog).plan(&logical)?,
+            &PhysicalPlanner::new(&catalog)
+                .with_limits(gpu.limits())
+                .plan(&logical)?,
             gpu.limits(),
         )
+    }
+
+    #[test]
+    fn reduction_uses_the_planned_lane_count() -> Result<()> {
+        use crate::query::physical::Output;
+
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = Field {
+            name: "x".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let column = Column::upload_fixed(&gpu, field, &[1i32; 32])?;
+        catalog.register("numbers", Table::new([column])?)?;
+        let stmt = Parser::parse_sql(&GenericDialect, "select sum(x) from numbers")?.remove(0);
+        let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
+        let mut physical = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        let Output::Aggregate(plan) = &mut physical.pipelines[0].output else {
+            panic!("expected aggregate")
+        };
+        let AggregateSchedule::Reduce { rows, .. } = &mut plan.schedule else {
+            panic!("expected reduction")
+        };
+        rows.lanes = 64;
+        let compiled = compiler::compile(&physical, gpu.limits())?;
+        let [dispatch] = compiled.dispatches.as_slice() else {
+            panic!("expected one pass")
+        };
+        compiler::kernel::validate(dispatch);
+        assert!(dispatch.source.contains("@workgroup_size(64)"));
+        assert!(dispatch.source.contains("state: array<array<u32, 3>, 64>"));
+        assert!(dispatch.source.contains("var step = 32u"));
+        Ok(())
     }
 
     #[test]
@@ -423,6 +415,38 @@ mod tests {
         max(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 4, stride: 5 }
         ");
 
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_reductions_share_a_local_expression() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let compiled = plan(
+            &gpu,
+            &[2; BLOCK + 1],
+            "select sum(x * 2), max(x * 2) from numbers where x > 1",
+        )?;
+
+        // only the input and the two partial reduction buffers are needed
+        assert_eq!(compiled.resources.len(), 3);
+        let [first, merge] = compiled.dispatches.as_slice() else {
+            panic!("expected one input pass and one merge");
+        };
+        assert_eq!(first.parameters, [129, 1, 2]);
+        assert!(!merge.source.contains("expr0"));
+        let (_, wgsl) = snapshot::render(&compiled);
+        let locals = wgsl
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("expr0"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!(locals, @"
+        let expr0 = bitcast<u32>((i32(buf0[row]) * i32(params[2])));
+        state[lane][1] = expr0;
+        state[lane][2] = select(0u, 0xffffffffu, expr0 >= 0x80000000u);
+        state[lane][3] = expr0;
+        ");
         Ok(())
     }
 

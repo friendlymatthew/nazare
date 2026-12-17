@@ -134,7 +134,36 @@ pub struct Column {
     row_count: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ColumnBuffers<T> {
+    Words(T, u32),
+    Text(T, T),
+}
+
 impl Column {
+    /// describe the stored buffers while leaving their identifiers to the caller
+    pub(crate) fn buffers<'a, T>(
+        &'a self,
+        mut bind: impl FnMut(&'a RawBuffer) -> T,
+    ) -> Result<ColumnBuffers<T>> {
+        Ok(match self.storage() {
+            ColumnStorage::FixedWidth(buffer) => {
+                let bytes = self
+                    .field()
+                    .data_type
+                    .fixed_width_bytes()
+                    .context("expected fixed-width field")?;
+                ColumnBuffers::Words(bind(buffer), bytes * 8)
+            }
+            ColumnStorage::Packed(buffer) | ColumnStorage::Dictionary { codes: buffer, .. } => {
+                ColumnBuffers::Words(bind(buffer.words().raw()), buffer.width())
+            }
+            ColumnStorage::VariableWidth { offsets, values } => {
+                ColumnBuffers::Text(bind(offsets.raw()), bind(values.raw()))
+            }
+        })
+    }
+
     pub fn fixed_width<T: Pod>(field: Field, buffer: Buffer<T>) -> Result<Self> {
         validate_fixed_width::<T>(field.data_type)?;
 

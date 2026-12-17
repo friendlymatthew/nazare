@@ -1,16 +1,19 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{aggregate, compact, kernel::KernelBuilder, project};
+use super::{aggregate, project};
 use crate::{
     gpu::{GpuLimits, RawBuffer},
     query::{
         expr::Expr,
         logical::ColumnId,
-        physical::{Input, Materialization, Operator, Output, PhysicalPlan, Pipeline},
+        physical::{Input, Output, PhysicalPlan, Pipeline},
     },
-    storage::{Column, ColumnStorage, Dictionary, FieldRef},
+    storage::{Column, ColumnBuffers, ColumnStorage, Dictionary, FieldRef},
 };
 
 #[derive(Debug)]
@@ -128,13 +131,13 @@ impl OutputLayout {
 }
 
 pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPlan> {
-    let [pipeline] = plan.pipelines.as_slice() else {
-        bail!("expected a single pipeline");
-    };
+    plan.validate()?;
+    let pipeline = &plan.pipelines[0];
 
     let mut compiler = Compiler {
         limits,
         columns: HashMap::new(),
+        definitions: &pipeline.definitions,
         existing: HashMap::new(),
         resources: Vec::new(),
         dispatches: Vec::new(),
@@ -157,118 +160,31 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
     })
 }
 
-#[derive(Clone)]
-pub(super) enum ColumnValue<'a> {
-    Materialized(MaterializedColumn),
-    Computed(&'a Expr),
-}
-
 pub(super) struct Compiler<'a> {
     existing: HashMap<&'a RawBuffer, BufferId>,
     pub(super) limits: GpuLimits,
-    columns: HashMap<ColumnId, ColumnValue<'a>>,
+    columns: HashMap<ColumnId, MaterializedColumn>,
+    pub(super) definitions: &'a BTreeMap<ColumnId, &'a Expr>,
     resources: Vec<Resource>,
     pub(super) dispatches: Vec<Dispatch>,
 }
 
 impl<'a> Compiler<'a> {
     fn compile_pipeline(&mut self, pipeline: &Pipeline<'a>) -> Result<OutputLayout> {
-        let rows = self.compile_input(&pipeline.input)?;
-
-        let mut predicates = Vec::new();
-        for operator in &pipeline.operators {
-            self.compile_operator(operator, &mut predicates)?;
-        }
-
-        self.compile_output(&pipeline.output, rows, &predicates)
-    }
-
-    fn compile_input(&mut self, input: &Input<'a>) -> Result<usize> {
-        let Input::Scan { row_count, columns } = input else {
+        let Input::Scan { row_count, columns } = &pipeline.input else {
             bail!("intermediate inputs are not supported yet");
         };
 
         self.columns.reserve(columns.len());
         for input in columns {
             let value = self.register(input.column)?;
-            self.columns
-                .insert(input.output.id, ColumnValue::Materialized(value));
+            self.columns.insert(input.output.id, value);
         }
 
-        Ok(*row_count)
-    }
-
-    fn compile_operator(
-        &mut self,
-        operator: &Operator<'a>,
-        predicates: &mut Vec<&'a Expr>,
-    ) -> Result<()> {
-        match operator {
-            Operator::Filter { predicate } => predicates.push(predicate),
-            Operator::Project { assignments } => {
-                for assignment in *assignments {
-                    ensure!(
-                        assignment.expr.data_type() == assignment.output.field_ref.data_type,
-                        "projection type mismatch"
-                    );
-
-                    let value = match &assignment.expr {
-                        Expr::Column { id, .. } => self.column(*id)?.clone(),
-                        expr => {
-                            // only reference earlier definitions so deferred expressions cannot cycle
-                            let mut resolved = true;
-                            expr.visit_columns(&mut |id| {
-                                resolved &= self.columns.contains_key(&id)
-                            });
-                            ensure!(resolved, "unknown column");
-                            ColumnValue::Computed(expr)
-                        }
-                    };
-
-                    ensure!(
-                        self.columns.insert(assignment.output.id, value).is_none(),
-                        "duplicate column id"
-                    );
-                }
-            }
+        match &pipeline.output {
+            Output::Aggregate(plan) => aggregate::compile(self, plan),
+            Output::Materialize(plan) => project::compile(self, *row_count, plan),
         }
-
-        Ok(())
-    }
-
-    fn compile_output(
-        &mut self,
-        output: &Output<'_>,
-        rows: usize,
-        predicates: &[&Expr],
-    ) -> Result<OutputLayout> {
-        let (fields, strategy) = match output {
-            Output::Aggregate { strategy, outputs } => {
-                return aggregate::compile(self, rows, predicates, *strategy, outputs);
-            }
-            Output::Materialize { fields, strategy } => (fields, strategy),
-        };
-        ensure!(
-            predicates.is_empty() == matches!(strategy, Materialization::Direct),
-            "inconsistent materialization strategy"
-        );
-
-        let projection = project::prepare(self, rows, fields, *strategy)?;
-        let row_count = match strategy {
-            Materialization::Direct => {
-                project::dispatch(self, rows, &projection.writes, "row", || {
-                    Ok(KernelBuilder::row_parallel())
-                })?;
-                RowCount::Known(rows)
-            }
-            Materialization::Compact(mode) => {
-                compact::compile(self, *mode, predicates, rows, &projection)?
-            }
-        };
-        Ok(OutputLayout {
-            columns: projection.columns,
-            row_count,
-        })
     }
 
     pub(super) fn capacity(&self, id: BufferId) -> u64 {
@@ -278,7 +194,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    pub(super) fn column(&self, id: ColumnId) -> Result<&ColumnValue<'a>> {
+    pub(super) fn column(&self, id: ColumnId) -> Result<&MaterializedColumn> {
         self.columns.get(&id).context("unknown column")
     }
 
@@ -300,7 +216,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn register(&mut self, column: &'a Column) -> Result<MaterializedColumn> {
-        let mut bind = |buffer: &'a RawBuffer| {
+        let bind = |buffer: &'a RawBuffer| {
             *self.existing.entry(buffer).or_insert_with(|| {
                 let id = BufferId(self.resources.len());
                 self.resources.push(Resource::Existing(buffer.clone()));
@@ -308,25 +224,11 @@ impl<'a> Compiler<'a> {
             })
         };
 
-        let layout = match column.storage() {
-            ColumnStorage::FixedWidth(buffer) => BufferLayout::Words {
-                values: bind(buffer),
-                bits: column
-                    .field()
-                    .data_type
-                    .fixed_width_bytes()
-                    .context("expected fixed-width field")?
-                    * 8,
-            },
-            ColumnStorage::Packed(buffer) | ColumnStorage::Dictionary { codes: buffer, .. } => {
-                BufferLayout::Words {
-                    values: bind(buffer.words().raw()),
-                    bits: buffer.width(),
-                }
-            }
-            ColumnStorage::VariableWidth { offsets, values } => BufferLayout::Utf8 {
-                offsets: bind(offsets.raw()),
-                values: bind(values.raw()),
+        let layout = match column.buffers(bind)? {
+            ColumnBuffers::Words(values, bits) => BufferLayout::Words { values, bits },
+            ColumnBuffers::Text(offsets, values) => BufferLayout::Utf8 {
+                offsets,
+                values,
                 byte_count: None,
             },
         };
@@ -347,7 +249,9 @@ mod tests {
         DataType, IntegerType,
         catalog::Catalog,
         gpu::GpuContext,
-        query::{binder::Binder, optimizer::optimizer, physical::PhysicalPlanner},
+        query::{
+            binder::Binder, logical::LogicalPlan, optimizer::optimizer, physical::PhysicalPlanner,
+        },
         storage::{Column, Field, Table},
     };
     use sqlparser::{dialect::GenericDialect, parser::Parser};
@@ -355,7 +259,30 @@ mod tests {
     fn compile_sql(gpu: &GpuContext, catalog: &Catalog, sql: &str) -> Result<CompiledPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         let logical = optimizer(Binder::new(catalog).try_bind(&statement)?);
-        compile(&PhysicalPlanner::new(catalog).plan(&logical)?, gpu.limits())
+        compile(
+            &PhysicalPlanner::new(catalog)
+                .with_limits(gpu.limits())
+                .plan(&logical)?,
+            gpu.limits(),
+        )
+    }
+
+    #[test]
+    fn rejects_invalid_resource_references_before_lowering() -> Result<()> {
+        use crate::query::physical::{ProjectionOp, TempId};
+        let gpu = GpuContext::noop();
+        let (logical, catalog) = deferred_filter_plan(&gpu)?;
+        let mut plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        let Output::Materialize(projection) = &mut plan.pipelines[0].output else {
+            unreachable!()
+        };
+        let ProjectionOp::Scan { totals, .. } = &mut projection.schedule.stages[1].1 else {
+            unreachable!()
+        };
+        *totals = TempId(usize::MAX);
+        let error = compile(&plan, gpu.limits()).unwrap_err();
+        assert!(error.to_string().contains("temporary"), "{error}");
+        Ok(())
     }
 
     #[test]
@@ -385,6 +312,33 @@ mod tests {
     }
 
     #[test]
+    fn repeated_computed_outputs_share_one_write() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = Field {
+            name: "qty".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let column = Column::upload_fixed(&gpu, field, &[1i32, 2, 3])?;
+        catalog.register("orders", Table::new([column])?)?;
+
+        for suffix in ["", " where qty > 1"] {
+            let sql = format!("select qty * 2 as a, qty * 2 as b from orders{suffix}");
+            let plan = compile_sql(&gpu, &catalog, &sql)?;
+            let columns = &plan.output.columns;
+
+            assert_eq!(columns[0].field.name, "a");
+            assert_eq!(columns[1].field.name, "b");
+            assert_eq!(columns[0].value.layout, columns[1].value.layout);
+            assert_eq!(plan.resources.len(), if suffix.is_empty() { 2 } else { 5 });
+            let (_, wgsl) = crate::compiler::snapshot::render(&plan);
+            assert_eq!(wgsl.matches("* i32(params[").count(), 1);
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn mixed_projections_split_only_when_bindings_run_out() -> Result<()> {
         let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();
@@ -400,7 +354,9 @@ mod tests {
                 format!("select qty, qty > 10 as large, qty < 20 as small from orders{suffix}");
             let stmt = Parser::parse_sql(&GenericDialect, &sql)?.remove(0);
             let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
-            let physical = PhysicalPlanner::new(&catalog).plan(&logical)?;
+            let physical = PhysicalPlanner::new(&catalog)
+                .with_limits(gpu.limits())
+                .plan(&logical)?;
             let plan = compile(&physical, gpu.limits())?;
             let (_, wgsl) = crate::compiler::snapshot::render(&plan);
             assert_eq!(plan.dispatches.len(), overhead + 1);
@@ -414,6 +370,10 @@ mod tests {
             // Allow one source, one destination and params, plus stable selection bindings.
             let mut limits = gpu.limits();
             limits.max_storage_bindings = 3 + overhead;
+            assert!(compile(&physical, limits).is_err());
+            let physical = PhysicalPlanner::new(&catalog)
+                .with_limits(limits)
+                .plan(&logical)?;
             let split = compile(&physical, limits)?;
             crate::compiler::snapshot::render(&split);
             let batches = &split.dispatches[overhead..];
@@ -602,24 +562,25 @@ mod tests {
     #[test]
     fn rejects_unsupported_text_filters_and_computed_outputs() -> Result<()> {
         let gpu = GpuContext::noop();
-        let mut catalog = Catalog::default();
-        catalog.register(
-            "places",
-            Table::new([Column::upload_utf8(&gpu, "city", &["Paris"])?])?,
-        )?;
-
-        for sql in [
-            "select city from places where city = 'Paris'",
-            "select city = 'Paris' as local from places",
-        ] {
-            let error = compile_sql(&gpu, &catalog, sql).unwrap_err();
-            assert!(error.to_string().contains("text predicates"), "{error}");
+        for cities in [&["Paris"][..], &[]] {
+            let mut catalog = Catalog::default();
+            catalog.register(
+                "places",
+                Table::new([Column::upload_utf8(&gpu, "city", cities)?])?,
+            )?;
+            for sql in [
+                "select city from places where city = 'Paris'",
+                "select city = 'Paris' as local from places",
+                "select count(*) from places where city = 'Paris'",
+            ] {
+                let error = compile_sql(&gpu, &catalog, sql).unwrap_err();
+                assert!(error.to_string().contains("text predicates"), "{error}");
+            }
         }
-
         Ok(())
     }
 
-    fn deferred_filter_plan(gpu: &GpuContext) -> Result<(CompiledPlan, Catalog)> {
+    fn deferred_filter_plan(gpu: &GpuContext) -> Result<(LogicalPlan, Catalog)> {
         let mut catalog = Catalog::default();
         let qty = Field {
             name: "qty".into(),
@@ -628,29 +589,51 @@ mod tests {
         let column = Column::upload_fixed(gpu, qty, &[1i32, 3, 2])?;
         catalog.register("orders", Table::new([column])?)?;
 
-        // consume the projected boolean in a filter and return only the original quantity
-        let sql = "select qty, qty > 1 as keep from orders";
+        // move the last output above a filter on the computed boolean
+        let sql = "select qty, qty > 1 as keep, qty from orders";
         let stmt = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
-        let logical = Binder::new(&catalog).try_bind(&stmt)?;
-        let mut physical = PhysicalPlanner::new(&catalog).plan(&logical)?;
-        let pipeline = &mut physical.pipelines[0];
-        let Output::Materialize { fields, strategy } = &mut pipeline.output else {
-            panic!("expected materialization")
+        let mut logical = Binder::new(&catalog).try_bind(&stmt)?;
+        let LogicalPlan::Projection { assignments, .. } = &mut logical else {
+            panic!("expected projection")
         };
-        let predicate = Expr::from(fields.pop().unwrap());
-        *strategy = Materialization::Compact(Default::default());
-        pipeline.operators.push(Operator::Filter {
-            predicate: &predicate,
-        });
+        let mut output = assignments.pop().unwrap();
+        output.expr = Expr::from(&assignments[0].output);
+        let predicate = Expr::from(&assignments[1].output);
 
-        let plan = compile(&physical, gpu.limits())?;
-        Ok((plan, catalog))
+        let logical = LogicalPlan::Projection {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(logical),
+                predicate,
+            }),
+            assignments: vec![output],
+        };
+        Ok((logical, catalog))
     }
 
     #[test]
     fn deferred_predicate_matches_inline_filter_without_an_intermediate_buffer() -> Result<()> {
         let gpu = GpuContext::noop();
-        let (plan, catalog) = deferred_filter_plan(&gpu)?;
+        let (logical, catalog) = deferred_filter_plan(&gpu)?;
+        let physical = PhysicalPlanner::new(&catalog)
+            .with_limits(gpu.limits())
+            .plan(&logical)?;
+        insta::assert_snapshot!(physical, @"
+        Pipeline 0
+          Scan rows=3
+            #0 = qty
+          Let #2 = (#0 > 1)
+          Materialize
+            Filter #2 + Select bitmap=t0 offsets=t1 rows=3 lanes=256 groups=1
+            Scan t1 totals=t2 rows=1 lanes=256 groups=1
+            Scatter [w0] rows=3 lanes=256 groups=1
+            RowCount t2
+            Writes
+              w0 = Copy(#0)
+            Outputs
+              qty = Written(w0)
+        ");
+        let plan = compile(&physical, gpu.limits())?;
+
         let inline = compile_sql(&gpu, &catalog, "select qty from orders where qty > 1")?;
         let (summary, wgsl) = crate::compiler::snapshot::render(&plan);
         let (inline_summary, inline_wgsl) = crate::compiler::snapshot::render(&inline);
@@ -680,7 +663,11 @@ mod tests {
     #[ignore = "requires a gpu"]
     fn deferred_predicate_returns_matching_rows() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
-        let (plan, _) = deferred_filter_plan(&gpu)?;
+        let (logical, catalog) = deferred_filter_plan(&gpu)?;
+        let physical = PhysicalPlanner::new(&catalog)
+            .with_limits(gpu.limits())
+            .plan(&logical)?;
+        let plan = compile(&physical, gpu.limits())?;
         let result = crate::execution::PreparedQuery::new(&gpu, plan)?.execute()?;
         assert_eq!(
             result.rows,
@@ -696,8 +683,6 @@ mod tests {
     #[test]
     #[ignore = "requires a gpu"]
     fn filters_around_projection_keep_both_predicates_and_projected_schema() -> Result<()> {
-        use crate::query::logical::LogicalPlan;
-
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
         let flag = |name: &str, values: &[u32]| {
@@ -730,7 +715,9 @@ mod tests {
         };
 
         let plan = compile(
-            &PhysicalPlanner::new(&catalog).plan(&logical)?,
+            &PhysicalPlanner::new(&catalog)
+                .with_limits(gpu.limits())
+                .plan(&logical)?,
             gpu.limits(),
         )?;
 

@@ -504,6 +504,7 @@ mod tests {
             Compaction::WorkgroupAtomic,
         ] {
             let plan = PhysicalPlanner::new(&catalog)
+                .with_limits(gpu.limits())
                 .with_compaction(mode)
                 .plan(&logical)?;
             let mut query = PreparedQuery::new(&gpu, compile(&plan, gpu.limits())?)?;
@@ -570,6 +571,7 @@ mod tests {
                 let stmt = Parser::parse_sql(&GenericDialect, &sql)?.remove(0);
                 let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
                 let plan = PhysicalPlanner::new(&catalog)
+                    .with_limits(gpu.limits())
                     .with_compaction(mode)
                     .plan(&logical)?;
                 let mut query = PreparedQuery::new(&gpu, compile(&plan, gpu.limits())?)?;

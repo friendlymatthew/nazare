@@ -1,14 +1,80 @@
 use anyhow::{Result, bail, ensure};
 
-use super::{
-    BufferLayout, MaterializedColumn,
-    compile::{ColumnValue, Compiler},
-    kernel::KernelBuilder,
-};
+use super::{BufferId, BufferLayout, MaterializedColumn, compile::Compiler, kernel::KernelBuilder};
 use crate::{
     DataType, IntegerType, ScalarValue,
     query::expr::{BinaryOp, Expr, UnaryOp},
 };
+
+fn column(compiler: &Compiler<'_>, id: crate::query::logical::ColumnId) -> Result<(BufferId, u32)> {
+    let MaterializedColumn {
+        layout: BufferLayout::Words { values, bits },
+        dictionary: None,
+    } = compiler.column(id)?
+    else {
+        bail!("text predicates are not supported yet")
+    };
+    ensure!(*bits <= 32, "unsupported filter width: {bits}");
+    Ok((*values, *bits))
+}
+
+fn literal(value: &ScalarValue) -> Result<u32> {
+    Ok(match value {
+        ScalarValue::I32 { units, .. } | ScalarValue::Date(units) => *units as u32,
+        ScalarValue::U32 { units, .. } => *units,
+        ScalarValue::Boolean(value) => u32::from(*value),
+        _ => bail!("unsupported filter literal: {value}"),
+    })
+}
+
+// a plan without dispatches must still reject unsupported scalar expressions
+pub(super) fn validate(compiler: &Compiler<'_>, expressions: &[&Expr]) -> Result<()> {
+    for &expr in expressions {
+        match expr {
+            Expr::Column { id, .. } => {
+                if let Some(definition) = compiler.definitions.get(id) {
+                    validate(compiler, &[definition])?;
+                } else {
+                    column(compiler, *id)?;
+                }
+            }
+            Expr::Literal(value) => {
+                literal(value)?;
+            }
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr,
+                ..
+            } => validate(compiler, &[expr])?,
+            Expr::Binary { left, right, .. } => validate(compiler, &[left, right])?,
+            _ => bail!("unsupported filter expression: {expr:?}"),
+        }
+        word_type(expr.data_type())?;
+    }
+    Ok(())
+}
+
+enum WordType {
+    Signed,
+    Unsigned,
+    Boolean,
+}
+
+fn word_type(ty: DataType) -> Result<WordType> {
+    Ok(match ty {
+        DataType::Integer {
+            kind: IntegerType::I32,
+            ..
+        }
+        | DataType::Date => WordType::Signed,
+        DataType::Integer {
+            kind: IntegerType::U32,
+            ..
+        } => WordType::Unsigned,
+        DataType::Boolean => WordType::Boolean,
+        _ => bail!("unsupported scalar type: {ty:?}"),
+    })
+}
 
 pub(super) fn lower(
     expr: &Expr,
@@ -16,23 +82,14 @@ pub(super) fn lower(
     kernel: &mut KernelBuilder,
 ) -> Result<String> {
     let word = match expr {
-        Expr::Column { id, .. } => match compiler.column(*id)? {
-            ColumnValue::Computed(expr) => return lower(expr, compiler, kernel),
-            ColumnValue::Materialized(MaterializedColumn {
-                layout: BufferLayout::Words { values, bits },
-                dictionary: None,
-            }) => {
-                ensure!(*bits <= 32, "unsupported filter width: {bits}");
-                kernel.load(*values, *bits)?
+        Expr::Column { id, .. } => {
+            if let Some(definition) = compiler.definitions.get(id) {
+                return lower(definition, compiler, kernel);
             }
-            ColumnValue::Materialized(_) => bail!("text predicates are not supported yet"),
-        },
-        Expr::Literal(value) => kernel.parameter(match value {
-            ScalarValue::I32 { units, .. } | ScalarValue::Date(units) => *units as u32,
-            ScalarValue::U32 { units, .. } => *units,
-            ScalarValue::Boolean(value) => u32::from(*value),
-            _ => bail!("unsupported filter literal: {value}"),
-        }),
+            let (values, bits) = column(compiler, *id)?;
+            kernel.load(values, bits)?
+        }
+        Expr::Literal(value) => kernel.parameter(literal(value)?),
         Expr::Unary {
             op: UnaryOp::Not,
             expr,
@@ -67,35 +124,17 @@ pub(super) fn lower(
         _ => bail!("unsupported filter expression: {expr:?}"),
     };
 
-    Ok(match expr.data_type() {
-        DataType::Integer {
-            kind: IntegerType::I32,
-            ..
-        }
-        | DataType::Date => format!("i32({word})"),
-        DataType::Integer {
-            kind: IntegerType::U32,
-            ..
-        } => word,
-        DataType::Boolean => format!("({word} != 0u)"),
-        ty => bail!("unsupported filter type: {ty:?}"),
+    Ok(match word_type(expr.data_type())? {
+        WordType::Signed => format!("i32({word})"),
+        WordType::Unsigned => word,
+        WordType::Boolean => format!("({word} != 0u)"),
     })
 }
 
 pub(super) fn encode_word(value: &str, ty: DataType) -> Result<String> {
-    let out = match ty {
-        DataType::Boolean => format!("select(0u, 1u, {value})"),
-        DataType::Integer {
-            kind: IntegerType::I32,
-            ..
-        }
-        | DataType::Date => format!("bitcast<u32>({value})"),
-        DataType::Integer {
-            kind: IntegerType::U32,
-            ..
-        } => value.to_owned(),
-        _ => bail!("unsupported output type: {ty:?}"),
-    };
-
-    Ok(out)
+    Ok(match word_type(ty)? {
+        WordType::Boolean => format!("select(0u, 1u, {value})"),
+        WordType::Signed => format!("bitcast<u32>({value})"),
+        WordType::Unsigned => value.to_owned(),
+    })
 }

@@ -1,0 +1,18 @@
+mod aggregate;
+mod expr;
+mod plan;
+mod planner;
+mod projection;
+mod schedule;
+mod scheduler;
+mod validate;
+
+#[cfg(test)]
+mod snapshot;
+
+pub use plan::*;
+pub use planner::PhysicalPlanner;
+pub use schedule::*;
+
+#[cfg(test)]
+pub(crate) use scheduler::REDUCE_BLOCK;

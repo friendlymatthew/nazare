@@ -1,0 +1,129 @@
+use super::plan::*;
+use crate::query::{expr::Expr, logical::ColumnId};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grid {
+    pub rows: usize,
+    pub lanes: usize,
+}
+
+impl Grid {
+    pub fn blocks(self) -> usize {
+        self.rows.div_ceil(self.lanes)
+    }
+
+    pub fn workgroups(self) -> u32 {
+        self.blocks().min(65535) as u32
+    }
+}
+
+#[derive(Debug)]
+pub struct AggregateInput<'a> {
+    pub predicates: Vec<&'a Expr>,
+    pub expressions: Vec<&'a Expr>,
+}
+
+#[derive(Debug)]
+pub enum AggregateSchedule<'a> {
+    Metadata {
+        input: AggregateInput<'a>,
+        values: Vec<Option<u64>>,
+    },
+    Reduce {
+        input: AggregateInput<'a>,
+        rows: Grid,
+        partials: Vec<Grid>,
+    },
+    Grouped {
+        input: AggregateInput<'a>,
+        key: ColumnId,
+    },
+}
+
+impl<'a> AggregateSchedule<'a> {
+    pub fn input(&self) -> &AggregateInput<'a> {
+        match self {
+            Self::Metadata { input, .. }
+            | Self::Reduce { input, .. }
+            | Self::Grouped { input, .. } => input,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TempId(pub usize);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Temp {
+    Words(usize),
+    AtomicCounter,
+    ByteCount(WriteId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub bitmap: TempId,
+    pub offsets: TempId,
+    pub lanes: usize,
+}
+
+#[derive(Debug)]
+pub enum Placement<'a> {
+    Direct,
+    Selected(Selection),
+    Atomic {
+        count: TempId,
+        local: bool,
+        predicates: Vec<&'a Expr>,
+    },
+}
+
+#[derive(Debug)]
+pub enum ProjectionOp<'a> {
+    Select {
+        selection: Selection,
+        predicates: Vec<&'a Expr>,
+    },
+    Scan {
+        values: TempId,
+        totals: TempId,
+    },
+    AddOffsets {
+        values: TempId,
+        offsets: TempId,
+    },
+    Project {
+        placement: Placement<'a>,
+        writes: Vec<WriteId>,
+    },
+    TextLengths {
+        write: WriteId,
+        bitmap: TempId,
+        lengths: TempId,
+    },
+    ScatterText {
+        write: WriteId,
+        selection: Selection,
+        lengths: TempId,
+    },
+}
+
+#[derive(Debug, Default)]
+pub enum ProjectionRows<'a> {
+    #[default]
+    Input,
+    Empty {
+        predicates: Vec<&'a Expr>,
+    },
+    Computed(TempId),
+}
+
+#[derive(Debug, Default)]
+pub struct ProjectionSchedule<'a> {
+    pub temps: Vec<Temp>,
+    pub stages: Vec<(Grid, ProjectionOp<'a>)>,
+    pub rows: ProjectionRows<'a>,
+    // distinct fields can share storage while retaining their own dictionaries
+    pub aliases: BTreeMap<WriteId, WriteId>,
+}

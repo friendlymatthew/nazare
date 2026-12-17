@@ -1,29 +1,20 @@
 use super::{
-    BufferId,
-    compile::Compiler,
+    BufferId, Dispatch,
     kernel::{Access, KernelBuilder},
 };
+
 use anyhow::{Result, ensure};
 
-const BLOCK: usize = 256;
-
-/// replace each value with its exclusive prefix and write the total in a separate word
-pub(super) fn exclusive_scan(
-    compiler: &mut Compiler<'_>,
+pub(super) fn scan(
+    mut scan: KernelBuilder,
     values: BufferId,
-    len: usize,
-    total: BufferId,
-) -> Result<()> {
-    ensure!(len > 0, "cannot scan an empty buffer");
-
-    let blocks = len.div_ceil(BLOCK);
-    let totals = if blocks == 1 {
-        total
-    } else {
-        compiler.scratch(blocks as u64 * 4)
-    };
-
-    let mut scan = KernelBuilder::new(BLOCK as u32)?;
+    totals: BufferId,
+) -> Result<Dispatch> {
+    let lanes = scan.lanes();
+    ensure!(
+        lanes.is_power_of_two(),
+        "scan requires a power-of-two workgroup size"
+    );
     let data = scan.bind(values, Access::ReadWrite)?;
     let sums = scan.bind(totals, Access::ReadWrite)?;
     scan.emit(format_args!(
@@ -32,19 +23,19 @@ pub(super) fn exclusive_scan(
         if row < params[0] {{ value = {data}[row]; }}
         prefix[lane] = value;
         workgroupBarrier();
-        for (var distance = 1u; distance < {BLOCK}u; distance *= 2u) {{
+        for (var distance = 1u; distance < {lanes}u; distance *= 2u) {{
             let i = (lane + 1u) * distance * 2u - 1u;
-            if i < {BLOCK}u {{ prefix[i] += prefix[i - distance]; }}
+            if i < {lanes}u {{ prefix[i] += prefix[i - distance]; }}
             workgroupBarrier();
         }}
         if lane == 0u {{
-            {sums}[block] = prefix[{BLOCK}u - 1u];
-            prefix[{BLOCK}u - 1u] = 0u;
+            {sums}[block] = prefix[{lanes}u - 1u];
+            prefix[{lanes}u - 1u] = 0u;
         }}
         workgroupBarrier();
-        for (var distance = {BLOCK}u / 2u; distance > 0u; distance /= 2u) {{
+        for (var distance = {lanes}u / 2u; distance > 0u; distance /= 2u) {{
             let i = (lane + 1u) * distance * 2u - 1u;
-            if i < {BLOCK}u {{
+            if i < {lanes}u {{
                 let left = prefix[i - distance];
                 prefix[i - distance] = prefix[i];
                 prefix[i] += left;
@@ -54,25 +45,49 @@ pub(super) fn exclusive_scan(
         if row < params[0] {{ {data}[row] = prefix[lane]; }}"
     ));
 
-    compiler
-        .dispatches
-        .push(scan.finish_blocks(len, &format!("var<workgroup> prefix: array<u32, {BLOCK}>;"))?);
+    scan.finish_blocks(&format!("var<workgroup> prefix: array<u32, {lanes}>;"))
+}
 
-    if blocks == 1 {
-        return Ok(());
-    }
-
-    exclusive_scan(compiler, totals, blocks, total)?;
-
-    let mut add = KernelBuilder::row_parallel();
-
+pub(super) fn add_offsets(
+    mut add: KernelBuilder,
+    values: BufferId,
+    totals: BufferId,
+) -> Result<Dispatch> {
+    let lanes = add.lanes();
     let data = add.bind(values, Access::ReadWrite)?;
 
     let offsets = add.bind(totals, Access::Read)?;
 
-    add.emit(format_args!("{data}[row] += {offsets}[row / {BLOCK}u];"));
+    add.emit(format_args!("{data}[row] += {offsets}[row / {lanes}u];"));
 
-    compiler.dispatches.push(add.finish(len)?);
+    add.finish()
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compiler::kernel::validate, query::physical::Grid};
+
+    #[test]
+    fn scan_and_add_offsets_use_the_planned_block_size() -> Result<()> {
+        let grid = Grid {
+            rows: 65,
+            lanes: 64,
+        };
+        let scan_pass = scan(KernelBuilder::new(grid)?, BufferId(0), BufferId(1))?;
+        let add = add_offsets(KernelBuilder::new(grid)?, BufferId(0), BufferId(1))?;
+        validate(&scan_pass);
+        validate(&add);
+        assert_eq!(scan_pass.workgroups, 2);
+        assert!(scan_pass.source.contains("prefix: array<u32, 64>"));
+        assert!(scan_pass.source.contains("distance < 64u"));
+        assert!(add.source.contains("row / 64u"));
+
+        let invalid = KernelBuilder::new(Grid {
+            rows: 65,
+            lanes: 48,
+        })?;
+        assert!(scan(invalid, BufferId(0), BufferId(1)).is_err());
+        Ok(())
+    }
 }

@@ -15,7 +15,9 @@ pub fn prepare<'a>(gpu: &'a GpuContext, catalog: &Catalog, sql: &str) -> Result<
     };
 
     let logical = optimizer(Binder::new(catalog).try_bind(statement)?);
-    let physical = PhysicalPlanner::new(catalog).plan(&logical)?;
+    let physical = PhysicalPlanner::new(catalog)
+        .with_limits(gpu.limits())
+        .plan(&logical)?;
 
     PreparedQuery::new(gpu, compile(&physical, gpu.limits())?)
 }

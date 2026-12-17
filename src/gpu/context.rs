@@ -10,6 +10,25 @@ use wgpu::{
 pub struct GpuLimits {
     pub max_storage_buffer_bytes: u64,
     pub max_storage_bindings: usize,
+    pub max_workgroup_storage_bytes: usize,
+}
+
+impl From<wgpu::Limits> for GpuLimits {
+    fn from(limits: wgpu::Limits) -> Self {
+        Self {
+            max_storage_buffer_bytes: limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size),
+            max_storage_bindings: limits.max_storage_buffers_per_shader_stage as usize,
+            max_workgroup_storage_bytes: limits.max_compute_workgroup_storage_size as usize,
+        }
+    }
+}
+
+impl Default for GpuLimits {
+    fn default() -> Self {
+        wgpu::Limits::default().into()
+    }
 }
 
 pub struct GpuContext {
@@ -53,20 +72,11 @@ impl GpuContext {
     }
 
     fn from_device(device: Device, queue: wgpu::Queue) -> Self {
-        let limits = device.limits();
-
-        let max_storage_buffer_bytes = limits
-            .max_buffer_size
-            .min(limits.max_storage_buffer_binding_size);
-
         Self {
             scratch: Default::default(),
+            limits: device.limits().into(),
             device,
             queue,
-            limits: GpuLimits {
-                max_storage_buffer_bytes,
-                max_storage_bindings: limits.max_storage_buffers_per_shader_stage as usize,
-            },
         }
     }
 

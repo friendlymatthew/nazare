@@ -66,3 +66,12 @@ SELECT quantity, quantity > 10 AS keep FROM orders WHERE quantity > 5;
 10 false
 16 true
 9 false
+
+# share copied and computed values across filtered aliases
+query IIII
+SELECT quantity, quantity * 2 AS a, quantity AS qty, quantity * 2 AS b
+FROM orders WHERE quantity > 15;
+----
+20 40 20 40
+25 50 25 50
+16 32 16 32

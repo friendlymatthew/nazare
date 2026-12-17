@@ -1,0 +1,332 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use super::{plan::*, schedule::*};
+use crate::{
+    query::logical::ColumnId,
+    storage::{Column, ColumnStorage},
+};
+
+impl PhysicalPlan<'_> {
+    /// check the execution contract without allocating buffers or emitting shaders
+    pub fn validate(&self) -> Result<()> {
+        let [pipeline] = self.pipelines.as_slice() else {
+            bail!("expected a single pipeline");
+        };
+        let Input::Scan { columns, row_count } = &pipeline.input else {
+            bail!("intermediate inputs are not supported yet");
+        };
+        let mut sources = HashMap::new();
+        for column in columns {
+            ensure!(
+                column.column.row_count() == *row_count,
+                "scan row count mismatch"
+            );
+            ensure!(
+                sources.insert(column.output.id, column.column).is_none(),
+                "duplicate scan column"
+            );
+        }
+        match &pipeline.output {
+            Output::Aggregate(plan) => plan.validate(*row_count),
+            Output::Materialize(plan) => plan.validate(*row_count, &sources),
+        }
+    }
+}
+
+impl Grid {
+    fn validate(self, rows: usize) -> Result<()> {
+        ensure!(
+            self.rows == rows && (1..=u32::MAX as usize).contains(&rows),
+            "invalid dispatch row count"
+        );
+        ensure!((1..=256).contains(&self.lanes), "invalid workgroup size");
+        Ok(())
+    }
+}
+
+impl AggregatePlan<'_> {
+    fn validate(&self, row_count: usize) -> Result<()> {
+        let input = self.schedule.input();
+        ensure!(
+            matches!(self.accumulators.first(), Some(Accumulator::Count)),
+            "missing row count state"
+        );
+        for state in &self.accumulators[1..] {
+            let Accumulator::Reduce(_, id) = state else {
+                bail!("duplicate row count state")
+            };
+            ensure!(
+                id.0 < input.expressions.len(),
+                "unknown aggregate expression"
+            );
+        }
+        for output in &self.outputs {
+            match output.value {
+                FinalizeExpr::State(id) => {
+                    ensure!(id.0 < self.accumulators.len(), "unknown accumulator")
+                }
+                FinalizeExpr::Key(id) => ensure!(
+                    matches!(self.schedule, AggregateSchedule::Grouped { key, .. } if key == id),
+                    "invalid grouping key"
+                ),
+            }
+        }
+
+        match &self.schedule {
+            AggregateSchedule::Metadata { values, .. } => {
+                ensure!(
+                    row_count == 0 || (input.predicates.is_empty() && self.accumulators.len() == 1),
+                    "aggregate requires a reduction"
+                );
+                ensure!(
+                    values.len() == self.accumulators.len()
+                        && values[0] == Some(row_count as u64)
+                        && values[1..].iter().all(Option::is_none),
+                    "invalid aggregate constants"
+                );
+            }
+            AggregateSchedule::Reduce { rows, partials, .. } => {
+                let mut remaining = row_count;
+                for (index, grid) in std::iter::once(rows).chain(partials).enumerate() {
+                    ensure!(index == 0 || remaining > 1, "redundant reduction pass");
+                    grid.validate(remaining)?;
+                    ensure!(
+                        grid.lanes.is_power_of_two() && grid.lanes > 1,
+                        "invalid reduction width"
+                    );
+                    remaining = grid.blocks();
+                }
+                ensure!(remaining == 1, "reduction must produce exactly one state");
+            }
+            AggregateSchedule::Grouped { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+impl ProjectionPlan<'_> {
+    fn validate(&self, rows: usize, sources: &HashMap<ColumnId, &Column>) -> Result<()> {
+        let schedule = &self.schedule;
+        let mut text = BTreeSet::new();
+        for (index, write) in self.writes.iter().enumerate() {
+            match *write {
+                ProjectionWrite::Compute(id) => ensure!(
+                    id.0 < self.expressions.len(),
+                    "unknown projection expression"
+                ),
+                ProjectionWrite::Copy(id) => {
+                    let column = sources.get(&id).context("unknown copy source")?;
+                    if matches!(column.storage(), ColumnStorage::VariableWidth { .. }) {
+                        text.insert(WriteId(index));
+                    }
+                }
+            }
+        }
+        for output in &self.outputs {
+            match output.source {
+                ProjectionSource::Existing(id) => ensure!(
+                    sources.contains_key(&id)
+                        && !matches!(schedule.rows, ProjectionRows::Computed(_)),
+                    "invalid passthrough column"
+                ),
+                ProjectionSource::Written(id) => {
+                    ensure!(id.0 < self.writes.len(), "unknown output write")
+                }
+            }
+        }
+        if rows == 0 {
+            ensure!(
+                matches!(schedule.rows, ProjectionRows::Empty { .. })
+                    && schedule.stages.is_empty()
+                    && schedule.temps.is_empty()
+                    && schedule.aliases.is_empty(),
+                "invalid empty projection"
+            );
+            return Ok(());
+        }
+
+        let mut pending: BTreeSet<_> = (0..self.writes.len()).map(WriteId).collect();
+        for (&alias, &source) in &schedule.aliases {
+            ensure!(
+                source < alias && pending.remove(&alias) && pending.contains(&source),
+                "invalid write alias"
+            );
+            let (ProjectionWrite::Copy(a), ProjectionWrite::Copy(b)) =
+                (self.writes[alias.0], self.writes[source.0])
+            else {
+                bail!("only copies can alias storage")
+            };
+            ensure!(
+                sources[&a].buffers(|b| b)? == sources[&b].buffers(|b| b)?,
+                "aliased writes must share storage"
+            );
+        }
+
+        schedule.validate_stages(rows, pending, text)
+    }
+}
+
+impl ProjectionSchedule<'_> {
+    fn validate_stages(
+        &self,
+        rows: usize,
+        mut pending: BTreeSet<WriteId>,
+        text: BTreeSet<WriteId>,
+    ) -> Result<()> {
+        let mut temps = TempValidator::new(&self.temps);
+        let mut selection = None;
+        let mut count = None;
+        let mut lengths = BTreeMap::new();
+        let mut stages = self.stages.iter();
+        while let Some((grid, op)) = stages.next() {
+            grid.validate(rows)?;
+            match op {
+                ProjectionOp::Select { selection: s, .. } => {
+                    ensure!(
+                        count.is_none() && s.lanes == grid.lanes && s.lanes.is_multiple_of(32),
+                        "invalid selection"
+                    );
+                    temps.claim(s.bitmap, Temp::Words(rows.div_ceil(32)))?;
+                    temps.claim(s.offsets, Temp::Words(grid.blocks()))?;
+                    count =
+                        Some(temps.scan(&mut stages, s.offsets, grid.blocks(), Temp::Words(1))?);
+                    selection = Some(*s);
+                }
+                ProjectionOp::Project { placement, writes } => {
+                    match placement {
+                        Placement::Direct => ensure!(
+                            matches!(self.rows, ProjectionRows::Input),
+                            "invalid direct placement"
+                        ),
+                        Placement::Selected(s) => {
+                            ensure!(selection == Some(*s), "missing selection")
+                        }
+                        Placement::Atomic { count: id, .. } => {
+                            ensure!(
+                                self.stages.len() == 1,
+                                "atomic writes must share a reservation"
+                            );
+                            temps.claim(*id, Temp::AtomicCounter)?;
+                            count = Some(*id);
+                        }
+                    }
+                    for id in writes {
+                        ensure!(
+                            !text.contains(id) && pending.remove(id),
+                            "invalid or duplicate word write"
+                        );
+                    }
+                }
+                ProjectionOp::TextLengths {
+                    write,
+                    bitmap,
+                    lengths: id,
+                } => {
+                    ensure!(
+                        selection.is_some_and(|s| s.bitmap == *bitmap)
+                            && text.contains(write)
+                            && lengths.insert(*write, *id).is_none(),
+                        "invalid text lengths"
+                    );
+                    temps.claim(*id, Temp::Words(rows))?;
+                    temps.scan(&mut stages, *id, rows, Temp::ByteCount(*write))?;
+                }
+                ProjectionOp::ScatterText {
+                    write,
+                    selection: s,
+                    lengths: id,
+                } => {
+                    ensure!(
+                        selection == Some(*s)
+                            && lengths.remove(write) == Some(*id)
+                            && pending.remove(write),
+                        "invalid text scatter"
+                    );
+                }
+                ProjectionOp::Scan { .. } | ProjectionOp::AddOffsets { .. } => {
+                    bail!("orphan scan stage")
+                }
+            }
+        }
+        ensure!(
+            pending.is_empty() && lengths.is_empty(),
+            "missing projection write"
+        );
+        ensure!(temps.claimed.len() == self.temps.len(), "unused temporary");
+        match self.rows {
+            ProjectionRows::Input if count.is_none() => Ok(()),
+            ProjectionRows::Computed(id) if count == Some(id) => Ok(()),
+            _ => bail!("invalid projection row count"),
+        }
+    }
+}
+
+struct TempValidator<'a> {
+    temps: &'a [Temp],
+    claimed: BTreeSet<TempId>,
+}
+
+impl<'a> TempValidator<'a> {
+    fn new(temps: &'a [Temp]) -> Self {
+        Self {
+            temps,
+            claimed: BTreeSet::new(),
+        }
+    }
+
+    fn claim(&mut self, id: TempId, expected: Temp) -> Result<()> {
+        ensure!(
+            self.temps.get(id.0) == Some(&expected) && self.claimed.insert(id),
+            "invalid or reused temporary {id:?}"
+        );
+        Ok(())
+    }
+
+    // each scan consumes block totals until one remains, then applies offsets in reverse order
+    fn scan<'p>(
+        &mut self,
+        stages: &mut std::slice::Iter<'_, (Grid, ProjectionOp<'p>)>,
+        values: TempId,
+        rows: usize,
+        total: Temp,
+    ) -> Result<TempId> {
+        let Some((
+            grid,
+            ProjectionOp::Scan {
+                values: src,
+                totals,
+            },
+        )) = stages.next()
+        else {
+            bail!("missing scan")
+        };
+        grid.validate(rows)?;
+        ensure!(
+            *src == values && grid.lanes > 1 && grid.lanes.is_power_of_two(),
+            "invalid scan"
+        );
+        if grid.blocks() == 1 {
+            self.claim(*totals, total)?;
+            return Ok(*totals);
+        }
+        self.claim(*totals, Temp::Words(grid.blocks()))?;
+        let result = self.scan(stages, *totals, grid.blocks(), total)?;
+        let Some((
+            add,
+            ProjectionOp::AddOffsets {
+                values: dst,
+                offsets,
+            },
+        )) = stages.next()
+        else {
+            bail!("missing scan offsets")
+        };
+        ensure!(
+            add == grid && *dst == values && offsets == totals,
+            "invalid scan offsets"
+        );
+        Ok(result)
+    }
+}

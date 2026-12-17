@@ -1,3 +1,4 @@
+use crate::query::physical::Grid;
 use std::fmt::{Display, Write};
 
 use anyhow::{Result, ensure};
@@ -12,29 +13,30 @@ pub(super) enum Access {
 }
 
 pub(super) struct KernelBuilder {
-    workgroup_size: u32,
+    grid: Grid,
     bindings: Vec<(BufferId, Access)>,
     parameters: Vec<u32>,
     body: String,
 }
 
 impl KernelBuilder {
-    pub fn row_parallel() -> Self {
-        Self::new(256).expect("valid default workgroup size")
-    }
-
-    pub fn new(workgroup_size: u32) -> Result<Self> {
+    pub fn new(grid: Grid) -> Result<Self> {
+        let workgroup_size = grid.lanes;
         ensure!(
             (1..=256).contains(&workgroup_size),
             "expected 1 to 256 lanes"
         );
 
         Ok(Self {
-            workgroup_size,
+            grid,
             bindings: Vec::new(),
             parameters: vec![0],
             body: String::new(),
         })
+    }
+
+    pub fn lanes(&self) -> usize {
+        self.grid.lanes
     }
 
     /// return the shader name for a plan resource, reusing its local binding
@@ -77,25 +79,9 @@ impl KernelBuilder {
         writeln!(self.body, "{instructions}").unwrap();
     }
 
-    pub fn try_append(
-        &mut self,
-        limit: usize,
-        emit: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<bool> {
-        let start = (self.bindings.len(), self.parameters.len(), self.body.len());
-        emit(self)?;
-        if self.bindings.len() < limit {
-            return Ok(true);
-        }
-        self.bindings.truncate(start.0);
-        self.parameters.truncate(start.1);
-        self.body.truncate(start.2);
-        Ok(false)
-    }
-
-    fn assemble(mut self, rows: usize, entry: String) -> Result<Dispatch> {
-        self.parameters[0] = u32::try_from(rows)?;
-        let workgroups = self.parameters[0].div_ceil(self.workgroup_size).min(65535);
+    fn assemble(mut self, entry: String) -> Result<Dispatch> {
+        self.parameters[0] = u32::try_from(self.grid.rows)?;
+        let workgroups = self.grid.workgroups();
 
         let mut source = String::new();
         for (i, (_, access)) in self.bindings.iter().enumerate() {
@@ -128,8 +114,8 @@ impl KernelBuilder {
     }
 
     /// all lanes visit every barrier even in the final partial block
-    pub fn finish_blocks(self, rows: usize, globals: &str) -> Result<Dispatch> {
-        let lanes = self.workgroup_size;
+    pub fn finish_blocks(self, globals: &str) -> Result<Dispatch> {
+        let lanes = self.grid.lanes;
         let entry = format!(
             "
 {globals}
@@ -150,11 +136,11 @@ fn main(@builtin(local_invocation_index) lane: u32,
             self.body
         );
 
-        self.assemble(rows, entry)
+        self.assemble(entry)
     }
 
-    pub fn finish(self, rows: usize) -> Result<Dispatch> {
-        let lanes = self.workgroup_size;
+    pub fn finish(self) -> Result<Dispatch> {
+        let lanes = self.grid.lanes;
         let entry = format!(
             "
 @compute @workgroup_size({lanes})
@@ -173,7 +159,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) grou
             self.body
         );
 
-        self.assemble(rows, entry)
+        self.assemble(entry)
     }
 }
 
@@ -203,7 +189,7 @@ mod tests {
     #[test]
     fn bitmap_shader_reuses_bindings_and_keeps_values_out_of_source() -> Result<()> {
         let build = |rows, cutoff| {
-            let mut kernel = KernelBuilder::row_parallel();
+            let mut kernel = KernelBuilder::new(Grid { rows, lanes: 256 })?;
             let input = kernel.bind(BufferId(9), Access::Read)?;
             let bitmap = kernel.bind(BufferId(3), Access::Atomic)?;
             assert_eq!(input, kernel.bind(BufferId(9), Access::Read)?);
@@ -215,7 +201,7 @@ mod tests {
             kernel.emit(format_args!(
                 "atomicOr(&{bitmap}[row / 32u], 1u << (row % 32u));"
             ));
-            kernel.finish(rows)
+            kernel.finish()
         };
 
         let a = build(1_000_000, 10)?;
@@ -234,10 +220,10 @@ mod tests {
     #[test]
     fn writable_buffer_and_dispatch_boundaries() -> Result<()> {
         for (rows, groups) in [(0, 0), (1, 1), (64, 1), (65, 2), (u32::MAX as usize, 65535)] {
-            let mut kernel = KernelBuilder::new(64)?;
+            let mut kernel = KernelBuilder::new(Grid { rows, lanes: 64 })?;
             let output = kernel.bind(BufferId(0), Access::ReadWrite)?;
             kernel.emit(format_args!("{output}[row] = row;"));
-            let dispatch = kernel.finish(rows)?;
+            let dispatch = kernel.finish()?;
 
             validate(&dispatch);
             assert_eq!(dispatch.workgroups, groups);
@@ -249,15 +235,24 @@ mod tests {
 
     #[test]
     fn rejects_invalid_sizes_and_conflicting_bindings() -> Result<()> {
-        assert!(KernelBuilder::new(0).is_err());
-        assert!(KernelBuilder::new(257).is_err());
+        assert!(KernelBuilder::new(Grid { rows: 1, lanes: 0 }).is_err());
+        assert!(
+            KernelBuilder::new(Grid {
+                rows: 1,
+                lanes: 257
+            })
+            .is_err()
+        );
 
-        let mut kernel = KernelBuilder::new(128)?;
+        let mut kernel = KernelBuilder::new(Grid {
+            rows: usize::MAX,
+            lanes: 128,
+        })?;
         kernel.bind(BufferId(1), Access::Read)?;
         assert!(kernel.bind(BufferId(1), Access::Atomic).is_err());
 
         if usize::BITS > 32 {
-            assert!(kernel.finish(usize::MAX).is_err());
+            assert!(kernel.finish().is_err());
         }
 
         Ok(())

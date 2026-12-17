@@ -1,0 +1,136 @@
+use std::collections::BTreeMap;
+
+use crate::{
+    query::{
+        expr::Expr,
+        logical::{ColumnId, LogicalField},
+    },
+    storage::Column,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PipelineId(pub usize);
+
+/// pipelines form a dependency graph through intermediate inputs
+#[derive(Debug)]
+pub struct PhysicalPlan<'a> {
+    pub pipelines: Vec<Pipeline<'a>>,
+}
+
+/// operations that share one input stream without materializing intermediate rows
+#[derive(Debug)]
+pub struct Pipeline<'a> {
+    pub input: Input<'a>,
+    // earlier projections referenced by other expressions, evaluated inline
+    pub(crate) definitions: BTreeMap<ColumnId, &'a Expr>,
+    pub output: Output<'a>,
+}
+
+#[derive(Debug)]
+pub enum Input<'a> {
+    Scan {
+        columns: Vec<PhysicalColumn<'a>>,
+        row_count: usize,
+    },
+    Intermediate {
+        pipeline: PipelineId,
+    },
+}
+
+#[derive(Debug)]
+pub struct PhysicalColumn<'a> {
+    pub output: &'a LogicalField,
+    pub column: &'a Column,
+}
+
+#[derive(Debug)]
+pub enum Output<'a> {
+    Aggregate(AggregatePlan<'a>),
+    Materialize(ProjectionPlan<'a>),
+}
+
+#[derive(Debug)]
+pub struct ProjectionPlan<'a> {
+    pub schedule: super::ProjectionSchedule<'a>,
+    pub expressions: Vec<&'a Expr>,
+    pub writes: Vec<ProjectionWrite>,
+    pub outputs: Vec<ProjectionOutput<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WriteId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionWrite {
+    Copy(ColumnId),
+    Compute(ExprId),
+}
+
+#[derive(Debug)]
+pub struct ProjectionOutput<'a> {
+    pub field: &'a LogicalField,
+    pub source: ProjectionSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionSource {
+    Existing(ColumnId),
+    Written(WriteId),
+}
+
+#[derive(Debug)]
+pub struct AggregatePlan<'a> {
+    pub schedule: super::AggregateSchedule<'a>,
+    pub accumulators: Vec<Accumulator>,
+    pub outputs: Vec<PhysicalAggregateOutput<'a>>,
+}
+
+/// index into the expressions evaluated once per qualifying input row
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExprId(pub usize);
+
+/// identifies a computation independently of its eventual buffer offset
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccumulatorId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accumulator {
+    Count,
+    Reduce(ReductionOp, ExprId),
+}
+
+impl Accumulator {
+    pub(crate) fn words(self) -> usize {
+        match self {
+            Self::Reduce(ReductionOp::Sum, _) => 2,
+            Self::Count | Self::Reduce(ReductionOp::Min | ReductionOp::Max, _) => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReductionOp {
+    Sum,
+    Min,
+    Max,
+}
+
+#[derive(Debug)]
+pub struct PhysicalAggregateOutput<'a> {
+    pub field: &'a LogicalField,
+    pub value: FinalizeExpr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalizeExpr {
+    Key(ColumnId),
+    State(AccumulatorId),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Compaction {
+    #[default]
+    Stable,
+    GlobalAtomic,
+    WorkgroupAtomic,
+}
