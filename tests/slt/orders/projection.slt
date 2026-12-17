@@ -1,0 +1,41 @@
+# all ten orders, including two with quantity 10
+query II
+SELECT id, quantity FROM orders;
+----
+1 5
+2 15
+3 20
+4 10
+5 0
+6 25
+7 10
+8 1
+9 16
+10 9
+
+# direct aliases preserve repeated values
+query II
+SELECT quantity, quantity AS copy FROM orders;
+----
+5 5
+15 15
+20 20
+10 10
+0 0
+25 25
+10 10
+1 1
+16 16
+9 9
+
+# reorder columns after filtering
+query II
+SELECT quantity, id FROM orders WHERE quantity > 5;
+----
+15 2
+20 3
+10 4
+25 6
+10 7
+16 9
+9 10

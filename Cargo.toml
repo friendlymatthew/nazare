@@ -23,4 +23,9 @@ self_named_module_files = "deny"
 
 [dev-dependencies]
 insta = "1"
+sqllogictest = "0.29.1"
 wgpu = { version = "31.0.1", default-features = false, features = ["noop"] }
+
+[[test]]
+name = "slt"
+path = "tests/slt.rs"

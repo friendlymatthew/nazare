@@ -1,0 +1,18 @@
+query I
+SELECT id FROM orders WHERE id >= 7 AND (quantity < 5 OR quantity > 15);
+----
+8
+9
+
+query I
+SELECT id FROM orders WHERE NOT (quantity > 5 OR id = 5);
+----
+1
+8
+
+query I
+SELECT id FROM orders WHERE quantity = 0 OR quantity >= 20;
+----
+3
+5
+6

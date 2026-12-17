@@ -1,19 +1,52 @@
 use anyhow::Result;
-use nazare::{DataType, Database, Table, gpu::GpuContext};
-use sqllogictest::{DB, DBOutput, DefaultColumnType, Runner};
+use nazare::{
+    DataType, IntegerType,
+    catalog::Catalog,
+    execution::prepare,
+    gpu::GpuContext,
+    storage::{Column, Field, Table},
+};
+use sqllogictest::{ColumnType, DB, DBOutput, Runner};
 use std::io;
 
-struct Connection<'a>(&'a Database<'a>);
+struct Connection<'a> {
+    gpu: &'a GpuContext,
+    catalog: &'a Catalog,
+}
+
+// check the declared types even for queries that return no rows
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Type(char);
+
+impl ColumnType for Type {
+    fn from_char(c: char) -> Option<Self> {
+        matches!(c, 'I' | 'B' | 'T').then_some(Self(c))
+    }
+
+    fn to_char(&self) -> char {
+        self.0
+    }
+}
 
 impl DB for Connection<'_> {
     type Error = io::Error;
-    type ColumnType = DefaultColumnType;
+    type ColumnType = Type;
 
-    fn run(&mut self, sql: &str) -> Result<DBOutput<Self::ColumnType>, Self::Error> {
-        let result = pollster::block_on(self.0.sql(sql)).map_err(io::Error::other)?;
-        // the query result exposes column names and values, but no declared types
+    fn run(&mut self, sql: &str) -> Result<DBOutput<Type>, Self::Error> {
+        let result = prepare(self.gpu, self.catalog, sql)
+            .and_then(|mut query| query.execute())
+            .map_err(io::Error::other)?;
+        let mut types = Vec::new();
+        for field in &result.fields {
+            types.push(match field.data_type {
+                DataType::Integer { scale: 0, .. } => Type('I'),
+                DataType::Boolean => Type('B'),
+                DataType::Utf8 => Type('T'),
+                ty => return Err(io::Error::other(format!("unsupported SLT type {ty:?}"))),
+            });
+        }
         Ok(DBOutput::Rows {
-            types: vec![DefaultColumnType::Any; result.columns.len()],
+            types,
             rows: result
                 .rows
                 .iter()
@@ -23,45 +56,43 @@ impl DB for Connection<'_> {
     }
 }
 
+fn orders(gpu: &GpuContext) -> Result<Table> {
+    let integer = |name: &str| Field {
+        name: name.into(),
+        data_type: DataType::integer(IntegerType::I32, 0),
+    };
+    let quantities = [5, 15, 20, 10, 0, 25, 10, 1, 16, 9];
+    let ids: Vec<i32> = (1..=quantities.len() as i32).collect();
+    Table::new([
+        Column::upload_fixed(gpu, integer("id"), &ids)?,
+        Column::upload_packed(gpu, integer("quantity"), &quantities)?,
+    ])
+}
+
 #[test]
+#[ignore = "requires a GPU or software adapter"]
 fn slt() -> Result<()> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
-    let mut db = Database::new(&gpu)?;
+    let mut catalog = Catalog::default();
+    catalog.register("orders", orders(&gpu)?)?;
 
-    let fields = [("g", DataType::U32), ("id", DataType::U32)];
-    let mut events = Table::new(fields)?;
-    // both (1, 5) and (2, null) repeat across batches
-    for data in [
-        r#"{"g":1,"id":5}
-{"g":1,"id":null}
-{"g":2,"id":null}"#,
-        r#"{"g":1,"id":5}
-{"g":2,"id":null}
-{"g":1,"id":7}
-{"g":900,"id":8}"#,
-    ] {
-        let batch = pollster::block_on(Table::from_jsonl(&gpu, data.as_bytes(), fields))?;
-        events.push(batch.batches()[0].clone())?;
-    }
-
-    db.register_table("events", events)?;
-
-    let mut runner = Runner::new(|| async { Ok(Connection(&db)) });
+    let mut runner = Runner::new(|| async {
+        Ok(Connection {
+            gpu: &gpu,
+            catalog: &catalog,
+        })
+    });
     runner.with_column_validator(sqllogictest::strict_column_validator);
 
-    let mut files = std::fs::read_dir("tests/slt")?
+    // the older aggregate and distinct suites use a separate events fixture
+    let mut files = std::fs::read_dir("tests/slt/orders")?
         .map(|entry| entry.map(|e| e.path()))
         .collect::<io::Result<Vec<_>>>()?;
-
     files.retain(|path| path.extension().is_some_and(|ext| ext == "slt") && path.is_file());
     files.sort();
-
-    anyhow::ensure!(!files.is_empty(), "no .slt files found in tests/slt");
-
+    anyhow::ensure!(!files.is_empty(), "no orders SLT cases found");
     for path in files {
-        println!("running {}", path.display());
         runner.run_file(path)?;
     }
-
     Ok(())
 }

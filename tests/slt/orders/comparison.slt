@@ -1,0 +1,30 @@
+# exclude both orders at the threshold
+query I
+SELECT id FROM orders WHERE quantity <> 10;
+----
+1
+2
+3
+5
+6
+8
+9
+10
+
+query I
+SELECT id FROM orders WHERE quantity <= 10;
+----
+1
+4
+5
+7
+8
+10
+
+# compare a packed input with a fixed-width column
+query II
+SELECT id, quantity FROM orders WHERE quantity < id;
+----
+5 0
+8 1
+10 9

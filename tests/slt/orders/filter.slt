@@ -1,0 +1,23 @@
+# read a packed predicate column without returning it
+query I
+SELECT id FROM orders WHERE quantity = 10;
+----
+4
+7
+
+query II
+SELECT id, quantity FROM orders WHERE quantity >= 15 AND quantity < 25;
+----
+2 15
+3 20
+9 16
+
+# all rows rejected, including the boundary value
+query II
+SELECT id, quantity FROM orders WHERE quantity > 25;
+----
+
+query I
+SELECT quantity FROM orders WHERE id = 10;
+----
+9
