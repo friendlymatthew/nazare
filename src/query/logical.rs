@@ -42,17 +42,32 @@ pub struct Assignment {
 }
 
 #[derive(Debug, Clone)]
-pub struct Aggregate {
-    pub output: LogicalField,
-    pub function: AggregateFunction,
-}
-
-#[derive(Debug, Clone)]
 pub enum AggregateFunction {
     Count,
     Sum(Expr),
     Min(Expr),
     Max(Expr),
+}
+
+impl AggregateFunction {
+    pub fn argument(&self) -> Option<&Expr> {
+        match self {
+            Self::Count => None,
+            Self::Sum(arg) | Self::Min(arg) | Self::Max(arg) => Some(arg),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AggregateOutput {
+    pub field: LogicalField,
+    pub value: AggregateValue,
+}
+
+#[derive(Debug, Clone)]
+pub enum AggregateValue {
+    Key(ColumnId),
+    Function(AggregateFunction),
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +82,8 @@ pub enum LogicalPlan {
     },
     Aggregate {
         input: Box<LogicalPlan>,
-        aggregates: Vec<Aggregate>,
+        keys: Vec<ColumnId>,
+        outputs: Vec<AggregateOutput>,
     },
     Projection {
         input: Box<LogicalPlan>,
@@ -86,9 +102,7 @@ impl LogicalPlan {
             Self::Scan { columns, .. } => columns
                 .iter()
                 .try_for_each(|column| visitor(&column.output)),
-            Self::Aggregate { aggregates, .. } => {
-                aggregates.iter().try_for_each(|a| visitor(&a.output))
-            }
+            Self::Aggregate { outputs, .. } => outputs.iter().try_for_each(|o| visitor(&o.field)),
             Self::Projection { assignments, .. } => assignments
                 .iter()
                 .try_for_each(|assignment| visitor(&assignment.output)),

@@ -8,7 +8,9 @@ use crate::{
     query::{
         expr::Expr,
         logical::ColumnId,
-        physical::{Input, Materialization, Operator, Output, PhysicalPlan, Pipeline},
+        physical::{
+            AggregateStrategy, Input, Materialization, Operator, Output, PhysicalPlan, Pipeline,
+        },
     },
     storage::{Column, ColumnStorage, Dictionary, FieldRef},
 };
@@ -239,8 +241,15 @@ impl<'a> Compiler<'a> {
         predicates: &[&Expr],
     ) -> Result<OutputLayout> {
         let (fields, strategy) = match output {
-            Output::Aggregate(aggregates) => {
-                return aggregate::compile(self, rows, predicates, aggregates);
+            Output::Aggregate { strategy, outputs } => {
+                return match strategy {
+                    AggregateStrategy::Global => {
+                        aggregate::compile(self, rows, predicates, outputs)
+                    }
+                    AggregateStrategy::Grouped { .. } => {
+                        bail!("grouped aggregation execution is not supported yet")
+                    }
+                };
             }
             Output::Materialize { fields, strategy } => (fields, strategy),
         };

@@ -3,7 +3,8 @@ use std::{ops::ControlFlow, sync::Arc};
 use super::{
     expr::{BinaryOp, Expr, UnaryOp},
     logical::{
-        Aggregate, AggregateFunction, Assignment, ColumnId, LogicalField, LogicalPlan, ScanColumn,
+        AggregateFunction, AggregateOutput, AggregateValue, Assignment, ColumnId, LogicalField,
+        LogicalPlan, ScanColumn,
     },
 };
 use crate::{DataType, IntegerType, ScalarValue, catalog::Catalog, storage::Field};
@@ -54,11 +55,17 @@ impl<'a> Binder<'a> {
 
     fn try_bind_select(&mut self, select: &ast::Select) -> Result<LogicalPlan> {
         ensure!(select.distinct.is_none(), "distinct is not supported");
-        ensure!(
-            matches!(&select.group_by, ast::GroupByExpr::Expressions(keys, modifiers)
-            if keys.is_empty() && modifiers.is_empty()),
-            "group by is not supported"
-        );
+        let group = match &select.group_by {
+            ast::GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => {
+                match keys.as_slice() {
+                    [] => None,
+                    [ast::Expr::Identifier(key)] => Some(key),
+                    _ => bail!("only a single group by column is supported"),
+                }
+            }
+            _ => bail!("unsupported group by clause"),
+        };
+
         ensure!(select.having.is_none(), "having is not supported");
         ensure!(
             select.flavor == ast::SelectFlavor::Standard
@@ -86,34 +93,79 @@ impl<'a> Binder<'a> {
             plan = self.try_bind_filter(plan, predicate)?;
         }
 
-        if select
-            .projection
-            .iter()
-            .any(|item| aggregate_call(item).is_some())
+        if group.is_some()
+            || select
+                .projection
+                .iter()
+                .any(|item| aggregate_call(item).is_some())
         {
-            let mut aggregates = Vec::with_capacity(select.projection.len());
-
-            for item in &select.projection {
-                let (call, alias) = aggregate_call(item)
-                    .context("global aggregates cannot be mixed with row projections")?;
-                let (function, data_type) = bind_aggregate(call, &plan)?;
-
-                let name = alias.map_or_else(|| call.to_string(), |a| a.value.clone());
-                let output = LogicalField {
-                    id: self.try_allocate_column_id()?,
-                    field_ref: Arc::new(Field { name, data_type }),
-                };
-
-                aggregates.push(Aggregate { output, function });
-            }
-
-            return Ok(LogicalPlan::Aggregate {
-                input: Box::new(plan),
-                aggregates,
-            });
+            return self.try_bind_aggregate(plan, group, &select.projection);
         }
 
         self.try_bind_projection(plan, &select.projection)
+    }
+
+    fn try_bind_aggregate(
+        &mut self,
+        input: LogicalPlan,
+        group: Option<&ast::Ident>,
+        items: &[ast::SelectItem],
+    ) -> Result<LogicalPlan> {
+        let keys = match group {
+            Some(key) => vec![resolve_column(&input, &key.value)?.id],
+            None => Vec::new(),
+        };
+
+        let mut outputs = Vec::with_capacity(items.len());
+
+        for item in items {
+            let (value, field_ref) = if let Some((call, alias)) = aggregate_call(item) {
+                let (function, data_type) = bind_aggregate(call, &input)?;
+                let name = alias.map_or_else(|| call.to_string(), |a| a.value.clone());
+
+                (
+                    AggregateValue::Function(function),
+                    Arc::new(Field { name, data_type }),
+                )
+            } else {
+                ensure!(
+                    !keys.is_empty(),
+                    "global aggregates cannot be mixed with row projections"
+                );
+
+                let (column, alias) = match item {
+                    ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(id)) => (id, None),
+                    ast::SelectItem::ExprWithAlias {
+                        expr: ast::Expr::Identifier(id),
+                        alias,
+                    } => (id, Some(alias)),
+                    _ => bail!("expected a grouping column or aggregate function"),
+                };
+                let key = resolve_column(&input, &column.value)?;
+                ensure!(keys.contains(&key.id), "column {column} is not grouped");
+
+                let field = match alias {
+                    Some(alias) => Arc::new(Field {
+                        name: alias.value.clone(),
+                        data_type: key.field_ref.data_type,
+                    }),
+                    None => key.field_ref.clone(),
+                };
+                (AggregateValue::Key(key.id), field)
+            };
+
+            let field = LogicalField {
+                id: self.try_allocate_column_id()?,
+                field_ref,
+            };
+            outputs.push(AggregateOutput { field, value });
+        }
+
+        Ok(LogicalPlan::Aggregate {
+            keys,
+            input: Box::new(input),
+            outputs,
+        })
     }
 
     fn try_bind_filter(&self, input: LogicalPlan, predicate: &ast::Expr) -> Result<LogicalPlan> {
@@ -593,12 +645,36 @@ mod tests {
     }
 
     #[test]
+    fn grouped_projections_require_a_key_or_aggregate() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let column = |name: &str| {
+            let field = Field {
+                name: name.into(),
+                data_type: DataType::integer(IntegerType::I32, 0),
+            };
+            Column::upload_fixed(&gpu, field, &[1i32])
+        };
+        catalog.register("t", Table::new([column("k")?, column("x")?])?)?;
+
+        for sql in [
+            "select x from t group by k",
+            "select x as k, sum(x) from t group by k",
+        ] {
+            let error = Binder::new(&catalog).try_bind(&parse(sql)).unwrap_err();
+            assert_eq!(error.to_string(), "column x is not grouped");
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn unsupported_clauses_fail_before_table_lookup() {
         let catalog = Catalog::default();
 
         for sql in [
             "select distinct x from t",
-            "select x from t group by x",
+            "select x from t group by x, y",
             "select x from t having true",
             "select x from t order by x",
             "select x from t limit 1",

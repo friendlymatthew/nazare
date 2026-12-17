@@ -4,7 +4,7 @@ use crate::{
     catalog::{Catalog, TableId},
     query::{
         expr::Expr,
-        logical::{Aggregate, Assignment, LogicalField, LogicalPlan, ScanColumn},
+        logical::{AggregateOutput, Assignment, ColumnId, LogicalField, LogicalPlan, ScanColumn},
     },
     storage::Column,
 };
@@ -51,11 +51,21 @@ pub enum Operator<'a> {
 
 #[derive(Debug)]
 pub enum Output<'a> {
-    Aggregate(&'a [Aggregate]),
+    Aggregate {
+        strategy: AggregateStrategy,
+        outputs: &'a [AggregateOutput],
+    },
     Materialize {
         fields: Vec<&'a LogicalField>,
         strategy: Materialization,
     },
+}
+
+/// the grouping key belongs to the strategy even if it is absent from the select list
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateStrategy {
+    Global,
+    Grouped { key: ColumnId },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,20 +113,39 @@ impl<'a> PhysicalPlanner<'a> {
     fn plan_node(&self, node: &'a LogicalPlan) -> Result<Pipeline<'a>> {
         match node {
             LogicalPlan::Scan { table, columns } => self.plan_scan(*table, columns),
-            LogicalPlan::Aggregate { input, aggregates } => {
-                let mut pipeline = self.plan_node(input)?;
-                ensure!(
-                    matches!(pipeline.output, Output::Materialize { .. }),
-                    "nested aggregates are unsupported"
-                );
-                pipeline.output = Output::Aggregate(aggregates);
-                Ok(pipeline)
-            }
+            LogicalPlan::Aggregate {
+                input,
+                keys,
+                outputs,
+            } => self.plan_aggregate(input, keys, outputs),
             LogicalPlan::Filter { input, predicate } => self.plan_filter(input, predicate),
             LogicalPlan::Projection { input, assignments } => {
                 self.plan_projection(input, assignments)
             }
         }
+    }
+
+    fn plan_aggregate(
+        &self,
+        input: &'a LogicalPlan,
+        keys: &[ColumnId],
+        outputs: &'a [AggregateOutput],
+    ) -> Result<Pipeline<'a>> {
+        let mut pipeline = self.plan_node(input)?;
+        ensure!(
+            matches!(pipeline.output, Output::Materialize { .. }),
+            "nested aggregates are unsupported"
+        );
+
+        let strategy = match keys {
+            [] => AggregateStrategy::Global,
+            &[key] => AggregateStrategy::Grouped { key },
+            _ => anyhow::bail!("only a single group by column is supported"),
+        };
+
+        pipeline.output = Output::Aggregate { strategy, outputs };
+
+        Ok(pipeline)
     }
 
     fn plan_filter(&self, input: &'a LogicalPlan, predicate: &'a Expr) -> Result<Pipeline<'a>> {
@@ -190,6 +219,7 @@ impl<'a> PhysicalPlanner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::logical::{AggregateFunction, AggregateValue};
     use crate::{
         DataType, IntegerType,
         gpu::GpuContext,
@@ -222,6 +252,58 @@ mod tests {
     fn optimize(catalog: &Catalog, sql: &str) -> Result<LogicalPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         Ok(optimizer(Binder::new(catalog).try_bind(&statement)?))
+    }
+
+    #[test]
+    fn global_and_grouped_counts_share_the_same_physical_output() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let key = Field {
+            name: "k".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let column = Column::upload_packed(&gpu, key, &[1, 2, 1])?;
+        catalog.register("items", Table::new([column])?)?;
+
+        for suffix in ["", " group by k"] {
+            let sql = format!("select count(*) as n, count(k) as copies from items{suffix}");
+            let logical = optimize(&catalog, &sql)?;
+            let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+            let pipeline = &plan.pipelines[0];
+
+            let Output::Aggregate { strategy, outputs } = &pipeline.output else {
+                panic!("expected aggregation");
+            };
+            let Input::Scan { columns, .. } = &pipeline.input else {
+                panic!("expected scan");
+            };
+
+            assert_eq!(outputs.len(), 2);
+            assert_eq!(outputs[0].field.field_ref.name, "n");
+            assert_eq!(outputs[1].field.field_ref.name, "copies");
+            for output in *outputs {
+                assert!(matches!(
+                    output.value,
+                    AggregateValue::Function(AggregateFunction::Count)
+                ));
+            }
+
+            if suffix.is_empty() {
+                assert_eq!(*strategy, AggregateStrategy::Global);
+                assert!(columns.is_empty());
+            } else {
+                // the key is needed to form groups even though it isn't projected
+                assert_eq!(columns.len(), 1);
+                assert_eq!(
+                    *strategy,
+                    AggregateStrategy::Grouped {
+                        key: columns[0].output.id,
+                    }
+                );
+            }
+        }
+
+        Ok(())
     }
 
     #[test]

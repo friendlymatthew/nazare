@@ -2,7 +2,7 @@ use std::{collections::HashMap, mem, ops::ControlFlow};
 
 use super::{
     expr::Expr,
-    logical::{AggregateFunction, ColumnId, LogicalPlan, ScanColumn},
+    logical::{AggregateFunction, AggregateValue, ColumnId, LogicalPlan, ScanColumn},
 };
 
 #[derive(Default)]
@@ -17,6 +17,12 @@ impl RequiredColumns {
             self.words.resize(word + 1, 0);
         }
         self.words[word] |= 1u64 << (id % u64::BITS);
+    }
+
+    fn aggregate(&mut self, function: &AggregateFunction) {
+        if let Some(expr) = function.argument() {
+            expr.visit_columns(&mut |id| self.insert(id));
+        }
     }
 
     fn contains(&self, ColumnId(id): ColumnId) -> bool {
@@ -113,15 +119,18 @@ fn prune_columns(plan: &mut LogicalPlan, required: &mut RequiredColumns) {
         LogicalPlan::Scan { columns, .. } => {
             columns.retain(|column| required.contains(column.output.id));
         }
-        LogicalPlan::Aggregate { input, aggregates } => {
-            for aggregate in aggregates {
-                match &aggregate.function {
-                    AggregateFunction::Count => {}
-                    AggregateFunction::Sum(expr)
-                    | AggregateFunction::Min(expr)
-                    | AggregateFunction::Max(expr) => {
-                        expr.visit_columns(&mut |id| required.insert(id))
-                    }
+        LogicalPlan::Aggregate {
+            input,
+            keys,
+            outputs,
+        } => {
+            for key in keys {
+                required.insert(*key);
+            }
+
+            for output in outputs {
+                if let AggregateValue::Function(function) = &output.value {
+                    required.aggregate(function);
                 }
             }
 

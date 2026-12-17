@@ -12,7 +12,7 @@ use crate::{
     DataType, IntegerType,
     query::{
         expr::Expr,
-        logical::{Aggregate, AggregateFunction},
+        logical::{AggregateFunction, AggregateOutput, AggregateValue},
     },
 };
 
@@ -28,13 +28,16 @@ pub(super) fn compile(
     compiler: &mut Compiler<'_>,
     rows: usize,
     predicates: &[&Expr],
-    aggregates: &[Aggregate],
+    outputs: &[AggregateOutput],
 ) -> Result<OutputLayout> {
     let mut width = 1;
     let mut reductions = Vec::new();
 
-    for aggregate in aggregates {
-        let function = &aggregate.function;
+    for output in outputs {
+        let AggregateValue::Function(function) = &output.value else {
+            anyhow::bail!("global aggregation has no grouping key");
+        };
+
         let offset = match function {
             AggregateFunction::Count => 0,
             _ => {
@@ -115,10 +118,10 @@ pub(super) fn compile(
         }
     };
 
-    let columns = aggregates
+    let columns = outputs
         .iter()
         .zip(reductions)
-        .map(|(aggregate, reduction)| {
+        .map(|(output, reduction)| {
             let offset = reduction.offset;
             let layout = match values {
                 Some(values) => BufferLayout::Aggregate { values, offset },
@@ -126,7 +129,7 @@ pub(super) fn compile(
             };
 
             OutputColumn {
-                field: aggregate.output.field_ref.clone(),
+                field: output.field.field_ref.clone(),
                 value: MaterializedColumn {
                     layout,
                     dictionary: None,
