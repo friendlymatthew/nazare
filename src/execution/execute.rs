@@ -297,6 +297,8 @@ mod tests {
         for sql in [
             "select price from orders",
             "select price from orders where price > 1",
+            "select price > 1 as keep from orders",
+            "select price > 1 as keep from orders where price > 0",
         ] {
             let mut query = prepare(&gpu, &catalog, sql)?;
             assert!(query.kernels.is_empty());
@@ -457,6 +459,63 @@ mod tests {
             [[ScalarValue::from(1i32)], [ScalarValue::from(2i32)]]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn mixed_computed_projections_preserve_input_rows() -> Result<()> {
+        use crate::{
+            compiler::compile,
+            query::{
+                binder::Binder,
+                optimizer::optimizer,
+                physical::{Compaction, PhysicalPlanner},
+            },
+        };
+        use sqlparser::{dialect::GenericDialect, parser::Parser};
+
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let qty = Column::upload_packed(&gpu, field("qty", 0), &[1, 15, 2, 5, 20])?;
+        catalog.register("orders", Table::new([qty])?)?;
+        let sql = "select qty, qty > 10 as large, qty < 20 as small from orders";
+        let expected = |n: i32| {
+            vec![
+                ScalarValue::from(n),
+                ScalarValue::Boolean(n > 10),
+                ScalarValue::Boolean(n < 20),
+            ]
+        };
+        let mut direct = prepare(&gpu, &catalog, sql)?;
+        assert_eq!(direct.kernels.len(), 1);
+        assert_eq!(direct.execute()?.rows, [1, 15, 2, 5, 20].map(expected));
+
+        let filtered = format!("{sql} where qty > 2");
+        let stmt = Parser::parse_sql(&GenericDialect, &filtered)?.remove(0);
+        let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
+        for mode in [
+            Compaction::Stable,
+            Compaction::GlobalAtomic,
+            Compaction::WorkgroupAtomic,
+        ] {
+            let plan = PhysicalPlanner::new(&catalog)
+                .with_compaction(mode)
+                .plan(&logical)?;
+            let mut query = PreparedQuery::new(&gpu, compile(&plan, gpu.limits())?)?;
+            let mut rows = query.execute()?.rows;
+            if mode == Compaction::Stable {
+                assert_eq!(query.kernels.len(), 3);
+                assert_eq!(rows, [15, 5, 20].map(expected));
+            } else {
+                assert_eq!(query.kernels.len(), 1);
+                rows.sort_by_key(|row| match row[0] {
+                    ScalarValue::I32 { units, .. } => units,
+                    _ => panic!(),
+                });
+                assert_eq!(rows, [5, 15, 20].map(expected));
+            }
+        }
         Ok(())
     }
 

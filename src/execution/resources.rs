@@ -51,6 +51,16 @@ pub(super) struct Resources<'a> {
 
 impl<'a> Resources<'a> {
     pub fn allocate(gpu: &'a GpuContext, plan: &CompiledPlan) -> Result<Self> {
+        if plan.dispatches.is_empty()
+            && matches!(plan.output.row_count, crate::compiler::RowCount::Known(0))
+        {
+            return Ok(Self {
+                buffers: Vec::new(),
+                clear: Vec::new(),
+                _scratch: Vec::new(),
+            });
+        }
+
         let mut slots: Vec<ScratchSlot<'a>> = Vec::new();
         let mut clear = Vec::new();
         let mut buffers = vec![None; plan.resources.len()];

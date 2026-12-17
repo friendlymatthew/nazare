@@ -77,3 +77,21 @@ pub(super) fn lower(
         ty => bail!("unsupported filter type: {ty:?}"),
     })
 }
+
+pub(super) fn encode_word(value: &str, ty: DataType) -> Result<String> {
+    let out = match ty {
+        DataType::Boolean => format!("select(0u, 1u, {value})"),
+        DataType::Integer {
+            kind: IntegerType::I32,
+            ..
+        }
+        | DataType::Date => format!("bitcast<u32>({value})"),
+        DataType::Integer {
+            kind: IntegerType::U32,
+            ..
+        } => value.to_owned(),
+        _ => bail!("unsupported output type: {ty:?}"),
+    };
+
+    Ok(out)
+}

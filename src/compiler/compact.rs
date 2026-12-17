@@ -1,87 +1,28 @@
 use super::{
-    BufferId, BufferLayout, OutputColumn, RowCount,
+    BufferId, RowCount,
     compile::Compiler,
     expr,
     kernel::{Access, KernelBuilder},
+    project::{self, Projection, TextOutput},
     scan::exclusive_scan,
 };
 use crate::query::{expr::Expr, physical::Compaction};
 use anyhow::{Result, ensure};
-use std::collections::BTreeMap;
 
 const BLOCK: usize = 256;
 const WORDS: usize = BLOCK / 32;
-
-// ordered maps give each distinct source one destination and deterministic bindings
-#[derive(Default)]
-struct Scatter {
-    words: BTreeMap<(BufferId, u32), BufferId>,
-    text: BTreeMap<(BufferId, BufferId), TextOutput>,
-}
-
-struct TextOutput {
-    offsets: BufferId,
-    values: BufferId,
-    byte_count: BufferId,
-}
-
-// packed rows share a word, so atomic writes require a cleared destination
-fn word_access(bits: u32) -> Access {
-    if bits < 32 {
-        Access::Atomic
-    } else {
-        Access::ReadWrite
-    }
-}
-
-impl Scatter {
-    fn destination(&mut self, source: BufferLayout, compiler: &mut Compiler<'_>) -> BufferLayout {
-        match source {
-            BufferLayout::Words { values, bits } => {
-                let output = self.words.entry((values, bits)).or_insert_with(|| {
-                    let bytes = compiler.capacity(values);
-                    if word_access(bits) == Access::Atomic {
-                        compiler.zeroed_scratch(bytes)
-                    } else {
-                        compiler.scratch(bytes)
-                    }
-                });
-
-                BufferLayout::Words {
-                    values: *output,
-                    bits,
-                }
-            }
-            BufferLayout::Utf8 {
-                offsets, values, ..
-            } => {
-                let output = self
-                    .text
-                    .entry((offsets, values))
-                    .or_insert_with(|| TextOutput {
-                        offsets: compiler.scratch(compiler.capacity(offsets)),
-                        values: compiler.zeroed_scratch(compiler.capacity(values)),
-                        byte_count: compiler.scratch(4),
-                    });
-
-                BufferLayout::Utf8 {
-                    offsets: output.offsets,
-                    values: output.values,
-                    byte_count: Some(output.byte_count),
-                }
-            }
-        }
-    }
-}
 
 pub(super) fn compile(
     compiler: &mut Compiler<'_>,
     mode: Compaction,
     predicates: &[&Expr],
     rows: usize,
-    columns: &mut [OutputColumn],
+    projection: &Projection<'_>,
 ) -> Result<RowCount> {
-    let mut filter = KernelBuilder::new(BLOCK as u32)?;
+    let mut filter = match mode {
+        Compaction::GlobalAtomic => KernelBuilder::row_parallel(),
+        Compaction::Stable | Compaction::WorkgroupAtomic => KernelBuilder::new(BLOCK as u32)?,
+    };
     let condition = predicates
         .iter()
         .map(|p| expr::lower(p, compiler, &mut filter))
@@ -89,30 +30,22 @@ pub(super) fn compile(
         .join(" && ");
 
     if rows == 0 {
+        // Still validate computed expressions for empty inputs.
+        for write in &projection.writes {
+            project::emit(compiler, &mut filter, write, "row")?;
+        }
         return Ok(RowCount::Known(0));
     }
 
-    let mut transfers = Scatter::default();
-    for column in columns {
-        column.value.layout = transfers.destination(column.value.layout, compiler);
-    }
-
-    let mut words = transfers.words.into_iter();
     let count = match mode {
         Compaction::Stable => {
             let selection = select(compiler, filter, &condition, rows)?;
 
-            // leave three bindings for the bitmap, block offsets and parameters
-            let max_columns = compiler.limits.max_storage_bindings.saturating_sub(3) / 2;
-            ensure!(max_columns > 0, "insufficient bindings for stable scatter");
+            project::dispatch(compiler, rows, &projection.writes, "dst", || {
+                selection.kernel()
+            })?;
 
-            while words.len() > 0 {
-                let mut kernel = selection.kernel()?;
-                write_words(&mut kernel, words.by_ref().take(max_columns))?;
-                compiler.dispatches.push(kernel.finish(rows)?);
-            }
-
-            for ((offsets, values), destination) in transfers.text {
+            for (&(offsets, values), destination) in &projection.text {
                 selection.text(compiler, offsets, values, destination)?;
             }
 
@@ -120,14 +53,17 @@ pub(super) fn compile(
         }
         Compaction::GlobalAtomic | Compaction::WorkgroupAtomic => {
             ensure!(
-                transfers.text.is_empty(),
+                projection.text.is_empty(),
                 "variable-width output requires stable compaction"
             );
 
             let count = compiler.zeroed_scratch(4);
             let local = mode == Compaction::WorkgroupAtomic;
             reserve(&mut filter, count, &condition, local)?;
-            write_words(&mut filter, words)?;
+            // All writes must share this reservation, even for computed columns.
+            for write in &projection.writes {
+                project::emit(compiler, &mut filter, write, "dst")?;
+            }
             filter.emit("}");
 
             let dispatch = if local {
@@ -174,33 +110,6 @@ fn reserve(
         filter.emit(format_args!(
             "if {condition} {{ let dst = atomicAdd(&{counter}[0], 1u);"
         ));
-    }
-
-    Ok(())
-}
-
-fn write_words(
-    kernel: &mut KernelBuilder,
-    columns: impl Iterator<Item = ((BufferId, u32), BufferId)>,
-) -> Result<()> {
-    for ((src, bits), dst) in columns {
-        let out = kernel.bind(dst, word_access(bits))?;
-        if bits == 64 {
-            let src = kernel.bind(src, Access::Read)?;
-            kernel.emit(format_args!(
-                "{out}[2u*dst] = {src}[2u*row]; {out}[2u*dst+1u] = {src}[2u*row+1u];"
-            ));
-        } else {
-            let value = kernel.load(src, bits)?;
-            if bits == 32 {
-                kernel.emit(format_args!("{out}[dst] = {value};"));
-            } else {
-                let lanes = 32 / bits;
-                kernel.emit(format_args!(
-                    "atomicOr(&{out}[dst / {lanes}u], {value} << ((dst % {lanes}u) * {bits}u));"
-                ));
-            }
-        }
     }
 
     Ok(())
@@ -262,7 +171,7 @@ fn select(
 
 impl Selection {
     fn kernel(&self) -> Result<KernelBuilder> {
-        let mut kernel = KernelBuilder::new(BLOCK as u32)?;
+        let mut kernel = KernelBuilder::row_parallel();
         let bits = kernel.bind(self.bitmap, Access::Read)?;
         let blocks = kernel.bind(self.offsets, Access::Read)?;
         kernel.emit(format_args!(
@@ -286,13 +195,13 @@ impl Selection {
         compiler: &mut Compiler<'_>,
         offsets: BufferId,
         values: BufferId,
-        output: TextOutput,
+        output: &TextOutput,
     ) -> Result<()> {
         let mut kernel = self.kernel()?;
 
         // scan selected byte lengths in input order so strings stay contiguous
         let lengths = compiler.scratch(self.rows as u64 * 4);
-        let mut sizes = KernelBuilder::new(BLOCK as u32)?;
+        let mut sizes = KernelBuilder::row_parallel();
         let mask = sizes.bind(self.bitmap, Access::Read)?;
         let positions = sizes.bind(offsets, Access::Read)?;
         let bytes = sizes.bind(lengths, Access::ReadWrite)?;

@@ -39,3 +39,30 @@ SELECT quantity, id FROM orders WHERE quantity > 5;
 10 7
 16 9
 9 10
+
+# compute a boolean for every input row
+query B
+SELECT quantity > 10 AS keep FROM orders;
+----
+false
+true
+true
+false
+false
+true
+false
+false
+true
+false
+
+# keep computed values aligned with the surviving rows
+query IB
+SELECT quantity, quantity > 10 AS keep FROM orders WHERE quantity > 5;
+----
+15 true
+20 true
+10 false
+25 true
+10 false
+16 true
+9 false

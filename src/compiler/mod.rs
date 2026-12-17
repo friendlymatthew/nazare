@@ -2,7 +2,9 @@ mod compact;
 mod compile;
 mod expr;
 mod kernel;
+mod project;
 mod scan;
+
 #[cfg(test)]
 mod snapshot;
 

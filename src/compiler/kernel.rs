@@ -11,7 +11,6 @@ pub(super) enum Access {
     Atomic,
 }
 
-/// builds one row-parallel wgsl dispatch
 pub(super) struct KernelBuilder {
     workgroup_size: u32,
     bindings: Vec<(BufferId, Access)>,
@@ -20,6 +19,10 @@ pub(super) struct KernelBuilder {
 }
 
 impl KernelBuilder {
+    pub fn row_parallel() -> Self {
+        Self::new(256).expect("valid default workgroup size")
+    }
+
     pub fn new(workgroup_size: u32) -> Result<Self> {
         ensure!(
             (1..=256).contains(&workgroup_size),
@@ -72,6 +75,22 @@ impl KernelBuilder {
     /// append instructions inside the row loop
     pub fn emit(&mut self, instructions: impl Display) {
         writeln!(self.body, "{instructions}").unwrap();
+    }
+
+    pub fn try_append(
+        &mut self,
+        limit: usize,
+        emit: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<bool> {
+        let start = (self.bindings.len(), self.parameters.len(), self.body.len());
+        emit(self)?;
+        if self.bindings.len() < limit {
+            return Ok(true);
+        }
+        self.bindings.truncate(start.0);
+        self.parameters.truncate(start.1);
+        self.body.truncate(start.2);
+        Ok(false)
     }
 
     fn assemble(mut self, rows: usize, entry: String) -> Result<Dispatch> {
@@ -184,7 +203,7 @@ mod tests {
     #[test]
     fn bitmap_shader_reuses_bindings_and_keeps_values_out_of_source() -> Result<()> {
         let build = |rows, cutoff| {
-            let mut kernel = KernelBuilder::new(256)?;
+            let mut kernel = KernelBuilder::row_parallel();
             let input = kernel.bind(BufferId(9), Access::Read)?;
             let bitmap = kernel.bind(BufferId(3), Access::Atomic)?;
             assert_eq!(input, kernel.bind(BufferId(9), Access::Read)?);

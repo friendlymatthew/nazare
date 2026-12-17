@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::compact;
+use super::{compact, kernel::KernelBuilder, project};
 use crate::{
     gpu::{GpuLimits, RawBuffer},
     query::{
@@ -238,26 +238,22 @@ impl<'a> Compiler<'a> {
             "inconsistent materialization strategy"
         );
 
-        let mut columns = Vec::with_capacity(fields.len());
-        for field in fields {
-            let ColumnValue::Materialized(value) = self.column(field.id)? else {
-                bail!("computed outputs require shader generation");
-            };
-
-            columns.push(OutputColumn {
-                field: field.field_ref.clone(),
-                value: value.clone(),
-            });
-        }
-
+        let projection = project::prepare(self, rows, fields, *strategy)?;
         let row_count = match strategy {
-            Materialization::Direct => RowCount::Known(rows),
+            Materialization::Direct => {
+                project::dispatch(self, rows, &projection.writes, "row", || {
+                    Ok(KernelBuilder::row_parallel())
+                })?;
+                RowCount::Known(rows)
+            }
             Materialization::Compact(mode) => {
-                compact::compile(self, *mode, predicates, rows, &mut columns)?
+                compact::compile(self, *mode, predicates, rows, &projection)?
             }
         };
-
-        Ok(OutputLayout { columns, row_count })
+        Ok(OutputLayout {
+            columns: projection.columns,
+            row_count,
+        })
     }
 
     pub(super) fn capacity(&self, id: BufferId) -> u64 {
@@ -345,6 +341,72 @@ mod tests {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         let logical = optimizer(Binder::new(catalog).try_bind(&statement)?);
         compile(&PhysicalPlanner::new(catalog).plan(&logical)?, gpu.limits())
+    }
+
+    #[test]
+    fn snapshot_computed_boolean_projection() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let quantity = Field {
+            name: "quantity".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let column = Column::upload_fixed(&gpu, quantity, &[5i32, 15, 20])?;
+        catalog.register("orders", Table::new([column])?)?;
+
+        let plan = compile_sql(&gpu, &catalog, "select quantity > 10 as keep from orders")?;
+        let (summary, _) = crate::compiler::snapshot::render(&plan);
+        insta::assert_snapshot!(summary, @r"
+        b0: input 12 bytes
+        b1: scratch 12 bytes Uninitialized
+
+        dispatches: 1
+        0: shader 0 groups=1 bindings=[b0, b1] params=[3, 10]
+
+        rows: Known(3)
+        keep Boolean: Words { values: BufferId(1), bits: 32 }
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_projections_split_only_when_bindings_run_out() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let qty = Field {
+            name: "qty".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let column = Column::upload_fixed(&gpu, qty, &[5i32, 15, 20])?;
+        catalog.register("orders", Table::new([column])?)?;
+
+        for (suffix, overhead) in [("", 0), (" where qty > 5", 2)] {
+            let sql =
+                format!("select qty, qty > 10 as large, qty < 20 as small from orders{suffix}");
+            let stmt = Parser::parse_sql(&GenericDialect, &sql)?.remove(0);
+            let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
+            let physical = PhysicalPlanner::new(&catalog).plan(&logical)?;
+            let plan = compile(&physical, gpu.limits())?;
+            let (_, wgsl) = crate::compiler::snapshot::render(&plan);
+            assert_eq!(plan.dispatches.len(), overhead + 1);
+            if overhead == 0 {
+                assert_eq!(plan.resources.len(), 3);
+                assert!(wgsl.contains("[row] = select(0u, 1u,"));
+            } else {
+                assert!(wgsl.contains("[dst] = select(0u, 1u,"));
+            }
+
+            // Allow one source, one destination and params, plus stable selection bindings.
+            let mut limits = gpu.limits();
+            limits.max_storage_bindings = 3 + overhead;
+            let split = compile(&physical, limits)?;
+            crate::compiler::snapshot::render(&split);
+            let batches = &split.dispatches[overhead..];
+            assert_eq!(batches.len(), 2 + usize::from(overhead > 0));
+            assert_eq!(batches[0].parameters, [3, 10]);
+            assert_eq!(batches[1].parameters, [3, 20]);
+        }
+        Ok(())
     }
 
     #[test]
@@ -531,18 +593,12 @@ mod tests {
             Table::new([Column::upload_utf8(&gpu, "city", &["Paris"])?])?,
         )?;
 
-        for (sql, reason) in [
-            (
-                "select city from places where city = 'Paris'",
-                "text predicates",
-            ),
-            (
-                "select city = 'Paris' as local from places",
-                "computed outputs",
-            ),
+        for sql in [
+            "select city from places where city = 'Paris'",
+            "select city = 'Paris' as local from places",
         ] {
             let error = compile_sql(&gpu, &catalog, sql).unwrap_err();
-            assert!(error.to_string().contains(reason), "{error}");
+            assert!(error.to_string().contains("text predicates"), "{error}");
         }
 
         Ok(())

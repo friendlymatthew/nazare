@@ -64,7 +64,7 @@ pub(super) fn exclusive_scan(
 
     exclusive_scan(compiler, totals, blocks, total)?;
 
-    let mut add = KernelBuilder::new(BLOCK as u32)?;
+    let mut add = KernelBuilder::row_parallel();
 
     let data = add.bind(values, Access::ReadWrite)?;
 
