@@ -132,7 +132,7 @@ mod tests {
     #[ignore = "requires a gpu"]
     fn clears_only_scratch_that_requires_initialization() -> Result<()> {
         use crate::compiler::{
-            BufferId, BufferLayout, CompiledColumn, Dispatch, Initialization, OutputColumn,
+            BufferId, BufferLayout, Dispatch, Initialization, MaterializedColumn, OutputColumn,
             Resource,
         };
         let gpu = pollster::block_on(GpuContext::try_new())?;
@@ -165,7 +165,7 @@ mod tests {
             output: OutputLayout {
                 columns: vec![OutputColumn {
                     field: field("count", 0).into(),
-                    value: CompiledColumn {
+                    value: MaterializedColumn {
                         layout: BufferLayout::Words {
                             values: BufferId(1),
                             bits: 32,

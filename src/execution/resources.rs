@@ -122,7 +122,8 @@ mod tests {
     use crate::{
         DataType,
         compiler::{
-            BufferId, BufferLayout, CompiledColumn, Dispatch, OutputColumn, OutputLayout, RowCount,
+            BufferId, BufferLayout, Dispatch, MaterializedColumn, OutputColumn, OutputLayout,
+            RowCount,
         },
         storage::Field,
     };
@@ -152,7 +153,7 @@ mod tests {
                         data_type: DataType::Utf8,
                     }
                     .into(),
-                    value: CompiledColumn {
+                    value: MaterializedColumn {
                         layout: BufferLayout::Utf8 {
                             offsets: BufferId(0),
                             values: BufferId(2),

@@ -1,6 +1,10 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
-use super::{compile::Compiler, kernel::KernelBuilder};
+use super::{
+    BufferLayout, MaterializedColumn,
+    compile::{ColumnValue, Compiler},
+    kernel::KernelBuilder,
+};
 use crate::{
     DataType, IntegerType, ScalarValue,
     query::expr::{BinaryOp, Expr, UnaryOp},
@@ -12,7 +16,17 @@ pub(super) fn lower(
     kernel: &mut KernelBuilder,
 ) -> Result<String> {
     let word = match expr {
-        Expr::Column { id, .. } => compiler.load_column(*id, kernel)?,
+        Expr::Column { id, .. } => match compiler.column(*id)? {
+            ColumnValue::Computed(expr) => return lower(expr, compiler, kernel),
+            ColumnValue::Materialized(MaterializedColumn {
+                layout: BufferLayout::Words { values, bits },
+                dictionary: None,
+            }) => {
+                ensure!(*bits <= 32, "unsupported filter width: {bits}");
+                kernel.load(*values, *bits)?
+            }
+            ColumnValue::Materialized(_) => bail!("text predicates are not supported yet"),
+        },
         Expr::Literal(value) => kernel.parameter(match value {
             ScalarValue::I32 { units, .. } | ScalarValue::Date(units) => *units as u32,
             ScalarValue::U32 { units, .. } => *units,

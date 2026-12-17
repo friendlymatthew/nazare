@@ -5,6 +5,8 @@ mod kernel;
 mod scan;
 
 pub use compile::{
-    BufferId, BufferLayout, CompiledColumn, CompiledPlan, Dispatch, Initialization, OutputColumn,
-    OutputLayout, Resource, RowCount, compile,
+    BufferId, BufferLayout, CompiledPlan, Dispatch, Initialization, MaterializedColumn,
+    OutputColumn, OutputLayout, Resource, RowCount, compile,
 };
+
+pub use compile::MaterializedColumn as CompiledColumn;

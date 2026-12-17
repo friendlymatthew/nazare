@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{compact, kernel::KernelBuilder};
+use super::compact;
 use crate::{
     gpu::{GpuLimits, RawBuffer},
     query::{
@@ -68,11 +68,11 @@ pub enum RowCount {
 #[derive(Debug, Clone)]
 pub struct OutputColumn {
     pub field: FieldRef,
-    pub value: CompiledColumn,
+    pub value: MaterializedColumn,
 }
 
 #[derive(Debug, Clone)]
-pub struct CompiledColumn {
+pub struct MaterializedColumn {
     pub layout: BufferLayout,
     pub dictionary: Option<Arc<Dictionary>>,
 }
@@ -147,10 +147,16 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
     })
 }
 
+#[derive(Clone)]
+pub(super) enum ColumnValue<'a> {
+    Materialized(MaterializedColumn),
+    Computed(&'a Expr),
+}
+
 pub(super) struct Compiler<'a> {
     existing: HashMap<&'a RawBuffer, BufferId>,
     pub(super) limits: GpuLimits,
-    columns: HashMap<ColumnId, CompiledColumn>,
+    columns: HashMap<ColumnId, ColumnValue<'a>>,
     resources: Vec<Resource>,
     pub(super) dispatches: Vec<Dispatch>,
 }
@@ -175,7 +181,8 @@ impl<'a> Compiler<'a> {
         self.columns.reserve(columns.len());
         for input in columns {
             let value = self.register(input.column)?;
-            self.columns.insert(input.output.id, value);
+            self.columns
+                .insert(input.output.id, ColumnValue::Materialized(value));
         }
 
         Ok(*row_count)
@@ -190,16 +197,28 @@ impl<'a> Compiler<'a> {
             Operator::Filter { predicate } => predicates.push(predicate),
             Operator::Project { assignments } => {
                 for assignment in *assignments {
-                    let Expr::Column { id, data_type } = &assignment.expr else {
-                        bail!("computed outputs require shader generation");
-                    };
                     ensure!(
-                        *data_type == assignment.output.field_ref.data_type,
+                        assignment.expr.data_type() == assignment.output.field_ref.data_type,
                         "projection type mismatch"
                     );
 
-                    let value = self.column(*id)?.clone();
-                    self.columns.insert(assignment.output.id, value);
+                    let value = match &assignment.expr {
+                        Expr::Column { id, .. } => self.column(*id)?.clone(),
+                        expr => {
+                            // only reference earlier definitions so deferred expressions cannot cycle
+                            let mut resolved = true;
+                            expr.visit_columns(&mut |id| {
+                                resolved &= self.columns.contains_key(&id)
+                            });
+                            ensure!(resolved, "unknown column");
+                            ColumnValue::Computed(expr)
+                        }
+                    };
+
+                    ensure!(
+                        self.columns.insert(assignment.output.id, value).is_none(),
+                        "duplicate column id"
+                    );
                 }
             }
         }
@@ -221,9 +240,13 @@ impl<'a> Compiler<'a> {
 
         let mut columns = Vec::with_capacity(fields.len());
         for field in fields {
+            let ColumnValue::Materialized(value) = self.column(field.id)? else {
+                bail!("computed outputs require shader generation");
+            };
+
             columns.push(OutputColumn {
                 field: field.field_ref.clone(),
-                value: self.column(field.id)?.clone(),
+                value: value.clone(),
             });
         }
 
@@ -244,7 +267,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn column(&self, id: ColumnId) -> Result<&CompiledColumn> {
+    pub(super) fn column(&self, id: ColumnId) -> Result<&ColumnValue<'a>> {
         self.columns.get(&id).context("unknown column")
     }
 
@@ -265,20 +288,7 @@ impl<'a> Compiler<'a> {
         id
     }
 
-    pub(super) fn load_column(&self, id: ColumnId, kernel: &mut KernelBuilder) -> Result<String> {
-        let CompiledColumn {
-            layout: BufferLayout::Words { values, bits },
-            dictionary: None,
-        } = self.column(id)?
-        else {
-            bail!("text predicates are not supported yet");
-        };
-
-        ensure!(*bits <= 32, "unsupported filter width: {bits}");
-        kernel.load(*values, *bits)
-    }
-
-    fn register(&mut self, column: &'a Column) -> Result<CompiledColumn> {
+    fn register(&mut self, column: &'a Column) -> Result<MaterializedColumn> {
         let mut bind = |buffer: &'a RawBuffer| {
             *self.existing.entry(buffer).or_insert_with(|| {
                 let id = BufferId(self.resources.len());
@@ -315,7 +325,7 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
 
-        Ok(CompiledColumn { layout, dictionary })
+        Ok(MaterializedColumn { layout, dictionary })
     }
 }
 
@@ -465,6 +475,54 @@ mod tests {
             let error = compile_sql(&gpu, &catalog, sql).unwrap_err();
             assert!(error.to_string().contains(reason), "{error}");
         }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn deferred_predicate_matches_inline_filter_without_an_intermediate_buffer() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let qty = Field {
+            name: "qty".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let column = Column::upload_fixed(&gpu, qty, &[1i32, 3, 2])?;
+        catalog.register("orders", Table::new([column])?)?;
+
+        // consume the projected boolean in a filter and return only the original quantity
+        let sql = "select qty, qty > 1 as keep from orders";
+        let stmt = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+        let logical = Binder::new(&catalog).try_bind(&stmt)?;
+        let mut physical = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        let pipeline = &mut physical.pipelines[0];
+        let Output::Materialize { fields, strategy } = &mut pipeline.output;
+        let predicate = Expr::from(fields.pop().unwrap());
+        *strategy = Materialization::Compact(Default::default());
+        pipeline.operators.push(Operator::Filter {
+            predicate: &predicate,
+        });
+
+        let plan = compile(&physical, gpu.limits())?;
+        let inline = compile_sql(&gpu, &catalog, "select qty from orders where qty > 1")?;
+
+        assert_eq!(plan.resources.len(), inline.resources.len());
+        assert_eq!(plan.dispatches.len(), inline.dispatches.len());
+        for (actual, expected) in plan.dispatches.iter().zip(&inline.dispatches) {
+            assert_eq!(actual.source, expected.source);
+            assert_eq!(actual.bindings, expected.bindings);
+            assert_eq!(actual.parameters, expected.parameters);
+        }
+
+        let result = crate::execution::PreparedQuery::new(&gpu, plan)?.execute()?;
+        assert_eq!(
+            result.rows,
+            [
+                [crate::ScalarValue::from(3i32)],
+                [crate::ScalarValue::from(2i32)]
+            ]
+        );
 
         Ok(())
     }
