@@ -7,11 +7,12 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{aggregate, project};
 use crate::{
+    DataType,
     gpu::{GpuLimits, RawBuffer},
     query::{
         expr::Expr,
         logical::ColumnId,
-        physical::{Input, Output, PhysicalPlan, Pipeline},
+        physical::{FinalizeExpr, Input, Output, PhysicalPlan, Pipeline},
     },
     storage::{Column, ColumnBuffers, ColumnStorage, Dictionary, FieldRef},
 };
@@ -28,7 +29,7 @@ pub struct CompiledPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BufferId(pub usize);
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Resource {
     Existing(RawBuffer),
     Scratch {
@@ -44,7 +45,7 @@ pub enum Initialization {
     Zeroed,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Dispatch {
     /// generated wgsl
     pub source: String,
@@ -57,9 +58,28 @@ pub struct Dispatch {
 }
 
 #[derive(Debug)]
-pub struct OutputLayout {
-    pub columns: Vec<OutputColumn>,
-    pub row_count: RowCount,
+pub enum OutputLayout {
+    Projection {
+        columns: Vec<OutputColumn>,
+        row_count: RowCount,
+    },
+    Aggregate {
+        states: Vec<AggregateState>,
+        outputs: Vec<AggregateOutput>,
+        row_count: RowCount,
+    },
+}
+
+#[derive(Debug)]
+pub struct AggregateState {
+    pub data_type: DataType,
+    pub layout: BufferLayout,
+}
+
+#[derive(Debug)]
+pub struct AggregateOutput {
+    pub field: FieldRef,
+    pub value: FinalizeExpr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,16 +137,32 @@ impl BufferLayout {
 }
 
 impl OutputLayout {
+    pub fn row_count(&self) -> RowCount {
+        match self {
+            Self::Projection { row_count, .. } | Self::Aggregate { row_count, .. } => *row_count,
+        }
+    }
+
+    /// enumerate storage independently of the number of user-visible results
+    pub(crate) fn layouts(&self) -> impl Iterator<Item = BufferLayout> {
+        let (columns, states): (&[OutputColumn], &[AggregateState]) = match self {
+            Self::Projection { columns, .. } => (columns, &[]),
+            Self::Aggregate { states, .. } => (&[], states),
+        };
+        columns
+            .iter()
+            .map(|c| c.value.layout)
+            .chain(states.iter().map(|s| s.layout))
+    }
+
     pub fn buffers(&self) -> impl Iterator<Item = BufferId> {
-        let count = match self.row_count {
+        let count = match self.row_count() {
             RowCount::Known(_) => None,
             RowCount::Computed(id) => Some(id),
         };
-        count.into_iter().chain(
-            self.columns
-                .iter()
-                .flat_map(|column| column.value.layout.buffers()),
-        )
+        count
+            .into_iter()
+            .chain(self.layouts().flat_map(BufferLayout::buffers))
     }
 }
 
@@ -256,6 +292,13 @@ mod tests {
     };
     use sqlparser::{dialect::GenericDialect, parser::Parser};
 
+    fn projection(output: &OutputLayout) -> &[OutputColumn] {
+        let OutputLayout::Projection { columns, .. } = output else {
+            panic!("expected projection")
+        };
+        columns
+    }
+
     fn compile_sql(gpu: &GpuContext, catalog: &Catalog, sql: &str) -> Result<CompiledPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         let logical = optimizer(Binder::new(catalog).try_bind(&statement)?);
@@ -325,7 +368,7 @@ mod tests {
         for suffix in ["", " where qty > 1"] {
             let sql = format!("select qty * 2 as a, qty * 2 as b from orders{suffix}");
             let plan = compile_sql(&gpu, &catalog, &sql)?;
-            let columns = &plan.output.columns;
+            let columns = projection(&plan.output);
 
             assert_eq!(columns[0].field.name, "a");
             assert_eq!(columns[1].field.name, "b");
@@ -467,11 +510,11 @@ mod tests {
         );
         assert_eq!(plan.dispatches.len(), 3);
         assert_eq!(
-            plan.output.columns[0].value.layout,
-            plan.output.columns[1].value.layout
+            projection(&plan.output)[0].value.layout,
+            projection(&plan.output)[1].value.layout
         );
         assert_eq!(plan.dispatches[0].bindings[0], BufferId(0));
-        assert!(matches!(plan.output.row_count, RowCount::Computed(_)));
+        assert!(matches!(plan.output.row_count(), RowCount::Computed(_)));
 
         Ok(())
     }
@@ -528,9 +571,9 @@ mod tests {
                 .iter()
                 .all(|r| matches!(r, Resource::Existing(_)))
         );
-        assert_eq!(compiled.output.row_count, RowCount::Known(2));
+        assert_eq!(compiled.output.row_count(), RowCount::Known(2));
 
-        let [country, city, population, id, label] = compiled.output.columns.as_slice() else {
+        let [country, city, population, id, label] = projection(&compiled.output) else {
             panic!("expected five columns");
         };
         assert_eq!(label.field.name, "label");
@@ -721,8 +764,8 @@ mod tests {
             gpu.limits(),
         )?;
 
-        assert_eq!(plan.output.columns.len(), 1);
-        assert_eq!(plan.output.columns[0].field.name, "keep");
+        assert_eq!(projection(&plan.output).len(), 1);
+        assert_eq!(projection(&plan.output)[0].field.name, "keep");
 
         let result = crate::execution::PreparedQuery::new(&gpu, plan)?.execute()?;
         assert_eq!(result.rows, [[crate::ScalarValue::Boolean(true)]]);

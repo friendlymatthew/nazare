@@ -3,7 +3,7 @@ use std::fmt::Write;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    BufferId, BufferLayout, MaterializedColumn, OutputColumn, OutputLayout, RowCount,
+    AggregateOutput, AggregateState, BufferId, BufferLayout, OutputLayout, RowCount,
     compile::Compiler,
     expr,
     kernel::{Access, KernelBuilder},
@@ -13,8 +13,8 @@ use crate::{
     query::{
         expr::Expr,
         physical::{
-            Accumulator, AggregateInput, AggregatePlan, AggregateSchedule, ExprId, FinalizeExpr,
-            Grid, ReductionOp,
+            Accumulator, AggregateInput, AggregatePlan, AggregateSchedule, ExprId, Grid,
+            ReductionOp,
         },
     },
 };
@@ -22,7 +22,7 @@ use crate::{
 // word zero counts contributing rows and each sum occupies two words
 struct AccumulatorLayout {
     width: usize,
-    offsets: Vec<usize>,
+    states: Vec<(DataType, usize)>,
     reductions: Vec<Reduction>,
 }
 
@@ -36,12 +36,12 @@ struct Reduction {
 impl AccumulatorLayout {
     fn new(plan: &AggregatePlan<'_>) -> Result<Self> {
         let mut width = 1;
-        let mut offsets = Vec::with_capacity(plan.accumulators.len());
+        let mut states = Vec::with_capacity(plan.accumulators.len());
         let mut reductions = Vec::new();
 
         for &accumulator in &plan.accumulators {
             match accumulator {
-                Accumulator::Count => offsets.push(0),
+                Accumulator::Count => states.push((DataType::integer(IntegerType::U64, 0), 0)),
                 Accumulator::Reduce(op, argument) => {
                     let expr = plan
                         .schedule
@@ -49,7 +49,14 @@ impl AccumulatorLayout {
                         .expressions
                         .get(argument.0)
                         .context("unknown aggregate expression")?;
-                    offsets.push(width);
+                    let ty = match op {
+                        ReductionOp::Sum => expr
+                            .data_type()
+                            .sum_type()
+                            .context("invalid sum argument")?,
+                        ReductionOp::Min | ReductionOp::Max => expr.data_type(),
+                    };
+                    states.push((ty, width));
                     reductions.push(Reduction {
                         op,
                         argument,
@@ -63,7 +70,7 @@ impl AccumulatorLayout {
 
         Ok(Self {
             width,
-            offsets,
+            states,
             reductions,
         })
     }
@@ -74,11 +81,19 @@ pub(super) fn compile(
     plan: &AggregatePlan<'_>,
 ) -> Result<OutputLayout> {
     let layout = AccumulatorLayout::new(plan)?;
-    let states: Vec<BufferLayout> = match &plan.schedule {
+    let states = match &plan.schedule {
         AggregateSchedule::Metadata { input, values } => {
             expr::validate(compiler, &input.predicates)?;
             expr::validate(compiler, &input.expressions)?;
-            values.iter().copied().map(BufferLayout::Constant).collect()
+            layout
+                .states
+                .iter()
+                .zip(values)
+                .map(|(&(data_type, _), &value)| AggregateState {
+                    data_type,
+                    layout: BufferLayout::Constant(value),
+                })
+                .collect()
         }
         AggregateSchedule::Reduce {
             input,
@@ -90,12 +105,15 @@ pub(super) fn compile(
                 state = pass(compiler, grid, &layout, ReductionInput::Partials(state))?;
             }
             layout
-                .offsets
+                .states
                 .iter()
-                .map(|&offset| BufferLayout::Aggregate {
-                    values: state,
-                    offset,
-                    stride: layout.width,
+                .map(|&(data_type, offset)| AggregateState {
+                    data_type,
+                    layout: BufferLayout::Aggregate {
+                        values: state,
+                        offset,
+                        stride: layout.width,
+                    },
                 })
                 .collect()
         }
@@ -104,25 +122,18 @@ pub(super) fn compile(
         }
     };
 
-    let mut columns = Vec::with_capacity(plan.outputs.len());
-
-    for output in &plan.outputs {
-        let FinalizeExpr::State(id) = output.value else {
-            anyhow::bail!("global aggregation has no grouping key");
-        };
-        let buffer = *states.get(id.0).context("unknown accumulator")?;
-
-        columns.push(OutputColumn {
+    let outputs = plan
+        .outputs
+        .iter()
+        .map(|output| AggregateOutput {
             field: output.field.field_ref.clone(),
-            value: MaterializedColumn {
-                layout: buffer,
-                dictionary: None,
-            },
-        });
-    }
+            value: output.value,
+        })
+        .collect();
 
-    Ok(OutputLayout {
-        columns,
+    Ok(OutputLayout::Aggregate {
+        states,
+        outputs,
         row_count: RowCount::Known(1),
     })
 }
@@ -386,11 +397,14 @@ mod tests {
 
         let count = plan(&gpu, &input, "select count(*) as n from numbers")?;
         assert!(count.dispatches.is_empty() && count.resources.is_empty());
-        assert_eq!(count.output.columns[0].field.name, "n");
-        assert_eq!(
-            count.output.columns[0].value.layout,
-            BufferLayout::Constant(Some(129))
-        );
+        let OutputLayout::Aggregate {
+            states, outputs, ..
+        } = &count.output
+        else {
+            panic!("expected aggregate")
+        };
+        assert_eq!(outputs[0].field.name, "n");
+        assert_eq!(states[0].layout, BufferLayout::Constant(Some(129)));
 
         let fused = plan(
             &gpu,
@@ -399,7 +413,7 @@ mod tests {
         )?;
         let (summary, _) = snapshot::render(&fused);
 
-        insta::assert_snapshot!(summary, @r"
+        insta::assert_snapshot!(summary, @"
         b0: input 516 bytes
         b1: scratch 40 bytes Uninitialized
         b2: scratch 20 bytes Uninitialized
@@ -409,10 +423,14 @@ mod tests {
         1: shader 1 groups=1 bindings=[b1, b2] params=[2]
 
         rows: Known(1)
-        count(*) Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(2), offset: 0, stride: 5 }
-        sum(x * 2) Integer { kind: I64, scale: 0 }: Aggregate { values: BufferId(2), offset: 1, stride: 5 }
-        min(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 3, stride: 5 }
-        max(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 4, stride: 5 }
+        @0 Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(2), offset: 0, stride: 5 }
+        @1 Integer { kind: I64, scale: 0 }: Aggregate { values: BufferId(2), offset: 1, stride: 5 }
+        @2 Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 3, stride: 5 }
+        @3 Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 4, stride: 5 }
+        count(*) Integer { kind: U64, scale: 0 }: State(AccumulatorId(0))
+        sum(x * 2) Integer { kind: I64, scale: 0 }: State(AccumulatorId(1))
+        min(x) Integer { kind: I32, scale: 0 }: State(AccumulatorId(2))
+        max(x) Integer { kind: I32, scale: 0 }: State(AccumulatorId(3))
         ");
 
         Ok(())
@@ -459,17 +477,56 @@ mod tests {
             "select sum(x + 1) as a, min(x), sum(x + 1) as b, max(x), sum(x) from numbers",
         )?;
 
-        let columns = &compiled.output.columns;
-        assert_eq!(columns[0].field.name, "a");
-        assert_eq!(columns[2].field.name, "b");
-
-        for (column, expected) in columns.iter().zip([1, 3, 1, 4, 5]) {
-            let BufferLayout::Aggregate { offset, .. } = column.value.layout else {
-                panic!("expected aggregate state");
+        let OutputLayout::Aggregate {
+            states, outputs, ..
+        } = &compiled.output
+        else {
+            panic!("expected aggregate")
+        };
+        assert_eq!(outputs[0].field.name, "a");
+        assert_eq!(outputs[2].field.name, "b");
+        assert_eq!(outputs[0].value, outputs[2].value);
+        assert_eq!(states.len(), 5);
+        for (state, expected) in states.iter().zip([0, 1, 3, 4, 5]) {
+            let BufferLayout::Aggregate { offset, .. } = state.layout else {
+                panic!("expected aggregate state")
             };
             assert_eq!(offset, expected);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn average_reuses_the_same_reduction_and_buffers() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = Field {
+            name: "x".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let column = Column::upload_fixed(&gpu, field, &[3i32; BLOCK + 1])?;
+        catalog.register("numbers", Table::new([column])?)?;
+        let compile = |outputs: &str| -> Result<CompiledPlan> {
+            let sql = format!("select {outputs} from numbers where x > 1");
+            let stmt = Parser::parse_sql(&GenericDialect, &sql)?.remove(0);
+            let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
+            let physical = PhysicalPlanner::new(&catalog)
+                .with_limits(gpu.limits())
+                .plan(&logical)?;
+            compiler::compile(&physical, gpu.limits())
+        };
+        let baseline = compile("sum(x * 2), count(*)")?;
+        assert_eq!(baseline.dispatches.len(), 2);
+        for outputs in [
+            "avg(x * 2)",
+            "sum(x * 2), avg(x * 2), count(x)",
+            "avg(x * 2), count(*), avg(x * 2), sum(x * 2)",
+        ] {
+            let compiled = compile(outputs)?;
+            assert_eq!(compiled.dispatches, baseline.dispatches);
+            assert_eq!(compiled.resources, baseline.resources);
+        }
         Ok(())
     }
 
@@ -481,6 +538,9 @@ mod tests {
             "select x, sum(x) from numbers",
             "select count(distinct x) from numbers",
             "select sum(*) from numbers",
+            "select avg(*) from numbers",
+            "select avg(distinct x) from numbers",
+            "select avg(x > 0) from numbers",
             "select sum(max(x)) from numbers",
             "select min(x) over () from numbers",
             "select count(missing) from numbers",
@@ -501,7 +561,7 @@ mod tests {
         let compiled = plan(
             &gpu,
             &input,
-            "select sum(x), min(x), max(x), count(*) from numbers",
+            "select sum(x), min(x), max(x), count(*), avg(x) from numbers",
         )?;
         assert_eq!(compiled.dispatches.len(), 3);
 
@@ -515,7 +575,8 @@ mod tests {
                     ScalarValue::from(total),
                     ScalarValue::from(i32::MIN),
                     ScalarValue::from(i32::MAX),
-                    ScalarValue::from(input.len() as u64)
+                    ScalarValue::from(input.len() as u64),
+                    ScalarValue::F64(total as f64 / input.len() as f64)
                 ]]
             );
         }
@@ -542,7 +603,7 @@ mod tests {
         let mut query = crate::execution::prepare(
             &gpu,
             &catalog,
-            "select sum(x), min(x), max(x), count(x) from numbers where x > 0",
+            "select sum(x), min(x), max(x), count(x), avg(x) from numbers where x > 0",
         )?;
 
         assert_eq!(
@@ -551,10 +612,39 @@ mod tests {
                 ScalarValue::from(u64::from(u32::MAX) + 2),
                 ScalarValue::from(2u32),
                 ScalarValue::from(u32::MAX),
-                ScalarValue::from(2u64)
+                ScalarValue::from(2u64),
+                ScalarValue::F64(2147483648.5)
             ]]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn average_preserves_the_scale_of_signed_inputs() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let price = Field {
+            name: "price".into(),
+            data_type: DataType::integer(IntegerType::I32, 2),
+        };
+        let column = Column::upload_fixed(&gpu, price, &[-350i32, 125])?;
+        catalog.register("items", Table::new([column])?)?;
+        let mut query =
+            crate::execution::prepare(&gpu, &catalog, "select avg(price), sum(price) from items")?;
+        let result = query.execute()?;
+        assert_eq!(result.fields[0].data_type, DataType::Float64);
+        assert_eq!(
+            result.rows,
+            [[
+                ScalarValue::F64(-1.125),
+                ScalarValue::I64 {
+                    units: -225,
+                    scale: 2
+                }
+            ]]
+        );
         Ok(())
     }
 
@@ -565,7 +655,7 @@ mod tests {
         let compiled = plan(
             &gpu,
             &[],
-            "select count(*), sum(x), min(x), max(x) from numbers",
+            "select count(*), sum(x), min(x), max(x), avg(x) from numbers",
         )?;
         assert!(compiled.dispatches.is_empty());
 

@@ -67,6 +67,15 @@ impl AggregatePlan<'_> {
                 FinalizeExpr::State(id) => {
                     ensure!(id.0 < self.accumulators.len(), "unknown accumulator")
                 }
+                FinalizeExpr::Average { sum, count } => {
+                    ensure!(
+                        matches!(
+                            self.accumulators.get(sum.0),
+                            Some(Accumulator::Reduce(ReductionOp::Sum, _))
+                        ) && self.accumulators.get(count.0) == Some(&Accumulator::Count),
+                        "average requires sum and count states"
+                    );
+                }
                 FinalizeExpr::Key(id) => ensure!(
                     matches!(self.schedule, AggregateSchedule::Grouped { key, .. } if key == id),
                     "invalid grouping key"

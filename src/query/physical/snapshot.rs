@@ -115,6 +115,9 @@ impl Display for PhysicalPlan<'_> {
                         write!(f, "      {} = ", output.field.field_ref.name)?;
                         match output.value {
                             FinalizeExpr::Key(id) => writeln!(f, "#{}", id.0)?,
+                            FinalizeExpr::Average { sum, count } => {
+                                writeln!(f, "AVG(@{}, @{})", sum.0, count.0)?
+                            }
                             FinalizeExpr::State(id) => writeln!(f, "@{}", id.0)?,
                         }
                     }

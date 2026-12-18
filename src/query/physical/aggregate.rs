@@ -64,20 +64,26 @@ impl<'a> AggregatePlanner<'a> {
     }
 
     fn plan_function(&mut self, function: &'a AggregateFunction) -> FinalizeExpr {
-        let accumulator = match function {
-            AggregateFunction::Count => Accumulator::Count,
-            AggregateFunction::Sum(arg) => {
-                Accumulator::Reduce(ReductionOp::Sum, self.expressions.register(arg))
-            }
-            AggregateFunction::Min(arg) => {
-                Accumulator::Reduce(ReductionOp::Min, self.expressions.register(arg))
-            }
-            AggregateFunction::Max(arg) => {
-                Accumulator::Reduce(ReductionOp::Max, self.expressions.register(arg))
-            }
-        };
+        match function {
+            AggregateFunction::Count => FinalizeExpr::State(self.count()),
+            AggregateFunction::Sum(arg) => FinalizeExpr::State(self.reduce(ReductionOp::Sum, arg)),
+            AggregateFunction::Avg(arg) => FinalizeExpr::Average {
+                sum: self.reduce(ReductionOp::Sum, arg),
+                // all supported arguments are non-nullable
+                count: self.count(),
+            },
+            AggregateFunction::Min(arg) => FinalizeExpr::State(self.reduce(ReductionOp::Min, arg)),
+            AggregateFunction::Max(arg) => FinalizeExpr::State(self.reduce(ReductionOp::Max, arg)),
+        }
+    }
 
-        FinalizeExpr::State(self.register(accumulator))
+    fn count(&mut self) -> AccumulatorId {
+        self.register(Accumulator::Count)
+    }
+
+    fn reduce(&mut self, op: ReductionOp, arg: &'a Expr) -> AccumulatorId {
+        let argument = self.expressions.register(arg);
+        self.register(Accumulator::Reduce(op, argument))
     }
 
     fn register(&mut self, accumulator: Accumulator) -> AccumulatorId {

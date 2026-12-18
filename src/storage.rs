@@ -189,6 +189,7 @@ impl Column {
                 ..
             } => ensure!(max <= i32::MAX as u32, "packed value exceeds i32 range"),
             DataType::Integer { .. } | DataType::Timestamp => {}
+            DataType::Float64 => bail!("floating-point values require fixed-width storage"),
             DataType::Utf8 => bail!("use dictionary codes for packed text"),
         }
         Ok(Self {
@@ -324,6 +325,7 @@ fn encode_utf8(values: &[&str]) -> Result<(Vec<u32>, Vec<u8>)> {
 
 fn validate_fixed_width<T: Pod>(ty: DataType) -> Result<()> {
     let expected = match ty {
+        DataType::Float64 => TypeId::of::<f64>(),
         DataType::Boolean
         | DataType::Integer {
             kind: IntegerType::U32,

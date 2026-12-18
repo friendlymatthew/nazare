@@ -125,6 +125,10 @@ pub struct PhysicalAggregateOutput<'a> {
 pub enum FinalizeExpr {
     Key(ColumnId),
     State(AccumulatorId),
+    Average {
+        sum: AccumulatorId,
+        count: AccumulatorId,
+    },
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

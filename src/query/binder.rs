@@ -417,18 +417,13 @@ fn bind_aggregate(
 
     let expr = bind_expr(arg, input)?;
     let ty = expr.data_type();
-    let DataType::Integer { kind, scale } = ty else {
-        bail!("expected an integer aggregate argument")
-    };
-
-    let wide = match kind {
-        IntegerType::I32 => IntegerType::I64,
-        IntegerType::U32 => IntegerType::U64,
-        _ => bail!("aggregates require 32-bit integer inputs"),
-    };
+    let sum_type = ty
+        .sum_type()
+        .context("aggregates require 32-bit integer inputs")?;
 
     Ok(match name.as_str() {
-        "sum" => (AggregateFunction::Sum(expr), DataType::integer(wide, scale)),
+        "avg" => (AggregateFunction::Avg(expr), DataType::Float64),
+        "sum" => (AggregateFunction::Sum(expr), sum_type),
         "min" => (AggregateFunction::Min(expr), ty),
         "max" => (AggregateFunction::Max(expr), ty),
         _ => bail!("unsupported aggregate: {name}"),

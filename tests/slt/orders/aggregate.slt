@@ -41,3 +41,27 @@ SELECT SUM(id * quantity), MAX(id * quantity), MIN(id * quantity)
 FROM orders WHERE quantity > 10;
 ----
 384 150 30
+
+# average shares its sum and count regardless of output order
+query RIIIR
+SELECT AVG(quantity), SUM(quantity), COUNT(*), COUNT(quantity), AVG(quantity) FROM orders;
+----
+11.1 111 10 10 11.1
+
+# average a signed expression using only matching rows
+query IR
+SELECT SUM(quantity - 20), AVG(quantity - 20) FROM orders WHERE id <= 2;
+----
+-20 -10
+
+# average alone still needs the full sum and count
+query R
+SELECT AVG(id) FROM orders;
+----
+5.5
+
+# no qualifying rows produce a null average
+query RII
+SELECT AVG(quantity), SUM(quantity), COUNT(*) FROM orders WHERE quantity > 25;
+----
+NULL NULL 0

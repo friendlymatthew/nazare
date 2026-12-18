@@ -41,7 +41,7 @@ impl<'a> PreparedQuery<'a> {
             )?);
         }
 
-        let first_read = match plan.output.row_count {
+        let first_read = match plan.output.row_count() {
             RowCount::Known(0) => None,
             RowCount::Known(_) if plan.output.buffers().next().is_none() => None,
             RowCount::Known(rows) => {
@@ -68,14 +68,14 @@ impl<'a> PreparedQuery<'a> {
         let gpu = self.gpu;
         let output = &self.output;
         let Some(first) = &self.first_read else {
-            let RowCount::Known(rows) = output.row_count else {
+            let RowCount::Known(rows) = output.row_count() else {
                 unreachable!()
             };
             return decode_rows(output, rows, |_| &[]);
         };
 
         let submission = gpu::submit(gpu, &self.kernels, &self.resources.clear, first);
-        let (rows, data, submission) = match output.row_count {
+        let (rows, data, submission) = match output.row_count() {
             RowCount::Known(rows) => (rows, first, submission),
             RowCount::Computed(id) => {
                 let cached = &mut self.cached;
@@ -166,7 +166,7 @@ mod tests {
                 parameters: vec![],
                 workgroups: 1,
             }],
-            output: OutputLayout {
+            output: OutputLayout::Projection {
                 columns: vec![OutputColumn {
                     field: field("count", 0).into(),
                     value: MaterializedColumn {

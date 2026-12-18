@@ -1,4 +1,4 @@
-use super::{CompiledPlan, Resource, kernel};
+use super::{CompiledPlan, OutputLayout, Resource, kernel};
 use std::fmt::Write;
 
 /// Keep device handles out of snapshots and show each distinct shader only once.
@@ -45,21 +45,40 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
         .unwrap();
     }
 
-    writeln!(summary, "\nrows: {:?}", plan.output.row_count).unwrap();
-    for column in &plan.output.columns {
-        let field = &column.field;
-        let value = &column.value;
-        let encoding = if value.dictionary.is_some() {
-            "dictionary "
-        } else {
-            ""
-        };
-        writeln!(
-            summary,
-            "{} {:?}: {encoding}{:?}",
-            field.name, field.data_type, value.layout
-        )
-        .unwrap();
+    writeln!(summary, "\nrows: {:?}", plan.output.row_count()).unwrap();
+    match &plan.output {
+        OutputLayout::Projection { columns, .. } => {
+            for column in columns {
+                let field = &column.field;
+                let value = &column.value;
+                let encoding = if value.dictionary.is_some() {
+                    "dictionary "
+                } else {
+                    ""
+                };
+                writeln!(
+                    summary,
+                    "{} {:?}: {encoding}{:?}",
+                    field.name, field.data_type, value.layout
+                )
+                .unwrap();
+            }
+        }
+        OutputLayout::Aggregate {
+            states, outputs, ..
+        } => {
+            for (id, state) in states.iter().enumerate() {
+                writeln!(summary, "@{id} {:?}: {:?}", state.data_type, state.layout).unwrap();
+            }
+            for output in outputs {
+                writeln!(
+                    summary,
+                    "{} {:?}: {:?}",
+                    output.field.name, output.field.data_type, output.value
+                )
+                .unwrap();
+            }
+        }
     }
     let mut wgsl = String::new();
     for (i, source) in shaders.iter().enumerate() {

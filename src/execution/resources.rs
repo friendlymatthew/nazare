@@ -52,7 +52,7 @@ pub(super) struct Resources<'a> {
 impl<'a> Resources<'a> {
     pub fn allocate(gpu: &'a GpuContext, plan: &CompiledPlan) -> Result<Self> {
         if plan.dispatches.is_empty()
-            && matches!(plan.output.row_count, crate::compiler::RowCount::Known(0))
+            && matches!(plan.output.row_count(), crate::compiler::RowCount::Known(0))
         {
             return Ok(Self {
                 buffers: Vec::new(),
@@ -155,7 +155,7 @@ mod tests {
                 })
                 .collect(),
             dispatches: vec![dispatch(&[1, 2, 3, 4]), dispatch(&[4]), dispatch(&[0])],
-            output: OutputLayout {
+            output: OutputLayout::Projection {
                 row_count: RowCount::Computed(BufferId(1)),
                 columns: vec![OutputColumn {
                     field: Field {
@@ -206,7 +206,7 @@ mod tests {
                 })
                 .collect(),
             dispatches: vec![dispatch(&[0, 1]), dispatch(&[1, 2]), dispatch(&[3, 4])],
-            output: OutputLayout {
+            output: OutputLayout::Projection {
                 columns: vec![],
                 row_count: RowCount::Computed(BufferId(0)),
             },

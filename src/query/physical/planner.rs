@@ -453,6 +453,38 @@ mod tests {
     }
 
     #[test]
+    fn averages_share_sum_and_count_in_any_output_order() -> Result<()> {
+        let catalog = places()?;
+        let logical = optimize(
+            &catalog,
+            "select avg(population * 2) as mean, count(*) as n, sum(population * 2) as total,
+                    avg(population * 2) as repeated, avg(population) as other
+             from places where population > 0",
+        )?;
+        insta::assert_snapshot!(PhysicalPlanner::new(&catalog).plan(&logical)?, @"
+        Pipeline 0
+          Scan rows=2
+            #0 = population
+          GlobalAggregate
+            Filter (#0 > 0) + ReduceRows rows=2 lanes=128 groups=1
+            Expressions
+              $0 = (#0 * 2)
+              $1 = #0
+            Accumulators
+              @0 = COUNT(*)
+              @1 = SUM($0)
+              @2 = SUM($1)
+            Outputs
+              mean = AVG(@1, @0)
+              n = @0
+              total = @1
+              repeated = AVG(@1, @0)
+              other = AVG(@2, @0)
+        ");
+        Ok(())
+    }
+
+    #[test]
     fn plans_filtered_aggregates() -> Result<()> {
         let catalog = places()?;
         let logical = optimize(

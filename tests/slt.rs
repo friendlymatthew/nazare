@@ -20,7 +20,7 @@ struct Type(char);
 
 impl ColumnType for Type {
     fn from_char(c: char) -> Option<Self> {
-        matches!(c, 'I' | 'B' | 'T').then_some(Self(c))
+        matches!(c, 'I' | 'B' | 'T' | 'R').then_some(Self(c))
     }
 
     fn to_char(&self) -> char {
@@ -40,6 +40,7 @@ impl DB for Connection<'_> {
         for field in &result.fields {
             types.push(match field.data_type {
                 DataType::Integer { scale: 0, .. } => Type('I'),
+                DataType::Float64 => Type('R'),
                 DataType::Boolean => Type('B'),
                 DataType::Utf8 => Type('T'),
                 ty => return Err(io::Error::other(format!("unsupported SLT type {ty:?}"))),

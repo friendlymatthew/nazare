@@ -9,6 +9,7 @@ pub enum IntegerType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DataType {
     Boolean,
+    Float64,
     /// value is the stored integer multiplied by 10^(-scale)
     /// note: a scale of zero represents an ordinary integer
     Integer {
@@ -27,10 +28,23 @@ impl DataType {
         Self::Integer { kind, scale }
     }
 
+    pub(crate) fn sum_type(self) -> Option<Self> {
+        let Self::Integer { kind, scale } = self else {
+            return None;
+        };
+        let wide = match kind {
+            IntegerType::I32 => IntegerType::I64,
+            IntegerType::U32 => IntegerType::U64,
+            _ => return None,
+        };
+        Some(Self::integer(wide, scale))
+    }
+
     /// bytes per uncompressed fixed-width value
     pub const fn fixed_width_bytes(self) -> Option<u32> {
         match self {
-            Self::Timestamp
+            Self::Float64
+            | Self::Timestamp
             | Self::Integer {
                 kind: IntegerType::I64 | IntegerType::U64,
                 ..

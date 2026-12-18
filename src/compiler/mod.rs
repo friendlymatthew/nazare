@@ -10,8 +10,8 @@ mod scan;
 mod snapshot;
 
 pub use compile::{
-    BufferId, BufferLayout, CompiledPlan, Dispatch, Initialization, MaterializedColumn,
-    OutputColumn, OutputLayout, Resource, RowCount, compile,
+    AggregateOutput, AggregateState, BufferId, BufferLayout, CompiledPlan, Dispatch,
+    Initialization, MaterializedColumn, OutputColumn, OutputLayout, Resource, RowCount, compile,
 };
 
 pub use compile::MaterializedColumn as CompiledColumn;

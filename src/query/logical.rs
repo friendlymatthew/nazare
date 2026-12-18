@@ -45,6 +45,7 @@ pub struct Assignment {
 pub enum AggregateFunction {
     Count,
     Sum(Expr),
+    Avg(Expr),
     Min(Expr),
     Max(Expr),
 }
@@ -53,7 +54,7 @@ impl AggregateFunction {
     pub fn argument(&self) -> Option<&Expr> {
         match self {
             Self::Count => None,
-            Self::Sum(arg) | Self::Min(arg) | Self::Max(arg) => Some(arg),
+            Self::Sum(arg) | Self::Avg(arg) | Self::Min(arg) | Self::Max(arg) => Some(arg),
         }
     }
 }

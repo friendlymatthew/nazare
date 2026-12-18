@@ -5,6 +5,7 @@ use std::fmt;
 pub enum ScalarValue {
     Null(DataType),
     Boolean(bool),
+    F64(f64),
     I32 { units: i32, scale: u8 },
     U32 { units: u32, scale: u8 },
     I64 { units: i64, scale: u8 },
@@ -18,6 +19,7 @@ impl ScalarValue {
     pub fn data_type(&self) -> DataType {
         match self {
             Self::Null(ty) => *ty,
+            Self::F64(_) => DataType::Float64,
             Self::Boolean(_) => DataType::Boolean,
             Self::I32 { scale, .. } => DataType::integer(IntegerType::I32, *scale),
             Self::U32 { scale, .. } => DataType::integer(IntegerType::U32, *scale),
@@ -71,6 +73,7 @@ impl fmt::Display for ScalarValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (units, scale) = match self {
             Self::Null(_) => return f.write_str("NULL"),
+            Self::F64(v) => return v.fmt(f),
             Self::Boolean(v) => return v.fmt(f),
             Self::I32 { units, scale } => (i128::from(*units), *scale),
             Self::U32 { units, scale } => (i128::from(*units), *scale),
