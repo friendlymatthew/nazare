@@ -4,20 +4,17 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     aggregate::AggregatePlanner,
-    expr::{literal_domain, result_domain, scan_domain},
+    expr::{ExprRange, literal_domain, result_range, scan_domain},
     plan::*,
     projection::ProjectionPlanner,
-    scheduler::{AggregateScheduler, ProjectionScheduler, SchedulingContext},
+    scheduler::{ProjectionScheduler, SchedulingContext},
 };
 use crate::{
     catalog::{Catalog, TableId},
     gpu::GpuLimits,
     query::{
         expr::Expr,
-        logical::{
-            AggregateOutput, AggregateValue, Assignment, ColumnId, LogicalField, LogicalPlan,
-            ScanColumn,
-        },
+        logical::{AggregateOutput, Assignment, ColumnId, LogicalField, LogicalPlan, ScanColumn},
     },
     storage::ColumnDomain,
 };
@@ -28,24 +25,42 @@ struct Binding<'a> {
 }
 
 // defer output planning until the pipeline's consumer is known
-struct Rows<'a> {
+pub(super) struct Rows<'a> {
     input: Input<'a>,
-    predicates: Vec<&'a Expr>,
+    pub(super) predicates: Vec<&'a Expr>,
     fields: Vec<&'a LogicalField>,
     columns: HashMap<ColumnId, Binding<'a>>,
     definitions: BTreeMap<ColumnId, &'a Expr>,
 }
 
 impl<'a> Rows<'a> {
-    // record references to projected expressions and check the range of each intermediate
-    fn resolve(&mut self, expr: &Expr) -> Result<Option<ColumnDomain>> {
-        match expr {
+    pub(super) fn context(&self, limits: GpuLimits) -> Result<SchedulingContext<'_>> {
+        SchedulingContext::new(&self.input, &self.definitions, limits)
+    }
+
+    pub(super) fn row_count(&self) -> Result<usize> {
+        let Input::Scan { row_count, .. } = self.input else {
+            anyhow::bail!("unknown input row count")
+        };
+        Ok(row_count)
+    }
+
+    pub(super) fn resolve(&mut self, expr: &Expr) -> Result<Option<ColumnDomain>> {
+        let ExprRange::Word(domain) = self.range(expr)? else {
+            anyhow::bail!("scaled arithmetic may overflow a 32-bit value")
+        };
+        Ok(domain)
+    }
+
+    // Only the consumer of the outer expression can accept a wide result.
+    pub(super) fn range(&mut self, expr: &Expr) -> Result<ExprRange> {
+        let domain = match expr {
             Expr::Column { id, .. } => {
                 let binding = self.columns.get(id).context("unknown column")?;
                 if let Some(definition) = binding.definition {
                     self.definitions.insert(*id, definition);
                 }
-                Ok(binding.domain)
+                binding.domain
             }
             Expr::Binary {
                 left,
@@ -55,14 +70,15 @@ impl<'a> Rows<'a> {
             } => {
                 let a = self.resolve(left)?;
                 let b = self.resolve(right)?;
-                result_domain(*op, *result_type, a, b)
+                return result_range(*op, *result_type, a, b);
             }
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
                 self.resolve(expr)?;
-                Ok(None)
+                None
             }
-            Expr::Literal(value) => Ok(literal_domain(value)),
-        }
+            Expr::Literal(value) => literal_domain(value),
+        };
+        Ok(ExprRange::Word(domain))
     }
 
     fn finish(self, output: Output<'a>) -> Pipeline<'a> {
@@ -133,11 +149,7 @@ impl<'a> PhysicalPlanner<'a> {
                     .fields
                     .iter()
                     .map(|&field| (field, rows.columns[&field.id].definition));
-                let scheduler = ProjectionScheduler::new(SchedulingContext::new(
-                    &rows.input,
-                    &rows.definitions,
-                    self.limits,
-                )?);
+                let scheduler = ProjectionScheduler::new(rows.context(self.limits)?);
                 let projection =
                     ProjectionPlanner::new(compaction).plan(fields, scheduler, predicates)?;
                 Ok(rows.finish(Output::Materialize(projection)))
@@ -165,19 +177,8 @@ impl<'a> PhysicalPlanner<'a> {
         outputs: &'a [AggregateOutput],
     ) -> Result<Pipeline<'a>> {
         let mut rows = self.plan_rows(input)?;
-        for output in outputs {
-            if let AggregateValue::Function(function) = &output.value
-                && let Some(expr) = function.argument()
-            {
-                rows.resolve(expr)?;
-            }
-        }
-        let predicates = std::mem::take(&mut rows.predicates);
-        let scheduler = AggregateScheduler::new(
-            self.grouping,
-            SchedulingContext::new(&rows.input, &rows.definitions, self.limits)?,
-        );
-        let aggregate = AggregatePlanner::new(keys).plan(outputs, scheduler, predicates)?;
+        let aggregate =
+            AggregatePlanner::new(keys, &mut rows).plan(outputs, self.grouping, self.limits)?;
 
         Ok(rows.finish(Output::Aggregate(aggregate)))
     }
@@ -313,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn checks_scaled_intermediates_before_widening_the_sum() -> Result<()> {
+    fn widens_only_the_final_scaled_product_and_reuses_its_factors() -> Result<()> {
         let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();
         let price = Field {
@@ -328,19 +329,47 @@ mod tests {
         let planner = PhysicalPlanner::new(&catalog);
         let logical = optimize(
             &catalog,
-            "select sum(price * 0.02) from items where price > 0",
+            "select sum(price * 0.02) as net, sum(price * 0.02 * 1.08) as charge,
+                    avg(price * 0.02 * 1.08) as mean from items where price > 0",
         )?;
         let plan = planner.plan(&logical)?;
+        insta::assert_snapshot!(plan, @"
+        Pipeline 0
+          Scan rows=3
+            #0 = price
+          GlobalAggregate
+            Filter (#0 > 0.00) + ReduceRows rows=3 lanes=128 groups=1
+            Expressions
+              $0 = (#0 * 0.02)
+              $1 = 1.08
+            Accumulators
+              @0 = COUNT(*)
+              @1 = SUM($0)
+              @2 = SUM(WideProduct($0, $1))
+            Outputs
+              net = @1
+              charge = @2
+              mean = AVG(@2, @0)
+        ");
         let Output::Aggregate(aggregate) = &plan.pipelines[0].output else {
             panic!("expected aggregate")
         };
+        let states = aggregate.accumulators.as_slice();
         assert_eq!(
-            aggregate.outputs[0].field.field_ref.data_type,
+            states[1].data_type(),
             DataType::integer(IntegerType::I64, 4)
+        );
+        assert_eq!(
+            states[2].data_type(),
+            DataType::integer(IntegerType::I64, 6)
         );
 
         for sql in [
-            "select sum(price * 0.03) from items",
+            "select sum(price + 15000000.01) from items",
+            "select sum(price * 0.03 * 2) from items",
+            "select sum(21474836.47 * 21474836.47) from items",
+            "select sum(price * 0.03), min(price * 0.03) from items",
+            "select max(price * 0.03) from items",
             "select (price * -3) / 10 as reduced from items",
             "select price from items where price + 0.001 > 0",
         ] {

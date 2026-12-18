@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
+    DataType, IntegerType,
     query::{
         expr::Expr,
         logical::{ColumnId, LogicalField},
@@ -128,23 +129,35 @@ impl AccumulatorSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accumulator {
     Count,
-    Reduce(ReductionOp, ExprId),
+    Sum(ExprId, DataType),
+    /// Multiply two words directly into the sum, without a temporary column.
+    SumProduct {
+        left: ExprId,
+        right: ExprId,
+        data_type: DataType,
+    },
+    Min(ExprId, DataType),
+    Max(ExprId, DataType),
 }
 
 impl Accumulator {
-    pub(crate) fn words(self) -> usize {
+    pub fn data_type(self) -> DataType {
         match self {
-            Self::Reduce(ReductionOp::Sum, _) => 2,
-            Self::Count | Self::Reduce(ReductionOp::Min | ReductionOp::Max, _) => 1,
+            Self::Count => DataType::integer(IntegerType::U64, 0),
+            Self::Sum(_, ty)
+            | Self::SumProduct { data_type: ty, .. }
+            | Self::Min(_, ty)
+            | Self::Max(_, ty) => ty,
         }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReductionOp {
-    Sum,
-    Min,
-    Max,
+    pub(crate) fn is_sum(self) -> bool {
+        matches!(self, Self::Sum(..) | Self::SumProduct { .. })
+    }
+
+    pub(crate) fn words(self) -> usize {
+        if self.is_sum() { 2 } else { 1 }
+    }
 }
 
 #[derive(Debug)]

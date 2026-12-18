@@ -54,14 +54,16 @@ impl AggregatePlan<'_> {
             matches!(states.first(), Some(Accumulator::Count)),
             "missing row count state"
         );
-        for state in &states[1..] {
-            let Accumulator::Reduce(_, id) = state else {
-                bail!("duplicate row count state")
+        let valid = |id: ExprId| id.0 < input.expressions.len();
+        for &state in &states[1..] {
+            let known = match state {
+                Accumulator::Count => bail!("duplicate row count state"),
+                Accumulator::SumProduct { left, right, .. } => valid(left) && valid(right),
+                Accumulator::Sum(id, _) | Accumulator::Min(id, _) | Accumulator::Max(id, _) => {
+                    valid(id)
+                }
             };
-            ensure!(
-                id.0 < input.expressions.len(),
-                "unknown aggregate expression"
-            );
+            ensure!(known, "unknown aggregate expression");
         }
         for output in &self.outputs {
             match output.value {
@@ -70,10 +72,8 @@ impl AggregatePlan<'_> {
                 }
                 FinalizeExpr::Average { sum, count } => {
                     ensure!(
-                        matches!(
-                            states.get(sum.0),
-                            Some(Accumulator::Reduce(ReductionOp::Sum, _))
-                        ) && states.get(count.0) == Some(&Accumulator::Count),
+                        states.get(sum.0).is_some_and(|s| s.is_sum())
+                            && states.get(count.0) == Some(&Accumulator::Count),
                         "average requires sum and count states"
                     );
                 }

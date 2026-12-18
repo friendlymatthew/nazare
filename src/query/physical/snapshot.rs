@@ -2,7 +2,6 @@ use std::fmt::{self, Display, Formatter};
 
 use super::plan::{
     Accumulator, FinalizeExpr, Input, Output, PhysicalPlan, ProjectionSource, ProjectionWrite,
-    ReductionOp,
 };
 use super::schedule::{
     AggregateSchedule, Grid, GroupExecution, Placement, ProjectionOp, ProjectionRows,
@@ -142,14 +141,12 @@ impl Display for PhysicalPlan<'_> {
                         write!(f, "      @{id} = ")?;
                         match accumulator {
                             Accumulator::Count => writeln!(f, "COUNT(*)")?,
-                            Accumulator::Reduce(op, arg) => {
-                                let name = match op {
-                                    ReductionOp::Sum => "SUM",
-                                    ReductionOp::Min => "MIN",
-                                    ReductionOp::Max => "MAX",
-                                };
-                                writeln!(f, "{name}(${})", arg.0)?;
+                            Accumulator::Sum(id, _) => writeln!(f, "SUM(${})", id.0)?,
+                            Accumulator::SumProduct { left, right, .. } => {
+                                writeln!(f, "SUM(WideProduct(${}, ${}))", left.0, right.0)?
                             }
+                            Accumulator::Min(id, _) => writeln!(f, "MIN(${})", id.0)?,
+                            Accumulator::Max(id, _) => writeln!(f, "MAX(${})", id.0)?,
                         }
                     }
                     writeln!(f, "    Outputs")?;

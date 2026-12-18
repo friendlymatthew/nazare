@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 
-use super::{AccumulatorLayout, Reduction, emit_expressions, load_key, sort, sum_high_word};
+use super::{AccumulatorLayout, Reduction, emit_expressions, load_key, sort};
 use crate::compiler::{
     AggregateKey, AggregateState, BufferId, BufferLayout, RowCount,
     compile::Compiler,
@@ -10,7 +10,7 @@ use crate::compiler::{
 use crate::query::{
     logical::ColumnId,
     physical::{
-        AggregateInput, GroupExecution, GroupMethod, GroupOutput, GroupSchedule, ReductionOp,
+        Accumulator, AggregateInput, GroupExecution, GroupMethod, GroupOutput, GroupSchedule,
     },
 };
 
@@ -215,7 +215,7 @@ impl BucketTable<'_> {
                 kernel.emit(format_args!(
                     "{out}[record + {i}u] = {table}[start + {i}u] ^ {mask}u;"
                 ));
-                if r.op == ReductionOp::Sum {
+                if r.op.is_sum() {
                     let hi = i + 1;
                     kernel.emit(format_args!(
                         "{out}[record + {hi}u] = {table}[start + {hi}u];"
@@ -236,11 +236,11 @@ impl BucketTable<'_> {
 impl Reduction {
     // map signed order to unsigned and reverse minima so zero is always the identity
     fn order_mask(&self) -> u32 {
-        if self.op == ReductionOp::Sum {
+        if self.op.is_sum() {
             return 0;
         }
         let sign = if self.signed { 1 << 31 } else { 0 };
-        if self.op == ReductionOp::Min {
+        if matches!(self.op, Accumulator::Min(..)) {
             !sign
         } else {
             sign
@@ -249,24 +249,20 @@ impl Reduction {
 
     fn update_bucket(&self, kernel: &mut KernelBuilder, table: &str) {
         let i = self.offset;
-        let value = format!("expr{}", self.argument.0);
-        match self.op {
-            ReductionOp::Sum => {
-                // each atomic add observes its own predecessor, so each carry is counted once
-                let high = sum_high_word(self.signed, &value);
-                let hi = i + 1;
-                kernel.emit(format_args!(
-                    "let old{i} = atomicAdd(&{table}[start + {i}u], {value});
+        let (value, high) = self.input_words(kernel);
+        if self.op.is_sum() {
+            // each atomic add observes its own predecessor, so each carry is counted once
+            let hi = i + 1;
+            kernel.emit(format_args!(
+                "let old{i} = atomicAdd(&{table}[start + {i}u], {value});
                     let carry{i} = select(0u, 1u, old{i} + {value} < old{i});
                     atomicAdd(&{table}[start + {hi}u], {high} + carry{i});"
-                ));
-            }
-            ReductionOp::Min | ReductionOp::Max => {
-                let mask = self.order_mask();
-                kernel.emit(format_args!(
-                    "atomicMax(&{table}[start + {i}u], {value} ^ {mask}u);"
-                ));
-            }
+            ));
+        } else {
+            let mask = self.order_mask();
+            kernel.emit(format_args!(
+                "atomicMax(&{table}[start + {i}u], {value} ^ {mask}u);"
+            ));
         }
     }
 }

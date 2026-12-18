@@ -4,7 +4,7 @@ use crate::{
     query::expr::{BinaryOp, Expr},
     storage::{Column, ColumnDomain},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 /// expressions registered together are evaluated in the same row scope
 #[derive(Default)]
@@ -60,20 +60,36 @@ fn integer_bounds(ty: DataType) -> Option<ColumnDomain> {
     let (min, max) = match kind {
         IntegerType::I32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
         IntegerType::U32 => (0, i128::from(u32::MAX)),
-        _ => return None,
+        IntegerType::I64 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+        IntegerType::U64 => (0, i128::from(u64::MAX)),
     };
     Some(ColumnDomain { min, max })
 }
 
-// SUM widens after evaluating each row, so even intermediate products must fit a word.
-pub(super) fn result_domain(
+pub(super) enum ExprRange {
+    Word(Option<ColumnDomain>),
+    Wide(ColumnDomain),
+}
+
+// A group may contain every input row.
+pub(super) fn check_sum_range(domain: ColumnDomain, ty: DataType, rows: usize) -> Result<()> {
+    let bounds = integer_bounds(ty).context("expected an integer sum")?;
+    let rows = i128::from(u32::try_from(rows)?);
+    ensure!(
+        domain.min * rows >= bounds.min && domain.max * rows <= bounds.max,
+        "scaled sum may overflow a 64-bit value"
+    );
+    Ok(())
+}
+
+pub(super) fn result_range(
     op: BinaryOp,
     ty: DataType,
     left: Option<ColumnDomain>,
     right: Option<ColumnDomain>,
-) -> Result<Option<ColumnDomain>> {
+) -> Result<ExprRange> {
     let (Some(bounds), Some(a), Some(b)) = (integer_bounds(ty), left, right) else {
-        return Ok(None);
+        return Ok(ExprRange::Word(None));
     };
     let (min, max) = match op {
         BinaryOp::Add => (a.min + b.min, a.max + b.max),
@@ -98,15 +114,15 @@ pub(super) fn result_domain(
                 (a.min.clamp(-limit, 0), a.max.clamp(0, limit))
             }
         }
-        _ => return Ok(None),
+        _ => return Ok(ExprRange::Word(None)),
     };
-    if min < bounds.min || max > bounds.max {
-        // ordinary integer operations retain their existing wrapping semantics
-        ensure!(
-            matches!(ty, DataType::Integer { scale: 0, .. }),
-            "scaled arithmetic may overflow a 32-bit value"
-        );
-        return Ok(Some(bounds));
-    }
-    Ok(Some(ColumnDomain { min, max }))
+    let domain = ColumnDomain { min, max };
+    Ok(if min >= bounds.min && max <= bounds.max {
+        ExprRange::Word(Some(domain))
+    } else if matches!(ty, DataType::Integer { scale: 0, .. }) {
+        // Ordinary integer operations retain their wrapping semantics.
+        ExprRange::Word(Some(bounds))
+    } else {
+        ExprRange::Wide(domain)
+    })
 }

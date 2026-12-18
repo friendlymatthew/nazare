@@ -76,3 +76,20 @@ WHERE ship_date >= CAST('1994-01-01' AS DATE)
   AND quantity < 24;
 ----
 44.4430
+
+# preserve six fractional digits when the charge exceeds one word
+query N
+SELECT SUM((extendedprice + 100000) * (1 - discount) * 1.08)
+FROM orders WHERE discount BETWEEN 0.05 AND 0.07;
+----
+508774.859532
+
+# share the discounted price between narrow and wide sums
+query NNN rowsort
+SELECT discount, SUM((extendedprice + 100000) * (1 - discount)),
+       SUM((extendedprice + 100000) * (1 - discount) * 1.08)
+FROM orders WHERE discount BETWEEN 0.05 AND 0.07 GROUP BY discount;
+----
+0.05 190121.0680 205330.753440
+0.06 94220.4864 101758.125312
+0.07 186746.2785 201685.980780

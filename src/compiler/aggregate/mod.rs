@@ -1,9 +1,10 @@
+mod argument;
 mod group;
 #[cfg(test)]
 mod grouped_tests;
 mod sort;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 use super::{
     AggregateOutput, AggregateState, BufferId, BufferLayout, OutputLayout, RowCount,
@@ -14,12 +15,8 @@ use super::{
 use crate::{
     DataType, IntegerType,
     query::{
-        expr::Expr,
         logical::ColumnId,
-        physical::{
-            Accumulator, AggregateInput, AggregatePlan, AggregateSchedule, ExprId, Grid,
-            ReductionOp,
-        },
+        physical::{Accumulator, AggregateInput, AggregatePlan, AggregateSchedule, Grid},
     },
 };
 
@@ -31,52 +28,42 @@ struct AccumulatorLayout {
 }
 
 struct Reduction {
-    op: ReductionOp,
-    argument: ExprId,
+    op: Accumulator,
     signed: bool,
     offset: usize,
 }
 
 impl AccumulatorLayout {
-    fn new(plan: &AggregatePlan<'_>) -> Result<Self> {
+    fn new(plan: &AggregatePlan<'_>) -> Self {
         let mut offset = 0;
         let mut states = Vec::with_capacity(plan.accumulators.as_slice().len());
         let mut reductions = Vec::new();
 
         for &accumulator in plan.accumulators.as_slice() {
-            match accumulator {
-                Accumulator::Count => states.push((DataType::integer(IntegerType::U64, 0), offset)),
-                Accumulator::Reduce(op, argument) => {
-                    let expr = plan
-                        .schedule
-                        .input()
-                        .expressions
-                        .get(argument.0)
-                        .context("unknown aggregate expression")?;
-                    let ty = match op {
-                        ReductionOp::Sum => expr
-                            .data_type()
-                            .sum_type()
-                            .context("invalid sum argument")?,
-                        ReductionOp::Min | ReductionOp::Max => expr.data_type(),
-                    };
-                    states.push((ty, offset));
-                    reductions.push(Reduction {
-                        op,
-                        argument,
-                        signed: signed(expr),
-                        offset,
-                    });
-                }
+            let ty = accumulator.data_type();
+            states.push((ty, offset));
+            if accumulator != Accumulator::Count {
+                let signed = matches!(
+                    ty,
+                    DataType::Integer {
+                        kind: IntegerType::I32 | IntegerType::I64,
+                        ..
+                    }
+                );
+                reductions.push(Reduction {
+                    op: accumulator,
+                    signed,
+                    offset,
+                });
             }
             offset += accumulator.words();
         }
 
-        Ok(Self {
+        Self {
             width: offset,
             states,
             reductions,
-        })
+        }
     }
 
     fn bytes(&self, records: usize) -> u64 {
@@ -102,7 +89,7 @@ pub(super) fn compile(
     compiler: &mut Compiler<'_>,
     plan: &AggregatePlan<'_>,
 ) -> Result<OutputLayout> {
-    let layout = AccumulatorLayout::new(plan)?;
+    let layout = AccumulatorLayout::new(plan);
     let (states, keys, row_count) = match &plan.schedule {
         AggregateSchedule::Metadata { input, values } => {
             expr::validate(compiler, &input.predicates)?;
@@ -257,11 +244,10 @@ fn load_rows(
 
     for reduction in &layout.reductions {
         let offset = reduction.offset;
-        let id = reduction.argument.0;
-        kernel.emit(format_args!("state[lane][{offset}] = expr{id};"));
+        let (low, high) = reduction.input_words(kernel);
+        kernel.emit(format_args!("state[lane][{offset}] = {low};"));
 
-        if reduction.op == ReductionOp::Sum {
-            let high = sum_high_word(reduction.signed, &format!("expr{id}"));
+        if reduction.op.is_sum() {
             kernel.emit(format_args!("state[lane][{}] = {high};", offset + 1));
         }
     }
@@ -269,25 +255,6 @@ fn load_rows(
     kernel.emit("}");
 
     Ok(())
-}
-
-// sign extend each input before adding the carry from the low word
-fn sum_high_word(signed: bool, low: &str) -> String {
-    if signed {
-        format!("select(0u, 0xffffffffu, {low} >= 0x80000000u)")
-    } else {
-        "0u".into()
-    }
-}
-
-fn signed(arg: &Expr) -> bool {
-    matches!(
-        arg.data_type(),
-        DataType::Integer {
-            kind: IntegerType::I32,
-            ..
-        }
-    )
 }
 
 fn reduce(
@@ -314,29 +281,26 @@ fn reduce(
 
     for reduction in reductions {
         let i = reduction.offset;
-        match reduction.op {
-            ReductionOp::Sum => {
-                let hi = i + 1;
+        if reduction.op.is_sum() {
+            let hi = i + 1;
 
-                kernel.emit(format_args!(
-                    "
+            kernel.emit(format_args!(
+                "
                         let low{i} = state[lane][{i}] + state[other][{i}];
                         let carry{i} = select(0u, 1u, low{i} < state[lane][{i}]);
                         state[lane][{hi}] += state[other][{hi}] + carry{i};
                         state[lane][{i}] = low{i};"
-                ));
-            }
-            ReductionOp::Min | ReductionOp::Max => {
-                let op = if reduction.op == ReductionOp::Min {
-                    "min"
-                } else {
-                    "max"
-                };
-                let ty = if reduction.signed { "i32" } else { "u32" };
+            ));
+        } else {
+            let op = if matches!(reduction.op, Accumulator::Min(..)) {
+                "min"
+            } else {
+                "max"
+            };
+            let ty = if reduction.signed { "i32" } else { "u32" };
 
-                kernel.emit(format_args!("
+            kernel.emit(format_args!("
                         state[lane][{i}] = u32({op}({ty}(state[lane][{i}]), {ty}(state[other][{i}])));"));
-            }
         }
     }
 

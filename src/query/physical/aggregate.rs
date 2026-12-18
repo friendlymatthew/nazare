@@ -1,23 +1,36 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
-use super::plan::{
-    Accumulator, AccumulatorId, AccumulatorSet, AggregatePlan, FinalizeExpr,
-    PhysicalAggregateOutput, ReductionOp,
+use super::{
+    AggregateInput,
+    expr::{ExprPlanner, ExprRange, check_sum_range},
+    plan::{
+        Accumulator, AccumulatorSet, AggregatePlan, ExprId, FinalizeExpr, GroupStrategy,
+        PhysicalAggregateOutput,
+    },
+    planner::Rows,
+    scheduler::AggregateScheduler,
 };
-use super::{AggregateInput, expr::ExprPlanner, scheduler::AggregateScheduler};
-use crate::query::logical::{AggregateFunction, AggregateOutput, AggregateValue};
-use crate::query::{expr::Expr, logical::ColumnId};
+use crate::{
+    DataType,
+    gpu::GpuLimits,
+    query::{
+        expr::{BinaryOp, Expr},
+        logical::{AggregateFunction, AggregateOutput, AggregateValue, ColumnId},
+    },
+};
 
-pub(super) struct AggregatePlanner<'a> {
+pub(super) struct AggregatePlanner<'rows, 'a> {
+    rows: &'rows mut Rows<'a>,
     keys: &'a [ColumnId],
     expressions: ExprPlanner<'a>,
     accumulators: AccumulatorSet,
 }
 
-impl<'a> AggregatePlanner<'a> {
-    pub(super) fn new(keys: &'a [ColumnId]) -> Self {
+impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
+    pub(super) fn new(keys: &'a [ColumnId], rows: &'rows mut Rows<'a>) -> Self {
         // every aggregate needs a row count to distinguish empty input from zero
         Self {
+            rows,
             keys,
             expressions: ExprPlanner::default(),
             accumulators: AccumulatorSet::new(),
@@ -27,14 +40,16 @@ impl<'a> AggregatePlanner<'a> {
     pub(super) fn plan(
         mut self,
         outputs: &'a [AggregateOutput],
-        scheduler: AggregateScheduler<'_>,
-        predicates: Vec<&'a Expr>,
+        grouping: GroupStrategy,
+        limits: GpuLimits,
     ) -> Result<AggregatePlan<'a>> {
         let outputs: Vec<_> = outputs
             .iter()
             .map(|output| self.plan_output(output))
             .collect::<Result<_>>()?;
 
+        let predicates = std::mem::take(&mut self.rows.predicates);
+        let scheduler = AggregateScheduler::new(grouping, self.rows.context(limits)?);
         Ok(AggregatePlan {
             schedule: scheduler.plan(
                 self.keys,
@@ -59,7 +74,9 @@ impl<'a> AggregatePlanner<'a> {
                 );
                 FinalizeExpr::Key(*id)
             }
-            AggregateValue::Function(function) => self.plan_function(function),
+            AggregateValue::Function(function) => {
+                self.plan_function(function, output.field.field_ref.data_type)?
+            }
         };
 
         Ok(PhysicalAggregateOutput {
@@ -68,27 +85,55 @@ impl<'a> AggregatePlanner<'a> {
         })
     }
 
-    fn plan_function(&mut self, function: &'a AggregateFunction) -> FinalizeExpr {
-        match function {
-            AggregateFunction::Count => FinalizeExpr::State(self.count()),
-            AggregateFunction::Sum(arg) => FinalizeExpr::State(self.reduce(ReductionOp::Sum, arg)),
-            AggregateFunction::Avg(arg) => FinalizeExpr::Average {
-                sum: self.reduce(ReductionOp::Sum, arg),
-                // all supported arguments are non-nullable
-                count: self.count(),
-            },
-            AggregateFunction::Min(arg) => FinalizeExpr::State(self.reduce(ReductionOp::Min, arg)),
-            AggregateFunction::Max(arg) => FinalizeExpr::State(self.reduce(ReductionOp::Max, arg)),
-        }
+    fn plan_function(
+        &mut self,
+        function: &'a AggregateFunction,
+        ty: DataType,
+    ) -> Result<FinalizeExpr> {
+        let state = match function {
+            AggregateFunction::Count => Accumulator::Count,
+            AggregateFunction::Min(arg) => Accumulator::Min(self.word(arg)?, ty),
+            AggregateFunction::Max(arg) => Accumulator::Max(self.word(arg)?, ty),
+            AggregateFunction::Sum(arg) => self.sum(arg, ty)?,
+            AggregateFunction::Avg(arg) => {
+                // AVG returns a float, but shares the exact sum and row count.
+                let sum_type = arg
+                    .data_type()
+                    .sum_type()
+                    .context("invalid average argument")?;
+                let sum = self.sum(arg, sum_type)?;
+                return Ok(FinalizeExpr::Average {
+                    sum: self.accumulators.register(sum),
+                    count: self.accumulators.register(Accumulator::Count),
+                });
+            }
+        };
+        Ok(FinalizeExpr::State(self.accumulators.register(state)))
     }
 
-    fn count(&mut self) -> AccumulatorId {
-        self.accumulators.register(Accumulator::Count)
+    fn word(&mut self, arg: &'a Expr) -> Result<ExprId> {
+        self.rows.resolve(arg)?;
+        Ok(self.expressions.register(arg))
     }
 
-    fn reduce(&mut self, op: ReductionOp, arg: &'a Expr) -> AccumulatorId {
-        let argument = self.expressions.register(arg);
-        self.accumulators
-            .register(Accumulator::Reduce(op, argument))
+    fn sum(&mut self, arg: &'a Expr, data_type: DataType) -> Result<Accumulator> {
+        let ExprRange::Wide(domain) = self.rows.range(arg)? else {
+            return Ok(Accumulator::Sum(self.expressions.register(arg), data_type));
+        };
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Multiply,
+            right,
+            ..
+        } = arg
+        else {
+            bail!("scaled arithmetic may overflow a 32-bit value")
+        };
+        check_sum_range(domain, data_type, self.rows.row_count()?)?;
+        Ok(Accumulator::SumProduct {
+            left: self.expressions.register(left),
+            right: self.expressions.register(right),
+            data_type,
+        })
     }
 }

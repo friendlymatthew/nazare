@@ -21,6 +21,8 @@ const STRATEGIES: [GroupStrategy; 3] = [
 ];
 const QUERY: &str = "select label, k, count(*), sum(v), avg(v), min(v), max(v), sum(v)
     from items where k <> 0 group by k, label";
+const WIDE_SUMS: &str = "select sum(v * -655.37), avg(v * -655.37), sum(655.37 * v)
+    from items where k <> 0";
 
 fn field(name: &str, kind: IntegerType) -> Field {
     Field {
@@ -81,6 +83,82 @@ fn validate_group_shaders_without_gpu() -> Result<()> {
         snapshot::render(&hidden);
         assert_eq!(hidden.output.layouts().count(), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn wide_products_share_one_helper_and_only_run_on_input_rows() -> Result<()> {
+    let gpu = GpuContext::noop();
+    let catalog = items(&gpu, 100)?;
+    for suffix in ["", " group by k"] {
+        let sql = format!("{WIDE_SUMS}{suffix}");
+        let plan = compile(&gpu, &catalog, GroupStrategy::Auto, &sql)?;
+        let [rows, finish] = plan.dispatches.as_slice() else {
+            panic!("expected two passes")
+        };
+        compiler::kernel::validate(rows);
+        compiler::kernel::validate(finish);
+        assert_eq!(rows.source.matches("fn wide_product(").count(), 1);
+        assert_eq!(rows.source.matches("= wide_product(").count(), 2);
+        assert!(!finish.source.contains("wide_product"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn wide_products_preserve_signs_and_carries_across_reductions() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let catalog = items(&gpu, 100)?;
+    let expected = |total: i64, count: u32| {
+        let units = total * -65_537;
+        vec![
+            ScalarValue::I64 { units, scale: 2 },
+            ScalarValue::F64(units as f64 / f64::from(count) / 100.0),
+            ScalarValue::I64 {
+                units: -units,
+                scale: 2,
+            },
+        ]
+    };
+    let a = (i64::from(i32::MIN) - 1) * 100;
+    let b = i64::from(i32::MAX) * 200;
+    let plan = compile(&gpu, &catalog, GroupStrategy::Auto, WIDE_SUMS)?;
+    let global = PreparedQuery::new(&gpu, plan)?.execute()?;
+    assert_eq!(global.rows, [expected(a + b, 500)]);
+
+    for strategy in STRATEGIES {
+        let sql = format!("{WIDE_SUMS} group by k");
+        let plan = compile(&gpu, &catalog, strategy, &sql)?;
+        let rows = PreparedQuery::new(&gpu, plan)?.execute()?.rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&expected(a, 300)), "{strategy:?}: {rows:?}");
+        assert!(rows.contains(&expected(b, 200)), "{strategy:?}: {rows:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn wide_unsigned_product_preserves_the_top_bit() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let price = Field {
+        name: "price".into(),
+        data_type: DataType::integer(IntegerType::U32, 2),
+    };
+    let column = Column::upload_fixed(&gpu, price, &[u32::MAX])?;
+    catalog.register("items", Table::new([column])?)?;
+    let sql = "select sum(price * price) from items";
+    let plan = compile(&gpu, &catalog, GroupStrategy::Auto, sql)?;
+    let rows = PreparedQuery::new(&gpu, plan)?.execute()?.rows;
+    assert_eq!(
+        rows,
+        [[ScalarValue::U64 {
+            units: u64::from(u32::MAX).pow(2),
+            scale: 4
+        }]]
+    );
     Ok(())
 }
 

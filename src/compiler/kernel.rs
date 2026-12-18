@@ -16,6 +16,7 @@ pub(super) struct KernelBuilder {
     grid: Grid,
     bindings: Vec<(BufferId, Access)>,
     parameters: Vec<u32>,
+    functions: Vec<&'static str>,
     body: String,
     pub source_row: &'static str,
 }
@@ -32,6 +33,7 @@ impl KernelBuilder {
             grid,
             bindings: Vec::new(),
             parameters: vec![0],
+            functions: Vec::new(),
             body: String::new(),
             source_row: "row",
         })
@@ -85,6 +87,12 @@ impl KernelBuilder {
         writeln!(self.body, "{instructions}").unwrap();
     }
 
+    pub fn include(&mut self, function: &'static str) {
+        if !self.functions.contains(&function) {
+            self.functions.push(function);
+        }
+    }
+
     fn assemble(mut self, entry: String) -> Result<Dispatch> {
         self.parameters[0] = u32::try_from(self.grid.rows)?;
         let workgroups = self.grid.workgroups();
@@ -109,6 +117,9 @@ impl KernelBuilder {
             "@group(0) @binding({params}) var<storage, read> params: array<u32>;"
         )
         .unwrap();
+        for function in self.functions {
+            source.push_str(function);
+        }
         source.push_str(&entry);
 
         Ok(Dispatch {

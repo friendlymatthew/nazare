@@ -40,14 +40,8 @@ impl<'ctx> AggregateScheduler<'ctx> {
             });
         }
         if rows == 0 || (input.predicates.is_empty() && states.as_slice() == [Accumulator::Count]) {
-            let values = states
-                .as_slice()
-                .iter()
-                .map(|state| match state {
-                    Accumulator::Count => Some(rows as u64),
-                    Accumulator::Reduce(..) => None,
-                })
-                .collect();
+            let mut values = vec![None; states.as_slice().len()];
+            values[0] = Some(rows as u64);
             return Ok(AggregateSchedule::Metadata { input, values });
         }
 
