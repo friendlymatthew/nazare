@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     aggregate::AggregatePlanner,
+    expr::{literal_domain, result_domain, scan_domain},
     plan::*,
     projection::ProjectionPlanner,
     scheduler::{AggregateScheduler, ProjectionScheduler, SchedulingContext},
@@ -18,31 +19,50 @@ use crate::{
             ScanColumn,
         },
     },
+    storage::ColumnDomain,
 };
+
+struct Binding<'a> {
+    definition: Option<&'a Expr>,
+    domain: Option<ColumnDomain>,
+}
 
 // defer output planning until the pipeline's consumer is known
 struct Rows<'a> {
     input: Input<'a>,
     predicates: Vec<&'a Expr>,
     fields: Vec<&'a LogicalField>,
-    // scan columns have no defining expression
-    columns: HashMap<ColumnId, Option<&'a Expr>>,
+    columns: HashMap<ColumnId, Binding<'a>>,
     definitions: BTreeMap<ColumnId, &'a Expr>,
 }
 
 impl<'a> Rows<'a> {
-    // retain a projected expression only when a later expression reads it
-    fn resolve(&mut self, expr: &Expr) -> Result<()> {
-        let mut valid = true;
-        expr.visit_columns(&mut |id| match self.columns.get(&id) {
-            Some(Some(definition)) => {
-                self.definitions.insert(id, *definition);
+    // record references to projected expressions and check the range of each intermediate
+    fn resolve(&mut self, expr: &Expr) -> Result<Option<ColumnDomain>> {
+        match expr {
+            Expr::Column { id, .. } => {
+                let binding = self.columns.get(id).context("unknown column")?;
+                if let Some(definition) = binding.definition {
+                    self.definitions.insert(*id, definition);
+                }
+                Ok(binding.domain)
             }
-            Some(None) => {}
-            None => valid = false,
-        });
-        ensure!(valid, "unknown column");
-        Ok(())
+            Expr::Binary {
+                left,
+                op,
+                right,
+                result_type,
+            } => {
+                let a = self.resolve(left)?;
+                let b = self.resolve(right)?;
+                result_domain(*op, *result_type, a, b)
+            }
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+                self.resolve(expr)?;
+                Ok(None)
+            }
+            Expr::Literal(value) => Ok(literal_domain(value)),
+        }
     }
 
     fn finish(self, output: Output<'a>) -> Pipeline<'a> {
@@ -112,7 +132,7 @@ impl<'a> PhysicalPlanner<'a> {
                 let fields = rows
                     .fields
                     .iter()
-                    .map(|&field| (field, rows.columns[&field.id]));
+                    .map(|&field| (field, rows.columns[&field.id].definition));
                 let scheduler = ProjectionScheduler::new(SchedulingContext::new(
                     &rows.input,
                     &rows.definitions,
@@ -184,19 +204,21 @@ impl<'a> PhysicalPlanner<'a> {
             );
 
             // resolve aliases once and reject forward references before binding the output
-            let expr = match &assignment.expr {
-                Expr::Column { id, .. } => rows
-                    .columns
-                    .get(id)
-                    .context("unknown column")?
-                    .unwrap_or(&assignment.expr),
-                expr => {
-                    rows.resolve(expr)?;
-                    expr
+            let binding = match &assignment.expr {
+                Expr::Column { id, .. } => {
+                    let source = rows.columns.get(id).context("unknown column")?;
+                    Binding {
+                        definition: source.definition.or(Some(&assignment.expr)),
+                        domain: source.domain,
+                    }
                 }
+                expr => Binding {
+                    definition: Some(expr),
+                    domain: rows.resolve(expr)?,
+                },
             };
             ensure!(
-                rows.columns.insert(field.id, Some(expr)).is_none(),
+                rows.columns.insert(field.id, binding).is_none(),
                 "duplicate column id"
             );
             rows.fields.push(field);
@@ -215,10 +237,6 @@ impl<'a> PhysicalPlanner<'a> {
         let mut bindings = HashMap::with_capacity(columns.len());
 
         for scan in columns {
-            ensure!(
-                bindings.insert(scan.output.id, None).is_none(),
-                "duplicate column id"
-            );
             let column = table
                 .columns()
                 .get(scan.source_index)
@@ -229,6 +247,14 @@ impl<'a> PhysicalPlanner<'a> {
                 "scan column type mismatch"
             );
 
+            let binding = Binding {
+                definition: None,
+                domain: scan_domain(column),
+            };
+            ensure!(
+                bindings.insert(scan.output.id, binding).is_none(),
+                "duplicate column id"
+            );
             physical_columns.push(PhysicalColumn {
                 output: &scan.output,
                 column,
@@ -284,6 +310,45 @@ mod tests {
     fn optimize(catalog: &Catalog, sql: &str) -> Result<LogicalPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         Ok(optimizer(Binder::new(catalog).try_bind(&statement)?))
+    }
+
+    #[test]
+    fn checks_scaled_intermediates_before_widening_the_sum() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let price = Field {
+            name: "price".into(),
+            data_type: DataType::integer(IntegerType::I32, 2),
+        };
+        let values = [-1_000_000_000i32, 1_000_000_000, 1_000_000_000];
+        catalog.register(
+            "items",
+            Table::new([Column::upload_fixed(&gpu, price, &values)?])?,
+        )?;
+        let planner = PhysicalPlanner::new(&catalog);
+        let logical = optimize(
+            &catalog,
+            "select sum(price * 0.02) from items where price > 0",
+        )?;
+        let plan = planner.plan(&logical)?;
+        let Output::Aggregate(aggregate) = &plan.pipelines[0].output else {
+            panic!("expected aggregate")
+        };
+        assert_eq!(
+            aggregate.outputs[0].field.field_ref.data_type,
+            DataType::integer(IntegerType::I64, 4)
+        );
+
+        for sql in [
+            "select sum(price * 0.03) from items",
+            "select (price * -3) / 10 as reduced from items",
+            "select price from items where price + 0.001 > 0",
+        ] {
+            let logical = optimize(&catalog, sql)?;
+            let error = planner.plan(&logical).unwrap_err();
+            assert!(error.to_string().contains("overflow"), "{sql}: {error}");
+        }
+        Ok(())
     }
 
     #[test]

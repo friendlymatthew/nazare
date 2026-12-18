@@ -1,0 +1,265 @@
+use std::ops::ControlFlow;
+
+use super::numeric::{bind_arithmetic, bind_number, coerce_integer_literal};
+use crate::{
+    DataType, ScalarValue,
+    query::{
+        expr::{BinaryOp, Expr, UnaryOp},
+        logical::{LogicalField, LogicalPlan},
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
+use jiff::civil::Date;
+use sqlparser::ast;
+
+pub(super) fn resolve_column<'a>(input: &'a LogicalPlan, name: &str) -> Result<&'a LogicalField> {
+    let mut found = None;
+
+    let result = input.visit_outputs(&mut |field| {
+        if field.field_ref.name == name {
+            if found.is_some() {
+                return ControlFlow::Break(());
+            }
+
+            found = Some(field);
+        }
+
+        ControlFlow::Continue(())
+    });
+
+    ensure!(result.is_continue(), "ambiguous column {name}");
+
+    found.with_context(|| format!("unknown column {name}"))
+}
+
+pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
+    match expr {
+        ast::Expr::Identifier(ident) => {
+            let field = resolve_column(input, &ident.value)?;
+            Ok(Expr::from(field))
+        }
+
+        ast::Expr::Nested(inner) => bind_expr(inner, input),
+        ast::Expr::TypedString(literal) if literal.data_type == ast::DataType::Date => {
+            let ast::Value::SingleQuotedString(text) = &literal.value.value else {
+                bail!("expected a quoted DATE literal")
+            };
+            bind_date(text)
+        }
+        ast::Expr::Cast {
+            kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+            expr,
+            data_type: ast::DataType::Date,
+            format: None,
+        } => match bind_expr(expr, input)? {
+            Expr::Literal(ScalarValue::Utf8(text)) => bind_date(&text),
+            expr if expr.data_type() == DataType::Date => Ok(expr),
+            _ => bail!("DATE casts require a string literal or a DATE expression"),
+        },
+        ast::Expr::Value(value) => {
+            let literal = match &value.value {
+                ast::Value::Boolean(b) => ScalarValue::Boolean(*b),
+                ast::Value::SingleQuotedString(s) => ScalarValue::Utf8(s.clone()),
+                ast::Value::Number(n, false) => bind_number(n)?,
+                _ => bail!("unsupported literal: {value}"),
+            };
+            Ok(Expr::Literal(literal))
+        }
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => {
+            let Expr::Literal(ScalarValue::U64 { units, scale }) = bind_expr(expr, input)? else {
+                bail!("unary minus requires a numeric literal")
+            };
+            Ok(Expr::Literal(ScalarValue::I64 {
+                units: (-i128::from(units))
+                    .try_into()
+                    .context("literal overflow")?,
+                scale,
+            }))
+        }
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Not,
+            expr,
+        } => {
+            let expr = bind_expr(expr, input)?;
+            ensure!(
+                expr.data_type() == DataType::Boolean,
+                "not requires a boolean operand"
+            );
+            Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(expr),
+                result_type: DataType::Boolean,
+            })
+        }
+        ast::Expr::BinaryOp { left, op, right } => {
+            bind_binary(op, bind_expr(left, input)?, bind_expr(right, input)?)
+        }
+        ast::Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            use ast::BinaryOperator as Sql;
+
+            let (lower_op, combine, upper_op) = if *negated {
+                (Sql::Lt, Sql::Or, Sql::Gt)
+            } else {
+                (Sql::GtEq, Sql::And, Sql::LtEq)
+            };
+
+            let value = bind_expr(expr, input)?;
+            let lower = bind_binary(&lower_op, value.clone(), bind_expr(low, input)?)?;
+            let upper = bind_binary(&upper_op, value, bind_expr(high, input)?)?;
+            bind_binary(&combine, lower, upper)
+        }
+        _ => bail!("unsupported expression: {expr}"),
+    }
+}
+
+fn bind_date(text: &str) -> Result<Expr> {
+    ensure!(
+        text.len() == 10,
+        "invalid DATE '{text}', expected YYYY-MM-DD"
+    );
+    let date: Date = text
+        .parse()
+        .with_context(|| format!("invalid DATE '{text}'"))?;
+    Ok(Expr::Literal(date.into()))
+}
+
+fn bind_binary(op: &ast::BinaryOperator, mut left: Expr, mut right: Expr) -> Result<Expr> {
+    use ast::BinaryOperator as Sql;
+    let op = match op {
+        Sql::Eq => BinaryOp::Equal,
+        Sql::NotEq => BinaryOp::NotEqual,
+        Sql::Lt => BinaryOp::LessThan,
+        Sql::LtEq => BinaryOp::LessThanOrEqual,
+        Sql::Gt => BinaryOp::GreaterThan,
+        Sql::GtEq => BinaryOp::GreaterThanOrEqual,
+        Sql::And => BinaryOp::And,
+        Sql::Or => BinaryOp::Or,
+        Sql::Plus => BinaryOp::Add,
+        Sql::Minus => BinaryOp::Subtract,
+        Sql::Multiply => BinaryOp::Multiply,
+        Sql::Divide => BinaryOp::Divide,
+        Sql::Modulo => BinaryOp::Modulo,
+        _ => bail!("unsupported binary op {op:?}"),
+    };
+
+    match op {
+        BinaryOp::Add
+        | BinaryOp::Subtract
+        | BinaryOp::Multiply
+        | BinaryOp::Divide
+        | BinaryOp::Modulo => return bind_arithmetic(left, op, right),
+        BinaryOp::And | BinaryOp::Or => {
+            ensure!(
+                left.data_type() == DataType::Boolean && right.data_type() == DataType::Boolean,
+                "logical operators require boolean operands"
+            );
+        }
+        _ => {
+            coerce_integer_literal(&mut left, right.data_type())?;
+            coerce_integer_literal(&mut right, left.data_type())?;
+            ensure!(
+                left.data_type() == right.data_type(),
+                "incompatible operand types"
+            );
+        }
+    }
+
+    Ok(Expr::binary(left, op, right, DataType::Boolean))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        catalog::Catalog,
+        gpu::GpuContext,
+        query::binder::test_utils::bind_order_expr,
+        storage::{Column, Field, Table},
+    };
+
+    fn date_catalog() -> Result<Catalog> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let ship_date = Field {
+            name: "ship_date".into(),
+            data_type: DataType::Date,
+        };
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, ship_date, &[0i32])?,
+                Column::upload_utf8(&gpu, "label", &["1994-01-01"])?,
+            ])?,
+        )?;
+        Ok(catalog)
+    }
+
+    #[test]
+    fn date_literals_and_casts_bind_to_signed_epoch_days() -> Result<()> {
+        let catalog = date_catalog()?;
+        for (expr, days) in [
+            ("date '1969-12-31'", -1),
+            ("cast(('1970-01-01') as date)", 0),
+            ("'2000-02-29'::date", 11016),
+        ] {
+            assert_eq!(
+                bind_order_expr(&catalog, expr)?,
+                Expr::Literal(ScalarValue::Date(days))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_dates_and_unsupported_casts_at_bind_time() -> Result<()> {
+        let catalog = date_catalog()?;
+        for expr in [
+            "date '1900-02-29'",
+            "cast('1994-04-31' as date)",
+            "'1994-1-01'::date",
+            "date '1994/01/01'",
+            "date '19940101'",
+            "cast('1994-01-01T12:00:00' as date)",
+            "cast(0 as date)",
+            "cast(label as date)",
+            "ship_date = '1994-01-01'",
+        ] {
+            assert!(bind_order_expr(&catalog, expr).is_err(), "{expr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn between_binds_both_bounds_as_ordinary_comparisons() -> Result<()> {
+        let catalog = date_catalog()?;
+        let bind = |sql: &str| bind_order_expr(&catalog, sql);
+
+        assert_eq!(
+            bind("ship_date between date '1994-01-01' and date '1994-12-31'")?,
+            bind("ship_date >= date '1994-01-01' and ship_date <= date '1994-12-31'")?,
+        );
+        assert_eq!(
+            bind("ship_date not between date '1994-01-01' and date '1994-12-31'")?,
+            bind("ship_date < date '1994-01-01' or ship_date > date '1994-12-31'")?,
+        );
+
+        for sql in [
+            "ship_date between label and date '1994-12-31'",
+            "ship_date not between date '1994-01-01' and 42",
+        ] {
+            assert_eq!(
+                bind(sql).unwrap_err().to_string(),
+                "incompatible operand types"
+            );
+        }
+        Ok(())
+    }
+}

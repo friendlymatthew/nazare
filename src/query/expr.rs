@@ -57,6 +57,15 @@ pub enum Expr {
 }
 
 impl Expr {
+    pub(super) fn binary(left: Self, op: BinaryOp, right: Self, result_type: DataType) -> Self {
+        Self::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            result_type,
+        }
+    }
+
     pub fn data_type(&self) -> DataType {
         match self {
             Self::Column { data_type, .. } => *data_type,

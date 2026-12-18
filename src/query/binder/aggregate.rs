@@ -1,0 +1,177 @@
+use std::sync::Arc;
+
+use super::expr::{bind_expr, resolve_column};
+use crate::{
+    DataType, IntegerType,
+    query::logical::{AggregateFunction, AggregateValue, ColumnId, LogicalPlan},
+    storage::{Field, FieldRef},
+};
+use anyhow::{Context, Result, bail, ensure};
+use sqlparser::ast;
+
+pub(super) fn has_aggregate(items: &[ast::SelectItem]) -> bool {
+    items.iter().any(|item| aggregate_call(item).is_some())
+}
+
+pub(super) fn bind_keys(group: &[ast::Expr], input: &LogicalPlan) -> Result<Vec<ColumnId>> {
+    let mut keys = Vec::new();
+    for expression in group {
+        let ast::Expr::Identifier(key) = expression else {
+            bail!("expected a group by column")
+        };
+        let id = resolve_column(input, &key.value)?.id;
+        if !keys.contains(&id) {
+            keys.push(id);
+        }
+    }
+
+    Ok(keys)
+}
+
+pub(super) fn bind_output(
+    item: &ast::SelectItem,
+    input: &LogicalPlan,
+    keys: &[ColumnId],
+) -> Result<(AggregateValue, FieldRef)> {
+    if let Some((call, alias)) = aggregate_call(item) {
+        let (function, data_type) = bind_aggregate(call, input)?;
+        let name = alias.map_or_else(|| call.to_string(), |a| a.value.clone());
+        let field = Arc::new(Field { name, data_type });
+        return Ok((AggregateValue::Function(function), field));
+    }
+
+    ensure!(
+        !keys.is_empty(),
+        "global aggregates cannot be mixed with row projections"
+    );
+
+    let (column, alias) = match item {
+        ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(id)) => (id, None),
+        ast::SelectItem::ExprWithAlias {
+            expr: ast::Expr::Identifier(id),
+            alias,
+        } => (id, Some(alias)),
+        _ => bail!("expected a grouping column or aggregate function"),
+    };
+    let key = resolve_column(input, &column.value)?;
+    ensure!(keys.contains(&key.id), "column {column} is not grouped");
+
+    let field = match alias {
+        Some(alias) => Arc::new(Field {
+            name: alias.value.clone(),
+            data_type: key.field_ref.data_type,
+        }),
+        None => key.field_ref.clone(),
+    };
+    Ok((AggregateValue::Key(key.id), field))
+}
+
+fn aggregate_call(item: &ast::SelectItem) -> Option<(&ast::Function, Option<&ast::Ident>)> {
+    match item {
+        ast::SelectItem::UnnamedExpr(ast::Expr::Function(call)) => Some((call, None)),
+        ast::SelectItem::ExprWithAlias {
+            expr: ast::Expr::Function(call),
+            alias,
+        } => Some((call, Some(alias))),
+        _ => None,
+    }
+}
+
+fn bind_aggregate(
+    call: &ast::Function,
+    input: &LogicalPlan,
+) -> Result<(AggregateFunction, DataType)> {
+    use ast::FunctionArgExpr as Arg;
+
+    let ast::FunctionArguments::List(args) = &call.args else {
+        bail!("expected aggregate arguments");
+    };
+
+    ensure!(
+        matches!(
+            args.duplicate_treatment,
+            None | Some(ast::DuplicateTreatment::All)
+        ) && args.clauses.is_empty()
+            && call.filter.is_none()
+            && call.over.is_none()
+            && call.null_treatment.is_none()
+            && call.within_group.is_empty()
+            && matches!(call.parameters, ast::FunctionArguments::None)
+            && !call.uses_odbc_syntax,
+        "unsupported aggregate modifier: {call}"
+    );
+
+    let [ast::FunctionArg::Unnamed(arg)] = args.args.as_slice() else {
+        bail!("expected one aggregate argument");
+    };
+
+    let name = call.name.to_string().to_ascii_lowercase();
+    if name == "count" {
+        // stored columns are non-nullable, so counting a column needs no data binding
+        match arg {
+            Arg::Wildcard => {}
+            Arg::Expr(ast::Expr::Identifier(id)) => {
+                resolve_column(input, &id.value)?;
+            }
+            _ => bail!("count requires * or a column"),
+        }
+
+        return Ok((
+            AggregateFunction::Count,
+            DataType::integer(IntegerType::U64, 0),
+        ));
+    }
+
+    let Arg::Expr(arg) = arg else {
+        bail!("expected a numeric aggregate argument")
+    };
+
+    let expr = bind_expr(arg, input)?;
+    let ty = expr.data_type();
+    let sum_type = ty
+        .sum_type()
+        .context("aggregates require 32-bit integer inputs")?;
+
+    Ok(match name.as_str() {
+        "avg" => (AggregateFunction::Avg(expr), DataType::Float64),
+        "sum" => (AggregateFunction::Sum(expr), sum_type),
+        "min" => (AggregateFunction::Min(expr), ty),
+        "max" => (AggregateFunction::Max(expr), ty),
+        _ => bail!("unsupported aggregate: {name}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        catalog::Catalog,
+        gpu::GpuContext,
+        query::binder::{Binder, test_utils::parse},
+        storage::{Column, Table},
+    };
+
+    #[test]
+    fn grouped_projections_require_a_key_or_aggregate() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let column = |name: &str| {
+            let field = Field {
+                name: name.into(),
+                data_type: DataType::integer(IntegerType::I32, 0),
+            };
+            Column::upload_fixed(&gpu, field, &[1i32])
+        };
+        catalog.register("t", Table::new([column("k")?, column("x")?])?)?;
+
+        for sql in [
+            "select x from t group by k",
+            "select x as k, sum(x) from t group by k",
+        ] {
+            let error = Binder::new(&catalog).try_bind(&parse(sql)).unwrap_err();
+            assert_eq!(error.to_string(), "column x is not grouped");
+        }
+
+        Ok(())
+    }
+}

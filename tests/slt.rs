@@ -65,6 +65,9 @@ fn orders(gpu: &GpuContext) -> Result<Table> {
         data_type: DataType::integer(IntegerType::I32, scale),
     };
     let quantities = [5, 15, 20, 10, 0, 25, 10, 1, 16, 9];
+    let prices = [
+        1001i32, 250, 399, 12345, 23456, 45678, 34567, 500, 2000, 1600,
+    ];
     let discounts = [0, 4, 5, 5, 6, 7, 7, 8, 10, 50];
     // days since 1970-01-01, including both boundaries of 1994
     let ship_dates = [-1i32, 0, 8765, 8766, 8824, 8917, 9130, 9131, 9132, 11016];
@@ -76,6 +79,7 @@ fn orders(gpu: &GpuContext) -> Result<Table> {
     Table::new([
         Column::upload_fixed(gpu, integer("id", 0), &ids)?,
         Column::upload_packed(gpu, integer("quantity", 0), &quantities)?,
+        Column::upload_fixed(gpu, integer("extendedprice", 2), &prices)?,
         Column::upload_packed(gpu, integer("discount", 2), &discounts)?,
         Column::upload_fixed(gpu, ship_date, &ship_dates)?,
     ])
