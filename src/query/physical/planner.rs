@@ -57,6 +57,7 @@ impl<'a> Rows<'a> {
 pub struct PhysicalPlanner<'a> {
     catalog: &'a Catalog,
     compaction: Compaction,
+    grouping: GroupStrategy,
     limits: GpuLimits,
 }
 
@@ -65,6 +66,7 @@ impl<'a> PhysicalPlanner<'a> {
         Self {
             catalog,
             compaction: Compaction::Stable,
+            grouping: GroupStrategy::Auto,
             limits: GpuLimits::default(),
         }
     }
@@ -77,6 +79,11 @@ impl<'a> PhysicalPlanner<'a> {
     /// atomic strategies may reorder matching rows
     pub fn with_compaction(mut self, compaction: Compaction) -> Self {
         self.compaction = compaction;
+        self
+    }
+
+    pub fn with_group_strategy(mut self, strategy: GroupStrategy) -> Self {
+        self.grouping = strategy;
         self
     }
 
@@ -134,15 +141,10 @@ impl<'a> PhysicalPlanner<'a> {
     fn plan_aggregate(
         &self,
         input: &'a LogicalPlan,
-        keys: &[ColumnId],
+        keys: &'a [ColumnId],
         outputs: &'a [AggregateOutput],
     ) -> Result<Pipeline<'a>> {
         let mut rows = self.plan_rows(input)?;
-        let key = match keys {
-            [] => None,
-            &[key] => Some(key),
-            _ => anyhow::bail!("only a single group by column is supported"),
-        };
         for output in outputs {
             if let AggregateValue::Function(function) = &output.value
                 && let Some(expr) = function.argument()
@@ -151,12 +153,11 @@ impl<'a> PhysicalPlanner<'a> {
             }
         }
         let predicates = std::mem::take(&mut rows.predicates);
-        let scheduler = AggregateScheduler::new(SchedulingContext::new(
-            &rows.input,
-            &rows.definitions,
-            self.limits,
-        )?);
-        let aggregate = AggregatePlanner::new(key).plan(outputs, scheduler, predicates)?;
+        let scheduler = AggregateScheduler::new(
+            self.grouping,
+            SchedulingContext::new(&rows.input, &rows.definitions, self.limits)?,
+        );
+        let aggregate = AggregatePlanner::new(keys).plan(outputs, scheduler, predicates)?;
 
         Ok(rows.finish(Output::Aggregate(aggregate)))
     }
@@ -318,7 +319,9 @@ mod tests {
           Scan rows=3
             #0 = k
           GroupedAggregate key=#0
-            Execution unsupported
+            Dense base=1 buckets=2 capacity=2
+            AggregateRows rows=3 lanes=256 groups=1
+            CompactBuckets States rows=2 lanes=256 groups=1
             Accumulators
               @0 = COUNT(*)
             Outputs
@@ -527,13 +530,31 @@ mod tests {
                     sum(population * 2) as doubled, sum(population) as repeated
              from places group by population",
         )?;
-        let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        // the full domain needs five words per bucket even with only two input rows
+        let mut limits = GpuLimits {
+            max_storage_buffer_bytes: 128 << 20,
+            ..Default::default()
+        };
+        let error = PhysicalPlanner::new(&catalog)
+            .with_group_strategy(GroupStrategy::Dense)
+            .with_limits(limits)
+            .plan(&logical)
+            .unwrap_err();
+        assert!(error.to_string().contains("dense group table"), "{error}");
+
+        limits.max_storage_buffer_bytes = 7_000_001 * 5 * 4;
+        let plan = PhysicalPlanner::new(&catalog)
+            .with_group_strategy(GroupStrategy::Dense)
+            .with_limits(limits)
+            .plan(&logical)?;
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=2
             #0 = population
           GroupedAggregate key=#0
-            Execution unsupported
+            Dense base=2000000 buckets=7000001 capacity=2
+            AggregateRows rows=2 lanes=256 groups=1
+            CompactBuckets KeysAndStates rows=7000001 lanes=256 groups=27344
             Expressions
               $0 = #0
               $1 = (#0 * 2)
@@ -549,6 +570,209 @@ mod tests {
               repeated = @1
         ");
 
+        Ok(())
+    }
+
+    fn grouped_items(gpu: &GpuContext, key: Column) -> Result<Catalog> {
+        let value = Field {
+            name: "v".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let values = Column::upload_packed(gpu, value, &vec![1; key.row_count()])?;
+        let mut catalog = Catalog::default();
+        catalog.register("items", Table::new([key, values])?)?;
+        Ok(catalog)
+    }
+
+    fn group_key(kind: IntegerType) -> Field {
+        Field {
+            name: "k".into(),
+            data_type: DataType::integer(kind, 0),
+        }
+    }
+
+    #[test]
+    fn automatic_grouping_accounts_for_order_and_table_limits() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let plan = |keys: &[i32], bytes| -> Result<String> {
+            let column = Column::upload_fixed(&gpu, group_key(IntegerType::I32), keys)?;
+            let catalog = grouped_items(&gpu, column)?;
+            let logical = optimize(&catalog, "select k, count(*) from items group by k")?;
+            let limits = GpuLimits {
+                max_storage_buffer_bytes: bytes,
+                ..Default::default()
+            };
+            Ok(PhysicalPlanner::new(&catalog)
+                .with_limits(limits)
+                .plan(&logical)?
+                .to_string())
+        };
+
+        let sparse = [1024, 0, 1024, 0];
+        assert!(plan(&[0, 1, 1, 2], 64)?.contains("Dense base=0 buckets=3"));
+        insta::assert_snapshot!(plan(&sparse, 64)?, @"
+        Pipeline 0
+          Scan rows=4
+            #0 = k
+          GroupedAggregate key=#0
+            Hash buckets=8 capacity=4
+            AggregateRows rows=4 lanes=256 groups=1
+            CompactBuckets KeysAndStates rows=8 lanes=256 groups=1
+            Accumulators
+              @0 = COUNT(*)
+            Outputs
+              k = #0
+              count(*) = @0
+        ");
+        assert!(plan(&[0, 0, 1024, 1024], 64)?.contains("Sort radix_passes=0"));
+        assert!(plan(&sparse, 32)?.contains("Sort radix_passes=11"));
+        assert!(plan(&sparse, 31).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dense_groups_fuse_filters_and_share_states() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let key = Column::upload_fixed(&gpu, group_key(IntegerType::I32), &[-3i32, 2, -3, 1])?;
+        let catalog = grouped_items(&gpu, key)?;
+        let logical = optimize(
+            &catalog,
+            "select k, sum(v * 2) as total, avg(v * 2) as mean, count(*) as n
+            from items where v > 0 group by k",
+        )?;
+        let mut limits = GpuLimits {
+            max_storage_buffer_bytes: 6 * 3 * 4,
+            max_storage_bindings: 5,
+            ..Default::default()
+        };
+        let plan = PhysicalPlanner::new(&catalog)
+            .with_group_strategy(GroupStrategy::Dense)
+            .with_limits(limits)
+            .plan(&logical)?;
+        insta::assert_snapshot!(plan, @"
+        Pipeline 0
+          Scan rows=4
+            #0 = k
+            #1 = v
+          GroupedAggregate key=#0
+            Dense base=-3 buckets=6 capacity=4
+            Filter (#1 > 0) + AggregateRows rows=4 lanes=256 groups=1
+            CompactBuckets KeysAndStates rows=6 lanes=256 groups=1
+            Expressions
+              $0 = (#1 * 2)
+            Accumulators
+              @0 = COUNT(*)
+              @1 = SUM($0)
+            Outputs
+              k = #0
+              total = @1
+              mean = AVG(@1, @0)
+              n = @0
+        ");
+
+        limits.max_storage_bindings = 4;
+        let error = PhysicalPlanner::new(&catalog)
+            .with_group_strategy(GroupStrategy::Dense)
+            .with_limits(limits)
+            .plan(&logical)
+            .unwrap_err();
+        assert!(error.to_string().contains("group compaction"), "{error}");
+
+        limits.max_storage_bindings = 3;
+        let error = PhysicalPlanner::new(&catalog)
+            .with_group_strategy(GroupStrategy::Dense)
+            .with_limits(limits)
+            .plan(&logical)
+            .unwrap_err();
+        assert!(error.to_string().contains("dense aggregation"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn dense_keys_use_the_observed_unsigned_base() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let key =
+            Column::upload_packed(&gpu, group_key(IntegerType::U32), &[u32::MAX, u32::MAX - 1])?;
+        let catalog = grouped_items(&gpu, key)?;
+        let logical = optimize(&catalog, "select k from items group by k")?;
+        let mut plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        insta::assert_snapshot!(plan, @"
+        Pipeline 0
+          Scan rows=2
+            #0 = k
+          GroupedAggregate key=#0
+            Dense base=4294967294 buckets=2 capacity=2
+            AggregateRows rows=2 lanes=256 groups=1
+            CompactBuckets Keys rows=2 lanes=256 groups=1
+            Accumulators
+              @0 = COUNT(*)
+            Outputs
+              k = #0
+        ");
+
+        use crate::query::physical::{AggregateSchedule, GroupExecution};
+        let Output::Aggregate(aggregate) = &mut plan.pipelines[0].output else {
+            unreachable!()
+        };
+        let AggregateSchedule::Grouped {
+            execution: GroupExecution::Buckets(dense),
+            ..
+        } = &mut aggregate.schedule
+        else {
+            unreachable!()
+        };
+        dense.compact.rows = 1;
+        assert!(plan.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_grouped_input_has_no_groups_or_dispatches() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let key = Column::upload_fixed::<i32>(&gpu, group_key(IntegerType::I32), &[])?;
+        let catalog = grouped_items(&gpu, key)?;
+        let logical = optimize(&catalog, "select k, count(*) as n from items group by k")?;
+        insta::assert_snapshot!(PhysicalPlanner::new(&catalog).plan(&logical)?, @"
+        Pipeline 0
+          Scan rows=0
+            #0 = k
+          GroupedAggregate key=#0
+            Empty groups=0
+            Accumulators
+              @0 = COUNT(*)
+            Outputs
+              k = #0
+              n = @0
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn dense_grouping_requires_a_proven_addressable_domain() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let key = || group_key(IntegerType::I32);
+        for (column, expected) in [
+            (
+                Column::fixed_width(key(), gpu.upload_buffer(&[1i32, 2])?)?,
+                "known key bounds",
+            ),
+            (
+                Column::upload_fixed(&gpu, key(), &[i32::MIN, i32::MAX])?,
+                "32-bit indexing",
+            ),
+            (
+                Column::upload_fixed(&gpu, group_key(IntegerType::I64), &[1i64])?,
+                "32-bit integer key",
+            ),
+        ] {
+            let catalog = grouped_items(&gpu, column)?;
+            let logical = optimize(&catalog, "select count(*) from items group by k")?;
+            let error = PhysicalPlanner::new(&catalog)
+                .with_group_strategy(GroupStrategy::Dense)
+                .plan(&logical)
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
         Ok(())
     }
 

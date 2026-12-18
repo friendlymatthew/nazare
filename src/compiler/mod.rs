@@ -10,7 +10,7 @@ mod scan;
 mod snapshot;
 
 pub use compile::{
-    AggregateOutput, AggregateState, BufferId, BufferLayout, CompiledPlan, Dispatch,
+    AggregateKey, AggregateOutput, AggregateState, BufferId, BufferLayout, CompiledPlan, Dispatch,
     Initialization, MaterializedColumn, OutputColumn, OutputLayout, Resource, RowCount, compile,
 };
 

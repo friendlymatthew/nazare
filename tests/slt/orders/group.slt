@@ -1,0 +1,67 @@
+# count orders by packed quantity and skip gaps in the key range
+query II rowsort
+SELECT quantity, COUNT(*) AS n FROM orders GROUP BY quantity;
+----
+0 1
+1 1
+10 2
+15 1
+16 1
+20 1
+25 1
+5 1
+9 1
+
+# filter on a different column before counting and reuse the count
+query III rowsort
+SELECT COUNT(*), quantity, COUNT(id) FROM orders WHERE id >= 7 GROUP BY quantity;
+----
+1 1 1
+1 10 1
+1 16 1
+1 9 1
+
+# omit the grouping key from the result
+query I rowsort
+SELECT COUNT(*) FROM orders WHERE quantity <= 10 GROUP BY quantity;
+----
+1
+1
+1
+1
+2
+
+# return only occupied keys
+query I rowsort
+SELECT quantity FROM orders WHERE quantity >= 20 GROUP BY quantity;
+----
+20
+25
+
+# no qualifying rows produce no groups
+query II
+SELECT quantity, COUNT(*) FROM orders WHERE id > 10 GROUP BY quantity;
+----
+
+# reuse the same grouping key across aliases
+query III rowsort
+SELECT quantity AS first_key, COUNT(*), quantity AS second_key
+FROM orders WHERE quantity >= 20 GROUP BY quantity;
+----
+20 1 20
+25 1 25
+
+# share a computed sum with average and preserve negative extrema
+query IIIRII rowsort
+SELECT quantity, COUNT(*), SUM(id - 6), AVG(id - 6), MIN(id - 6), MAX(id - 6)
+FROM orders WHERE quantity = 10 OR quantity = 15 GROUP BY quantity;
+----
+10 2 -1 -0.5 -2 1
+15 1 -4 -4 -4 -4
+
+# project a subset of the grouping keys
+query II rowsort
+SELECT quantity, SUM(id) FROM orders WHERE quantity = 10 GROUP BY quantity, id;
+----
+10 4
+10 7

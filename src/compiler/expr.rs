@@ -76,11 +76,28 @@ fn word_type(ty: DataType) -> Result<WordType> {
     })
 }
 
-pub(super) fn lower(
+pub(super) fn condition(
+    compiler: &Compiler<'_>,
+    predicates: &[&Expr],
+    kernel: &mut KernelBuilder,
+) -> Result<String> {
+    Ok(predicates
+        .iter()
+        .map(|p| lower(p, compiler, kernel))
+        .collect::<Result<Vec<_>>>()?
+        .join(" && "))
+}
+
+pub(super) fn lower_word(
     expr: &Expr,
     compiler: &Compiler<'_>,
     kernel: &mut KernelBuilder,
 ) -> Result<String> {
+    let value = lower(expr, compiler, kernel)?;
+    encode_word(&value, expr.data_type())
+}
+
+fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Result<String> {
     let word = match expr {
         Expr::Column { id, .. } => {
             if let Some(definition) = compiler.definitions.get(id) {
@@ -131,7 +148,7 @@ pub(super) fn lower(
     })
 }
 
-pub(super) fn encode_word(value: &str, ty: DataType) -> Result<String> {
+fn encode_word(value: &str, ty: DataType) -> Result<String> {
     Ok(match word_type(ty)? {
         WordType::Boolean => format!("select(0u, 1u, {value})"),
         WordType::Signed => format!("bitcast<u32>({value})"),

@@ -64,10 +64,17 @@ pub enum OutputLayout {
         row_count: RowCount,
     },
     Aggregate {
+        keys: Vec<AggregateKey>,
         states: Vec<AggregateState>,
         outputs: Vec<AggregateOutput>,
         row_count: RowCount,
     },
+}
+
+#[derive(Debug)]
+pub struct AggregateKey {
+    pub id: ColumnId,
+    pub column: OutputColumn,
 }
 
 #[derive(Debug)]
@@ -145,13 +152,15 @@ impl OutputLayout {
 
     /// enumerate storage independently of the number of user-visible results
     pub(crate) fn layouts(&self) -> impl Iterator<Item = BufferLayout> {
-        let (columns, states): (&[OutputColumn], &[AggregateState]) = match self {
-            Self::Projection { columns, .. } => (columns, &[]),
-            Self::Aggregate { states, .. } => (&[], states),
-        };
+        let (columns, states, keys): (&[OutputColumn], &[AggregateState], &[AggregateKey]) =
+            match self {
+                Self::Projection { columns, .. } => (columns, &[], &[]),
+                Self::Aggregate { states, keys, .. } => (&[], states, keys),
+            };
         columns
             .iter()
             .map(|c| c.value.layout)
+            .chain(keys.iter().map(|key| key.column.value.layout))
             .chain(states.iter().map(|s| s.layout))
     }
 
@@ -199,7 +208,7 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
 pub(super) struct Compiler<'a> {
     existing: HashMap<&'a RawBuffer, BufferId>,
     pub(super) limits: GpuLimits,
-    columns: HashMap<ColumnId, MaterializedColumn>,
+    columns: HashMap<ColumnId, OutputColumn>,
     pub(super) definitions: &'a BTreeMap<ColumnId, &'a Expr>,
     resources: Vec<Resource>,
     pub(super) dispatches: Vec<Dispatch>,
@@ -214,7 +223,13 @@ impl<'a> Compiler<'a> {
         self.columns.reserve(columns.len());
         for input in columns {
             let value = self.register(input.column)?;
-            self.columns.insert(input.output.id, value);
+            self.columns.insert(
+                input.output.id,
+                OutputColumn {
+                    field: input.output.field_ref.clone(),
+                    value,
+                },
+            );
         }
 
         match &pipeline.output {
@@ -231,6 +246,10 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn column(&self, id: ColumnId) -> Result<&MaterializedColumn> {
+        Ok(&self.input_column(id)?.value)
+    }
+
+    pub(super) fn input_column(&self, id: ColumnId) -> Result<&OutputColumn> {
         self.columns.get(&id).context("unknown column")
     }
 

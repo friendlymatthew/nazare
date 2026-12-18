@@ -81,7 +81,7 @@ pub enum ProjectionSource {
 #[derive(Debug)]
 pub struct AggregatePlan<'a> {
     pub schedule: super::AggregateSchedule<'a>,
-    pub accumulators: Vec<Accumulator>,
+    pub accumulators: AccumulatorSet,
     pub outputs: Vec<PhysicalAggregateOutput<'a>>,
 }
 
@@ -92,6 +92,38 @@ pub struct ExprId(pub usize);
 /// identifies a computation independently of its eventual buffer offset
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccumulatorId(pub usize);
+
+/// unique states in accumulator id order with the contributing row count first
+#[derive(Debug)]
+pub struct AccumulatorSet {
+    states: Vec<Accumulator>,
+}
+
+impl AccumulatorSet {
+    pub(super) fn new() -> Self {
+        Self {
+            states: vec![Accumulator::Count],
+        }
+    }
+
+    pub(super) fn register(&mut self, accumulator: Accumulator) -> AccumulatorId {
+        if let Some(index) = self.states.iter().position(|a| *a == accumulator) {
+            return AccumulatorId(index);
+        }
+
+        let id = AccumulatorId(self.states.len());
+        self.states.push(accumulator);
+        id
+    }
+
+    pub fn as_slice(&self) -> &[Accumulator] {
+        &self.states
+    }
+
+    pub(crate) fn words(&self) -> usize {
+        self.states.iter().map(|state| state.words()).sum()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accumulator {
@@ -137,4 +169,13 @@ pub enum Compaction {
     Stable,
     GlobalAtomic,
     WorkgroupAtomic,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupStrategy {
+    #[default]
+    Auto,
+    Dense,
+    Hash,
+    Sort,
 }

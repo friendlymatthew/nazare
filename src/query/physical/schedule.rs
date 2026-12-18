@@ -37,8 +37,75 @@ pub enum AggregateSchedule<'a> {
     },
     Grouped {
         input: AggregateInput<'a>,
-        key: ColumnId,
+        keys: &'a [ColumnId],
+        execution: GroupExecution,
     },
+}
+
+#[derive(Debug)]
+pub enum GroupExecution {
+    Empty,
+    Buckets(GroupSchedule),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DenseKey {
+    pub base: i64,
+    pub radix: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GroupMethod {
+    Dense(Vec<DenseKey>),
+    Hash,
+    Sort(SortSchedule),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RadixDigit {
+    pub key: ColumnId,
+    pub base: u32,
+    pub bit: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SortSchedule {
+    // least significant digit first, skip radix passes for ordered inputs
+    pub digits: Vec<RadixDigit>,
+    pub scans: Vec<Grid>,
+}
+
+#[derive(Debug)]
+pub struct GroupSchedule {
+    pub method: GroupMethod,
+    pub aggregate: Grid,
+    pub compact: Grid,
+    pub output: GroupOutput,
+    pub projected: Vec<ColumnId>,
+}
+
+impl GroupMethod {
+    // sparse buckets identify the key tuple by a representative input row
+    pub fn header_words(&self) -> usize {
+        usize::from(!matches!(self, Self::Dense(_)))
+    }
+}
+
+impl GroupSchedule {
+    pub fn buckets(&self) -> usize {
+        self.compact.rows
+    }
+
+    pub fn output_capacity(&self) -> usize {
+        self.aggregate.rows.min(self.buckets())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupOutput {
+    Keys,
+    States,
+    KeysAndStates,
 }
 
 impl<'a> AggregateSchedule<'a> {

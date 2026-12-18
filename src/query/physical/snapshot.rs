@@ -5,7 +5,8 @@ use super::plan::{
     ReductionOp,
 };
 use super::schedule::{
-    AggregateSchedule, Grid, Placement, ProjectionOp, ProjectionRows, ProjectionSchedule,
+    AggregateSchedule, Grid, GroupExecution, Placement, ProjectionOp, ProjectionRows,
+    ProjectionSchedule,
 };
 use crate::{
     ScalarValue,
@@ -60,8 +61,13 @@ impl Display for PhysicalPlan<'_> {
                     }
                 }
                 Output::Aggregate(plan) => {
-                    if let AggregateSchedule::Grouped { key, .. } = &plan.schedule {
-                        writeln!(f, "  GroupedAggregate key=#{}", key.0)?;
+                    if let AggregateSchedule::Grouped { keys, .. } = &plan.schedule {
+                        let labels = keys
+                            .iter()
+                            .map(|k| format!("#{}", k.0))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        writeln!(f, "  GroupedAggregate key={labels}")?;
                     } else {
                         writeln!(f, "  GlobalAggregate")?;
                     }
@@ -76,9 +82,45 @@ impl Display for PhysicalPlan<'_> {
                             }
                             writeln!(f)?;
                         }
-                        AggregateSchedule::Grouped { .. } => {
-                            writeln!(f, "    Execution unsupported")?
-                        }
+                        AggregateSchedule::Grouped {
+                            input, execution, ..
+                        } => match execution {
+                            GroupExecution::Empty => writeln!(f, "    Empty groups=0")?,
+                            GroupExecution::Buckets(groups) => {
+                                use super::GroupMethod;
+                                match &groups.method {
+                                    GroupMethod::Dense(dims) if dims.len() == 1 => {
+                                        write!(f, "    Dense base={}", dims[0].base)?
+                                    }
+                                    GroupMethod::Dense(dims) => {
+                                        write!(f, "    Dense dimensions={dims:?}")?
+                                    }
+                                    GroupMethod::Hash => write!(f, "    Hash")?,
+                                    GroupMethod::Sort(sort) => write!(
+                                        f,
+                                        "    Sort radix_passes={} scan_levels={}",
+                                        sort.digits.len(),
+                                        sort.scans.len()
+                                    )?,
+                                }
+                                writeln!(
+                                    f,
+                                    " buckets={} capacity={}",
+                                    groups.buckets(),
+                                    groups.output_capacity()
+                                )?;
+                                stage(
+                                    f,
+                                    groups.aggregate,
+                                    format_args!("{}AggregateRows", filter(&input.predicates)),
+                                )?;
+                                stage(
+                                    f,
+                                    groups.compact,
+                                    format_args!("CompactBuckets {:?}", groups.output),
+                                )?;
+                            }
+                        },
                         AggregateSchedule::Reduce {
                             input,
                             rows,
@@ -96,7 +138,7 @@ impl Display for PhysicalPlan<'_> {
                     }
                     expressions(f, &plan.schedule.input().expressions)?;
                     writeln!(f, "    Accumulators")?;
-                    for (id, accumulator) in plan.accumulators.iter().enumerate() {
+                    for (id, accumulator) in plan.accumulators.as_slice().iter().enumerate() {
                         write!(f, "      @{id} = ")?;
                         match accumulator {
                             Accumulator::Count => writeln!(f, "COUNT(*)")?,

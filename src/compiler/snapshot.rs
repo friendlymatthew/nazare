@@ -65,8 +65,19 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
             }
         }
         OutputLayout::Aggregate {
-            states, outputs, ..
+            keys,
+            states,
+            outputs,
+            ..
         } => {
+            for key in keys {
+                writeln!(
+                    summary,
+                    "key {:?} {:?}: {:?}",
+                    key.id, key.column.field.data_type, key.column.value.layout
+                )
+                .unwrap();
+            }
             for (id, state) in states.iter().enumerate() {
                 writeln!(summary, "@{id} {:?}: {:?}", state.data_type, state.layout).unwrap();
             }

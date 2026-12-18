@@ -29,7 +29,7 @@ impl PhysicalPlan<'_> {
             );
         }
         match &pipeline.output {
-            Output::Aggregate(plan) => plan.validate(*row_count),
+            Output::Aggregate(plan) => plan.validate(*row_count, &sources),
             Output::Materialize(plan) => plan.validate(*row_count, &sources),
         }
     }
@@ -47,13 +47,14 @@ impl Grid {
 }
 
 impl AggregatePlan<'_> {
-    fn validate(&self, row_count: usize) -> Result<()> {
+    fn validate(&self, row_count: usize, sources: &HashMap<ColumnId, &Column>) -> Result<()> {
         let input = self.schedule.input();
+        let states = self.accumulators.as_slice();
         ensure!(
-            matches!(self.accumulators.first(), Some(Accumulator::Count)),
+            matches!(states.first(), Some(Accumulator::Count)),
             "missing row count state"
         );
-        for state in &self.accumulators[1..] {
+        for state in &states[1..] {
             let Accumulator::Reduce(_, id) = state else {
                 bail!("duplicate row count state")
             };
@@ -65,19 +66,19 @@ impl AggregatePlan<'_> {
         for output in &self.outputs {
             match output.value {
                 FinalizeExpr::State(id) => {
-                    ensure!(id.0 < self.accumulators.len(), "unknown accumulator")
+                    ensure!(id.0 < states.len(), "unknown accumulator")
                 }
                 FinalizeExpr::Average { sum, count } => {
                     ensure!(
                         matches!(
-                            self.accumulators.get(sum.0),
+                            states.get(sum.0),
                             Some(Accumulator::Reduce(ReductionOp::Sum, _))
-                        ) && self.accumulators.get(count.0) == Some(&Accumulator::Count),
+                        ) && states.get(count.0) == Some(&Accumulator::Count),
                         "average requires sum and count states"
                     );
                 }
                 FinalizeExpr::Key(id) => ensure!(
-                    matches!(self.schedule, AggregateSchedule::Grouped { key, .. } if key == id),
+                    matches!(self.schedule, AggregateSchedule::Grouped { keys, .. } if keys.contains(&id)),
                     "invalid grouping key"
                 ),
             }
@@ -86,11 +87,11 @@ impl AggregatePlan<'_> {
         match &self.schedule {
             AggregateSchedule::Metadata { values, .. } => {
                 ensure!(
-                    row_count == 0 || (input.predicates.is_empty() && self.accumulators.len() == 1),
+                    row_count == 0 || (input.predicates.is_empty() && states.len() == 1),
                     "aggregate requires a reduction"
                 );
                 ensure!(
-                    values.len() == self.accumulators.len()
+                    values.len() == states.len()
                         && values[0] == Some(row_count as u64)
                         && values[1..].iter().all(Option::is_none),
                     "invalid aggregate constants"
@@ -109,7 +110,50 @@ impl AggregatePlan<'_> {
                 }
                 ensure!(remaining == 1, "reduction must produce exactly one state");
             }
-            AggregateSchedule::Grouped { .. } => {}
+            AggregateSchedule::Grouped {
+                keys, execution, ..
+            } => {
+                use super::group::{check_key, projection, schedule_method};
+                ensure!(
+                    !keys.is_empty() && keys.iter().collect::<BTreeSet<_>>().len() == keys.len(),
+                    "invalid grouping keys"
+                );
+                let mut columns = Vec::new();
+                for id in *keys {
+                    let column = *sources.get(id).context("unknown grouping key")?;
+                    check_key(column)?;
+                    columns.push(column);
+                }
+                match execution {
+                    GroupExecution::Empty => {
+                        ensure!(row_count == 0, "nonempty input requires group aggregation")
+                    }
+                    GroupExecution::Buckets(plan) => {
+                        plan.aggregate.validate(row_count)?;
+                        let strategy = match plan.method {
+                            GroupMethod::Dense(_) => GroupStrategy::Dense,
+                            GroupMethod::Hash => GroupStrategy::Hash,
+                            GroupMethod::Sort(_) => {
+                                ensure!(
+                                    plan.aggregate.lanes.is_power_of_two()
+                                        && plan.aggregate.lanes > 1,
+                                    "invalid scan width"
+                                );
+                                GroupStrategy::Sort
+                            }
+                        };
+                        let (method, buckets) =
+                            schedule_method(strategy, keys, &columns, plan.aggregate)?;
+                        ensure!(plan.method == method, "invalid grouping method");
+                        plan.compact.validate(buckets)?;
+                        let (output, projected) = projection(keys, &self.outputs)?;
+                        ensure!(
+                            plan.output == output && plan.projected == projected,
+                            "invalid group output"
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }

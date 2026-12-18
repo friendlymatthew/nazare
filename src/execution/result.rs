@@ -1,9 +1,13 @@
 use crate::{
     DataType, IntegerType, ScalarValue,
     compiler::{
-        AggregateOutput, AggregateState, BufferId, BufferLayout, OutputColumn, OutputLayout,
+        AggregateKey, AggregateOutput, AggregateState, BufferId, BufferLayout, OutputColumn,
+        OutputLayout,
     },
-    query::physical::{AccumulatorId, FinalizeExpr},
+    query::{
+        logical::ColumnId,
+        physical::{AccumulatorId, FinalizeExpr},
+    },
     storage::{Dictionary, FieldRef},
 };
 use anyhow::{Context, Result, bail};
@@ -58,9 +62,26 @@ pub(super) fn decode_rows<'a>(
     match layout {
         OutputLayout::Projection { columns, .. } => decode_projection(columns, count, words),
         OutputLayout::Aggregate {
-            states, outputs, ..
-        } => decode_aggregate(states, outputs, count, words),
+            keys,
+            states,
+            outputs,
+            ..
+        } => decode_aggregate(keys, states, outputs, count, words),
     }
+}
+
+fn decode_column<'a>(
+    column: &OutputColumn,
+    row: usize,
+    words: &impl Fn(BufferId) -> &'a [u32],
+) -> Result<ScalarValue> {
+    decode_value(
+        column.value.layout,
+        column.field.data_type,
+        column.value.dictionary.as_deref(),
+        row,
+        words,
+    )
 }
 
 fn decode_projection<'a>(
@@ -74,15 +95,7 @@ fn decode_projection<'a>(
     for row in 0..count {
         let values = columns
             .iter()
-            .map(|column| {
-                decode_value(
-                    column.value.layout,
-                    column.field.data_type,
-                    column.value.dictionary.as_deref(),
-                    row,
-                    &words,
-                )
-            })
+            .map(|column| decode_column(column, row, &words))
             .collect::<Result<_>>()?;
         rows.push(values);
     }
@@ -91,6 +104,7 @@ fn decode_projection<'a>(
 }
 
 fn decode_aggregate<'a>(
+    keys: &[AggregateKey],
     states: &[AggregateState],
     outputs: &[AggregateOutput],
     count: usize,
@@ -98,6 +112,7 @@ fn decode_aggregate<'a>(
 ) -> Result<QueryResult> {
     let fields = outputs.iter().map(|output| output.field.clone()).collect();
     let mut rows = Vec::with_capacity(count);
+    let mut decoded_keys = Vec::with_capacity(keys.len());
     let mut decoded = Vec::with_capacity(states.len());
 
     for row in 0..count {
@@ -112,7 +127,14 @@ fn decode_aggregate<'a>(
             )?);
         }
 
-        let finalizer = Finalizer { states: &decoded };
+        decoded_keys.clear();
+        for key in keys {
+            decoded_keys.push((key.id, decode_column(&key.column, row, &words)?));
+        }
+        let finalizer = Finalizer {
+            keys: &decoded_keys,
+            states: &decoded,
+        };
         rows.push(
             outputs
                 .iter()
@@ -125,6 +147,7 @@ fn decode_aggregate<'a>(
 }
 
 struct Finalizer<'a> {
+    keys: &'a [(ColumnId, ScalarValue)],
     states: &'a [ScalarValue],
 }
 
@@ -137,7 +160,12 @@ impl Finalizer<'_> {
         match expr {
             FinalizeExpr::State(id) => Ok(self.state(id)?.clone()),
             FinalizeExpr::Average { sum, count } => self.average(sum, count),
-            FinalizeExpr::Key(_) => bail!("grouped output is not supported yet"),
+            FinalizeExpr::Key(id) => self
+                .keys
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, value)| value.clone())
+                .context("missing group key"),
         }
     }
 
@@ -282,6 +310,7 @@ mod tests {
             value,
         };
         let layout = OutputLayout::Aggregate {
+            keys: Vec::new(),
             states: vec![state(IntegerType::U64, 0), state(IntegerType::I64, 1)],
             outputs: vec![
                 output("mean", DataType::Float64, average),

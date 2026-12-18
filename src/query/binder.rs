@@ -56,13 +56,7 @@ impl<'a> Binder<'a> {
     fn try_bind_select(&mut self, select: &ast::Select) -> Result<LogicalPlan> {
         ensure!(select.distinct.is_none(), "distinct is not supported");
         let group = match &select.group_by {
-            ast::GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => {
-                match keys.as_slice() {
-                    [] => None,
-                    [ast::Expr::Identifier(key)] => Some(key),
-                    _ => bail!("only a single group by column is supported"),
-                }
-            }
+            ast::GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => keys,
             _ => bail!("unsupported group by clause"),
         };
 
@@ -93,7 +87,7 @@ impl<'a> Binder<'a> {
             plan = self.try_bind_filter(plan, predicate)?;
         }
 
-        if group.is_some()
+        if !group.is_empty()
             || select
                 .projection
                 .iter()
@@ -108,13 +102,19 @@ impl<'a> Binder<'a> {
     fn try_bind_aggregate(
         &mut self,
         input: LogicalPlan,
-        group: Option<&ast::Ident>,
+        group: &[ast::Expr],
         items: &[ast::SelectItem],
     ) -> Result<LogicalPlan> {
-        let keys = match group {
-            Some(key) => vec![resolve_column(&input, &key.value)?.id],
-            None => Vec::new(),
-        };
+        let mut keys = Vec::new();
+        for expression in group {
+            let ast::Expr::Identifier(key) = expression else {
+                bail!("expected a group by column")
+            };
+            let id = resolve_column(&input, &key.value)?.id;
+            if !keys.contains(&id) {
+                keys.push(id);
+            }
+        }
 
         let mut outputs = Vec::with_capacity(items.len());
 
@@ -669,7 +669,6 @@ mod tests {
 
         for sql in [
             "select distinct x from t",
-            "select x from t group by x, y",
             "select x from t having true",
             "select x from t order by x",
             "select x from t limit 1",

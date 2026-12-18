@@ -1,38 +1,47 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
-use super::{plan::*, schedule::*};
+use super::{group::GroupPlanner, plan::*, schedule::*};
 use crate::{
     gpu::{GpuLimits, RawBuffer},
     query::{expr::Expr, logical::ColumnId},
-    storage::ColumnBuffers,
+    storage::{Column, ColumnBuffers},
 };
 
-const BLOCK: usize = 256;
+pub(super) const BLOCK: usize = 256;
 pub(crate) const REDUCE_BLOCK: usize = 128;
 
 pub(super) struct AggregateScheduler<'ctx> {
+    strategy: GroupStrategy,
     context: SchedulingContext<'ctx>,
 }
 
 impl<'ctx> AggregateScheduler<'ctx> {
-    pub(super) fn new(context: SchedulingContext<'ctx>) -> Self {
-        Self { context }
+    pub(super) fn new(strategy: GroupStrategy, context: SchedulingContext<'ctx>) -> Self {
+        Self { context, strategy }
     }
 
     pub(super) fn plan<'a>(
         self,
-        key: Option<ColumnId>,
+        keys: &'a [ColumnId],
         input: AggregateInput<'a>,
-        states: &[Accumulator],
+        states: &AccumulatorSet,
+        outputs: &[PhysicalAggregateOutput<'_>],
     ) -> Result<AggregateSchedule<'a>> {
         let rows = self.context.rows;
-        if let Some(key) = key {
-            return Ok(AggregateSchedule::Grouped { input, key });
+        if !keys.is_empty() {
+            let execution = GroupPlanner::new(self.context, keys, &input, states, outputs)?
+                .plan(self.strategy)?;
+            return Ok(AggregateSchedule::Grouped {
+                input,
+                keys,
+                execution,
+            });
         }
-        if rows == 0 || (input.predicates.is_empty() && states == [Accumulator::Count]) {
+        if rows == 0 || (input.predicates.is_empty() && states.as_slice() == [Accumulator::Count]) {
             let values = states
+                .as_slice()
                 .iter()
                 .map(|state| match state {
                     Accumulator::Count => Some(rows as u64),
@@ -46,10 +55,7 @@ impl<'ctx> AggregateScheduler<'ctx> {
             rows,
             lanes: REDUCE_BLOCK,
         };
-        let mut reads = HashSet::new();
-        for expr in input.predicates.iter().chain(&input.expressions) {
-            self.context.reads(expr, &mut reads);
-        }
+        let reads = self.context.aggregate_reads(&input);
         let limits = self.context.limits;
         // rows bind their inputs, partials bind the previous pass, both write state and read params
         let bindings = reads.len().max(usize::from(rows.blocks() > 1)) + 2;
@@ -57,7 +63,7 @@ impl<'ctx> AggregateScheduler<'ctx> {
             bindings <= limits.max_storage_bindings,
             "insufficient storage bindings for reduction"
         );
-        let width: usize = states.iter().map(|state| state.words()).sum();
+        let width = states.words();
         ensure!(
             (rows.lanes * width + 1) * 4 <= limits.max_workgroup_storage_bytes,
             "too many aggregate values for workgroup memory"
@@ -92,11 +98,16 @@ impl<'a> Inputs<'a> {
     }
 }
 
+struct Source<'a> {
+    column: &'a Column,
+    buffers: ColumnBuffers<usize>,
+}
+
 pub(super) struct SchedulingContext<'a> {
-    rows: usize,
-    sources: HashMap<ColumnId, ColumnBuffers<usize>>,
+    pub(super) rows: usize,
+    sources: HashMap<ColumnId, Source<'a>>,
     definitions: &'a BTreeMap<ColumnId, &'a Expr>,
-    limits: GpuLimits,
+    pub(super) limits: GpuLimits,
 }
 
 impl<'a> SchedulingContext<'a> {
@@ -111,8 +122,14 @@ impl<'a> SchedulingContext<'a> {
         let mut inputs = Inputs::default();
         let mut sources = HashMap::new();
         for column in columns {
-            let source = column.column.buffers(|buffer| inputs.register(buffer))?;
-            sources.insert(column.output.id, source);
+            let buffers = column.column.buffers(|buffer| inputs.register(buffer))?;
+            sources.insert(
+                column.output.id,
+                Source {
+                    column: column.column,
+                    buffers,
+                },
+            );
         }
         ensure!(inputs.0.keys().all(|b| b.byte_len().max(1).next_multiple_of(4) <= limits.max_storage_buffer_bytes), "input exceeds storage buffer limit");
         Ok(Self {
@@ -127,13 +144,29 @@ impl<'a> SchedulingContext<'a> {
         expr.visit_columns(&mut |id| {
             if let Some(definition) = self.definitions.get(&id) {
                 self.reads(definition, inputs);
-            } else if let ColumnBuffers::Words(buffer, _) = self.sources[&id] {
+            } else if let ColumnBuffers::Words(buffer, _) = self.sources[&id].buffers {
                 inputs.insert(buffer);
             }
         });
     }
 
-    fn check_words(&self, words: usize) -> Result<()> {
+    pub(super) fn aggregate_reads(&self, input: &AggregateInput<'_>) -> HashSet<usize> {
+        let mut reads = HashSet::new();
+        for expr in input.predicates.iter().chain(&input.expressions) {
+            self.reads(expr, &mut reads);
+        }
+        reads
+    }
+
+    pub(super) fn group_key(&self, key: ColumnId) -> Result<(&'a Column, usize)> {
+        let source = self.sources.get(&key).context("unknown grouping key")?;
+        let ColumnBuffers::Words(buffer, _) = source.buffers else {
+            anyhow::bail!("grouping requires a stored fixed-width or packed key")
+        };
+        Ok((source.column, buffer))
+    }
+
+    pub(super) fn check_words(&self, words: usize) -> Result<()> {
         ensure!(
             words as u64 <= self.limits.max_storage_buffer_bytes / 4,
             "planned buffer exceeds storage buffer limit"
@@ -188,7 +221,7 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
                     computed.push((id, inputs));
                 }
                 ProjectionWrite::Copy(column) => {
-                    let source = self.context.sources[&column];
+                    let source = self.context.sources[&column].buffers;
                     let first = *seen.entry(source).or_insert(id);
                     if first != id {
                         self.schedule.aliases.insert(id, first);

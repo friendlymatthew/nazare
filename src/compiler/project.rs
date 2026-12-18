@@ -174,8 +174,7 @@ fn emit(
     match *write {
         Write::Alias | Write::Text(_) => anyhow::bail!("expected word write"),
         Write::Compute { expression, dst } => {
-            let value = expr::lower(expression, compiler, kernel)?;
-            let word = expr::encode_word(&value, expression.data_type())?;
+            let word = expr::lower_word(expression, compiler, kernel)?;
             let out = kernel.bind(dst, Access::ReadWrite)?;
             kernel.emit(format_args!("{out}[{index}] = {word};"));
         }
@@ -230,7 +229,7 @@ pub(super) fn compile<'a>(
                 selection,
                 ref predicates,
             } => {
-                let predicate = condition(compiler, predicates, &mut kernel)?;
+                let predicate = expr::condition(compiler, predicates, &mut kernel)?;
                 compact::select(
                     kernel,
                     &predicate,
@@ -264,7 +263,7 @@ pub(super) fn compile<'a>(
                         local,
                         predicates,
                     } => {
-                        let predicate = condition(compiler, predicates, &mut kernel)?;
+                        let predicate = expr::condition(compiler, predicates, &mut kernel)?;
                         compact::reserve(&mut kernel, buffer(*count), &predicate, *local)?;
                         "dst"
                     }
@@ -318,16 +317,4 @@ pub(super) fn compile<'a>(
         columns: projection.columns,
         row_count,
     })
-}
-
-fn condition(
-    compiler: &Compiler<'_>,
-    predicates: &[&Expr],
-    kernel: &mut KernelBuilder,
-) -> Result<String> {
-    Ok(predicates
-        .iter()
-        .map(|p| expr::lower(p, compiler, kernel))
-        .collect::<Result<Vec<_>>>()?
-        .join(" && "))
 }

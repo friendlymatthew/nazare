@@ -17,6 +17,7 @@ pub(super) struct KernelBuilder {
     bindings: Vec<(BufferId, Access)>,
     parameters: Vec<u32>,
     body: String,
+    pub source_row: &'static str,
 }
 
 impl KernelBuilder {
@@ -32,6 +33,7 @@ impl KernelBuilder {
             bindings: Vec::new(),
             parameters: vec![0],
             body: String::new(),
+            source_row: "row",
         })
     }
 
@@ -55,15 +57,19 @@ impl KernelBuilder {
     }
 
     pub fn load(&mut self, id: BufferId, width: u32) -> Result<String> {
+        self.load_at(id, width, self.source_row)
+    }
+
+    pub fn load_at(&mut self, id: BufferId, width: u32, row: &str) -> Result<String> {
         let name = self.bind(id, Access::Read)?;
         if width == 32 {
-            return Ok(format!("{name}[row]"));
+            return Ok(format!("{name}[{row}]"));
         }
 
         let lanes = 32 / width;
         let mask = (1u32 << width) - 1;
         Ok(format!(
-            "(({name}[row / {lanes}u] >> ((row % {lanes}u) * {width}u)) & {mask}u)"
+            "(({name}[{row} / {lanes}u] >> (({row} % {lanes}u) * {width}u)) & {mask}u)"
         ))
     }
 

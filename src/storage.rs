@@ -127,10 +127,48 @@ impl ColumnStorage {
     }
 }
 
+/// inclusive bounds in stored integer units, or codes for dictionary columns
+/// i128 covers the full range of both signed and unsigned 64-bit inputs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnDomain {
+    pub min: i128,
+    pub max: i128,
+}
+
+impl ColumnDomain {
+    /// number of direct-address buckets, including gaps between observed keys
+    pub fn bucket_count(self) -> Option<usize> {
+        let span = self.max.checked_sub(self.min)?;
+        usize::try_from(span).ok()?.checked_add(1)
+    }
+
+    fn statistics<T: Copy + Ord + Into<i128>>(values: &[T]) -> (Option<Self>, bool) {
+        let Some((&first, rest)) = values.split_first() else {
+            return (None, true);
+        };
+        let (mut min, mut max) = (first, first);
+        let mut ordered = true;
+        for &value in rest {
+            ordered &= value >= max;
+            min = min.min(value);
+            max = max.max(value);
+        }
+        (
+            Some(Self {
+                min: min.into(),
+                max: max.into(),
+            }),
+            ordered,
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct Column {
     field: FieldRef,
     storage: ColumnStorage,
+    domain: Option<ColumnDomain>,
+    ordered: bool,
     row_count: usize,
 }
 
@@ -170,17 +208,48 @@ impl Column {
         Ok(Self {
             field: Arc::new(field),
             row_count: buffer.len(),
+            domain: None,
+            ordered: false,
             storage: ColumnStorage::FixedWidth(buffer.into_raw()),
         })
     }
 
     pub fn upload_fixed<T: Pod>(gpu: &GpuContext, field: Field, values: &[T]) -> Result<Self> {
-        Self::fixed_width(field, gpu.upload_buffer(values)?)
+        let mut column = Self::fixed_width(field, gpu.upload_buffer(values)?)?;
+        // fixed_width has verified the element type before we interpret the slice
+        (column.domain, column.ordered) = match column.field.data_type {
+            DataType::Integer {
+                kind: IntegerType::I32,
+                ..
+            }
+            | DataType::Date => ColumnDomain::statistics::<i32>(bytemuck::cast_slice(values)),
+            DataType::Integer {
+                kind: IntegerType::U32,
+                ..
+            }
+            | DataType::Boolean => ColumnDomain::statistics::<u32>(bytemuck::cast_slice(values)),
+            DataType::Integer {
+                kind: IntegerType::I64,
+                ..
+            }
+            | DataType::Timestamp => ColumnDomain::statistics::<i64>(bytemuck::cast_slice(values)),
+            DataType::Integer {
+                kind: IntegerType::U64,
+                ..
+            } => ColumnDomain::statistics::<u64>(bytemuck::cast_slice(values)),
+            DataType::Float64 | DataType::Utf8 => (None, false),
+        };
+        Ok(column)
+    }
+
+    pub(crate) fn ordered(&self) -> bool {
+        self.ordered
     }
 
     /// values are nonnegative integer units before applying the field scale
     pub fn upload_packed(gpu: &GpuContext, field: Field, values: &[u32]) -> Result<Self> {
-        let max = values.iter().copied().max().unwrap_or(0);
+        let (domain, ordered) = ColumnDomain::statistics(values);
+        let max = u32::try_from(domain.map_or(0, |d| d.max))?;
         match field.data_type {
             DataType::Boolean => ensure!(max <= 1, "invalid boolean value"),
             DataType::Date
@@ -195,6 +264,8 @@ impl Column {
         Ok(Self {
             field: Arc::new(field),
             row_count: values.len(),
+            domain,
+            ordered,
             storage: ColumnStorage::Packed(PackedBuffer::upload(gpu, values, max)?),
         })
     }
@@ -205,27 +276,31 @@ impl Column {
         codes: &[u32],
         dictionary: Arc<Dictionary>,
     ) -> Result<Self> {
-        let max = codes.iter().copied().max().unwrap_or(0);
-        ensure!(
-            codes.is_empty() || (max as usize) < dictionary.values.len(),
-            "dictionary code out of bounds"
-        );
-        Self::upload_validated_codes(gpu, name, codes, dictionary, max)
+        let (domain, ordered) = ColumnDomain::statistics(codes);
+        Self::upload_codes_with_domain(gpu, name, codes, dictionary, domain, ordered)
     }
 
-    fn upload_validated_codes(
+    fn upload_codes_with_domain(
         gpu: &GpuContext,
         name: impl Into<String>,
         codes: &[u32],
         dictionary: Arc<Dictionary>,
-        max: u32,
+        domain: Option<ColumnDomain>,
+        ordered: bool,
     ) -> Result<Self> {
+        let max = u32::try_from(domain.map_or(0, |d| d.max))?;
+        ensure!(
+            codes.is_empty() || (max as usize) < dictionary.values.len(),
+            "dictionary code out of bounds"
+        );
         Ok(Self {
             field: Arc::new(Field {
                 name: name.into(),
                 data_type: DataType::Utf8,
             }),
             row_count: codes.len(),
+            domain,
+            ordered,
             storage: ColumnStorage::Dictionary {
                 codes: PackedBuffer::upload(gpu, codes, max)?,
                 dictionary,
@@ -240,8 +315,22 @@ impl Column {
     ) -> Result<Self> {
         let (dictionary, codes) = Dictionary::encode(values)?;
         // first-seen labels receive consecutive codes starting at zero
-        let max = u32::try_from(dictionary.values.len().saturating_sub(1))?;
-        Self::upload_validated_codes(gpu, name, &codes, Arc::new(dictionary), max)
+        let domain = dictionary
+            .values
+            .len()
+            .checked_sub(1)
+            .map(|max| ColumnDomain {
+                min: 0,
+                max: max as i128,
+            });
+        Self::upload_codes_with_domain(
+            gpu,
+            name,
+            &codes,
+            Arc::new(dictionary),
+            domain,
+            codes.is_sorted(),
+        )
     }
 
     pub fn variable_width(field: Field, offsets: Buffer<u32>, values: Buffer<u8>) -> Result<Self> {
@@ -273,6 +362,8 @@ impl Column {
             field: Arc::new(field),
             row_count,
             storage: ColumnStorage::VariableWidth { offsets, values },
+            domain: None,
+            ordered: false,
         })
     }
 
@@ -294,6 +385,11 @@ impl Column {
 
     pub fn field(&self) -> &FieldRef {
         &self.field
+    }
+
+    /// exact bounds when known, with no gpu readback
+    pub fn domain(&self) -> Option<ColumnDomain> {
+        self.domain
     }
 
     pub fn storage(&self) -> &ColumnStorage {
@@ -412,6 +508,83 @@ mod tests {
             name: name.into(),
             data_type,
         }
+    }
+
+    #[test]
+    fn domain_bounds_use_integer_units_and_include_gaps() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let price = field("price", DataType::integer(IntegerType::I32, 2));
+        let column = Column::upload_fixed(&gpu, price, &[75i32, -125, 75, 250])?;
+        let domain = column.domain().unwrap();
+        assert_eq!(
+            domain,
+            ColumnDomain {
+                min: -125,
+                max: 250
+            }
+        );
+        assert_eq!(domain.bucket_count(), Some(376));
+
+        let key = field("key", DataType::integer(IntegerType::U32, 0));
+        let packed = Column::upload_packed(&gpu, key, &[17, 24, 19, 24])?;
+        assert_eq!(packed.domain(), Some(ColumnDomain { min: 17, max: 24 }));
+        assert_eq!(packed.domain().unwrap().bucket_count(), Some(8));
+        Ok(())
+    }
+
+    #[test]
+    fn domain_width_handles_extreme_values_without_wrapping() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let key = || field("key", DataType::integer(IntegerType::U64, 0));
+        let high = Column::upload_fixed(&gpu, key(), &[u64::MAX, u64::MAX - 2])?;
+        assert_eq!(high.domain().unwrap().max, i128::from(u64::MAX));
+        assert_eq!(high.domain().unwrap().bucket_count(), Some(3));
+
+        let full = Column::upload_fixed(&gpu, key(), &[u64::MAX, 0])?;
+        assert_eq!(full.domain().unwrap().bucket_count(), None);
+        let time = Column::upload_fixed(
+            &gpu,
+            field("time", DataType::Timestamp),
+            &[i64::MIN, i64::MAX],
+        )?;
+        assert_eq!(time.domain().unwrap().bucket_count(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_bounds_describe_the_codes_used_by_each_column() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let labels = Column::upload_dictionary(&gpu, "labels", &["c", "b", "c", "a"])?;
+        assert_eq!(labels.domain(), Some(ColumnDomain { min: 0, max: 2 }));
+        let ColumnStorage::Dictionary { dictionary, .. } = labels.storage() else {
+            unreachable!()
+        };
+        let subset = Column::upload_codes(&gpu, "subset", &[1, 1], dictionary.clone())?;
+        assert_eq!(subset.domain(), Some(ColumnDomain { min: 1, max: 1 }));
+        assert_eq!(subset.domain().unwrap().bucket_count(), Some(1));
+        let empty = Column::upload_codes(&gpu, "empty", &[], dictionary.clone())?;
+        assert_eq!(empty.domain(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_domain_bounds_are_distinct_from_zero() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let day = || field("day", DataType::Date);
+        let zero = Column::upload_packed(&gpu, day(), &[0])?;
+        assert_eq!(zero.domain(), Some(ColumnDomain { min: 0, max: 0 }));
+        let buffer = gpu.upload_buffer(&[1i32, 2])?;
+        for column in [
+            Column::fixed_width(day(), buffer)?,
+            Column::upload_fixed::<i32>(&gpu, day(), &[])?,
+            Column::upload_packed(&gpu, day(), &[])?,
+            Column::upload_dictionary(&gpu, "labels", &[])?,
+            Column::upload_utf8(&gpu, "text", &["x"])?,
+            Column::upload_fixed(&gpu, field("float", DataType::Float64), &[1.0f64])?,
+        ] {
+            assert_eq!(column.domain(), None);
+        }
+        Ok(())
     }
 
     #[test]

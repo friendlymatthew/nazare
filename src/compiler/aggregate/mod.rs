@@ -1,4 +1,7 @@
-use std::fmt::Write;
+mod group;
+#[cfg(test)]
+mod grouped_tests;
+mod sort;
 
 use anyhow::{Context, Result, ensure};
 
@@ -12,6 +15,7 @@ use crate::{
     DataType, IntegerType,
     query::{
         expr::Expr,
+        logical::ColumnId,
         physical::{
             Accumulator, AggregateInput, AggregatePlan, AggregateSchedule, ExprId, Grid,
             ReductionOp,
@@ -35,13 +39,13 @@ struct Reduction {
 
 impl AccumulatorLayout {
     fn new(plan: &AggregatePlan<'_>) -> Result<Self> {
-        let mut width = 1;
-        let mut states = Vec::with_capacity(plan.accumulators.len());
+        let mut offset = 0;
+        let mut states = Vec::with_capacity(plan.accumulators.as_slice().len());
         let mut reductions = Vec::new();
 
-        for &accumulator in &plan.accumulators {
+        for &accumulator in plan.accumulators.as_slice() {
             match accumulator {
-                Accumulator::Count => states.push((DataType::integer(IntegerType::U64, 0), 0)),
+                Accumulator::Count => states.push((DataType::integer(IntegerType::U64, 0), offset)),
                 Accumulator::Reduce(op, argument) => {
                     let expr = plan
                         .schedule
@@ -56,23 +60,41 @@ impl AccumulatorLayout {
                             .context("invalid sum argument")?,
                         ReductionOp::Min | ReductionOp::Max => expr.data_type(),
                     };
-                    states.push((ty, width));
+                    states.push((ty, offset));
                     reductions.push(Reduction {
                         op,
                         argument,
                         signed: signed(expr),
-                        offset: width,
+                        offset,
                     });
-                    width += accumulator.words();
                 }
             }
+            offset += accumulator.words();
         }
 
         Ok(Self {
-            width,
+            width: offset,
             states,
             reductions,
         })
+    }
+
+    fn bytes(&self, records: usize) -> u64 {
+        records as u64 * self.width as u64 * 4
+    }
+
+    fn bind(&self, values: BufferId) -> Vec<AggregateState> {
+        self.states
+            .iter()
+            .map(|&(data_type, offset)| AggregateState {
+                data_type,
+                layout: BufferLayout::Aggregate {
+                    values,
+                    offset,
+                    stride: self.width,
+                },
+            })
+            .collect()
     }
 }
 
@@ -81,11 +103,11 @@ pub(super) fn compile(
     plan: &AggregatePlan<'_>,
 ) -> Result<OutputLayout> {
     let layout = AccumulatorLayout::new(plan)?;
-    let states = match &plan.schedule {
+    let (states, keys, row_count) = match &plan.schedule {
         AggregateSchedule::Metadata { input, values } => {
             expr::validate(compiler, &input.predicates)?;
             expr::validate(compiler, &input.expressions)?;
-            layout
+            let states = layout
                 .states
                 .iter()
                 .zip(values)
@@ -93,7 +115,8 @@ pub(super) fn compile(
                     data_type,
                     layout: BufferLayout::Constant(value),
                 })
-                .collect()
+                .collect();
+            (states, Vec::new(), RowCount::Known(1))
         }
         AggregateSchedule::Reduce {
             input,
@@ -104,21 +127,15 @@ pub(super) fn compile(
             for &grid in partials {
                 state = pass(compiler, grid, &layout, ReductionInput::Partials(state))?;
             }
-            layout
-                .states
-                .iter()
-                .map(|&(data_type, offset)| AggregateState {
-                    data_type,
-                    layout: BufferLayout::Aggregate {
-                        values: state,
-                        offset,
-                        stride: layout.width,
-                    },
-                })
-                .collect()
+            (layout.bind(state), Vec::new(), RowCount::Known(1))
         }
-        AggregateSchedule::Grouped { .. } => {
-            anyhow::bail!("grouped aggregation execution is not supported yet")
+        AggregateSchedule::Grouped {
+            input,
+            keys,
+            execution,
+        } => {
+            let result = group::compile(compiler, keys, input, execution, &layout)?;
+            (result.states, result.keys, result.row_count)
         }
     };
 
@@ -134,7 +151,8 @@ pub(super) fn compile(
     Ok(OutputLayout::Aggregate {
         states,
         outputs,
-        row_count: RowCount::Known(1),
+        keys,
+        row_count,
     })
 }
 
@@ -159,7 +177,7 @@ fn pass(
         "reduction requires a power-of-two workgroup size"
     );
     let blocks = grid.blocks();
-    let bytes = (blocks * width * 4) as u64;
+    let bytes = layout.bytes(blocks);
     ensure!(
         bytes <= compiler.limits.max_storage_buffer_bytes,
         "aggregate partials exceed storage buffer limit"
@@ -192,6 +210,31 @@ fn pass(
     Ok(output)
 }
 
+fn load_key(
+    compiler: &Compiler<'_>,
+    kernel: &mut KernelBuilder,
+    id: ColumnId,
+    row: &str,
+) -> Result<String> {
+    let BufferLayout::Words { values, bits } = compiler.column(id)?.layout else {
+        anyhow::bail!("expected a word-encoded group key")
+    };
+    kernel.load_at(values, bits, row)
+}
+
+fn emit_expressions(
+    compiler: &Compiler<'_>,
+    kernel: &mut KernelBuilder,
+    input: &AggregateInput<'_>,
+) -> Result<()> {
+    for (id, arg) in input.expressions.iter().enumerate() {
+        let word = expr::lower_word(arg, compiler, kernel)?;
+        kernel.emit(format_args!("let expr{id} = {word};"));
+    }
+
+    Ok(())
+}
+
 fn load_rows(
     compiler: &Compiler<'_>,
     kernel: &mut KernelBuilder,
@@ -199,14 +242,9 @@ fn load_rows(
     layout: &AccumulatorLayout,
 ) -> Result<()> {
     let mut condition = String::from("row < params[0]");
-
-    for predicate in &input.predicates {
-        write!(
-            condition,
-            " && ({})",
-            expr::lower(predicate, compiler, kernel)?
-        )
-        .unwrap();
+    if !input.predicates.is_empty() {
+        let filter = expr::condition(compiler, &input.predicates, kernel)?;
+        condition.push_str(&format!(" && ({filter})"));
     }
 
     kernel.emit(format_args!(
@@ -215,11 +253,7 @@ fn load_rows(
             state[lane][0] = 1u;"
     ));
 
-    for (id, arg) in input.expressions.iter().enumerate() {
-        let value = expr::lower(arg, compiler, kernel)?;
-        let word = expr::encode_word(&value, arg.data_type())?;
-        kernel.emit(format_args!("let expr{id} = {word};"));
-    }
+    emit_expressions(compiler, kernel, input)?;
 
     for reduction in &layout.reductions {
         let offset = reduction.offset;
@@ -527,6 +561,154 @@ mod tests {
             assert_eq!(compiled.dispatches, baseline.dispatches);
             assert_eq!(compiled.resources, baseline.resources);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_count_compacts_only_occupied_buckets() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let sql = "select x, count(*) as n, count(*) as again from numbers where x <> 0 group by x";
+        let compiled = plan(&gpu, &[-2, 0, 1, 1], sql)?;
+        let (summary, wgsl) = snapshot::render(&compiled);
+        insta::assert_snapshot!(summary, @"
+        b0: input 16 bytes
+        b1: scratch 16 bytes Zeroed
+        b2: scratch 4 bytes Zeroed
+        b3: scratch 16 bytes Uninitialized
+        b4: scratch 16 bytes Uninitialized
+
+        dispatches: 2
+        0: shader 0 groups=1 bindings=[b0, b1] params=[4, 0, 4294967294]
+        1: shader 1 groups=1 bindings=[b1, b2, b3, b4] params=[4, 4294967294]
+
+        rows: Computed(BufferId(2))
+        key ColumnId(0) Integer { kind: I32, scale: 0 }: Words { values: BufferId(3), bits: 32 }
+        @0 Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(4), offset: 0, stride: 1 }
+        x Integer { kind: I32, scale: 0 }: Key(ColumnId(0))
+        n Integer { kind: U64, scale: 0 }: State(AccumulatorId(0))
+        again Integer { kind: U64, scale: 0 }: State(AccumulatorId(0))
+        ");
+        insta::assert_snapshot!(wgsl, @"
+        // shader 0
+        @group(0) @binding(0) var<storage, read> buf0: array<u32>;
+        @group(0) @binding(1) var<storage, read_write> buf1: array<atomic<u32>>;
+        @group(0) @binding(2) var<storage, read> params: array<u32>;
+
+        @compute @workgroup_size(256)
+        fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
+            let stride = groups.x * 256u;
+            var row = gid.x;
+            loop {
+                if row >= params[0] { break; }
+                if !((i32(buf0[row]) != i32(params[1]))) { continue; }
+        var slot = 0u;
+        slot = buf0[row] - params[2];
+        let start = slot * 1u;
+        atomicAdd(&buf1[start], 1u);
+
+                continuing {
+                    row += stride;
+                    break if row < stride;
+                }
+            }
+        }
+
+        // shader 1
+        @group(0) @binding(0) var<storage, read> buf0: array<u32>;
+        @group(0) @binding(1) var<storage, read_write> buf1: array<atomic<u32>>;
+        @group(0) @binding(2) var<storage, read_write> buf2: array<u32>;
+        @group(0) @binding(3) var<storage, read_write> buf3: array<u32>;
+        @group(0) @binding(4) var<storage, read> params: array<u32>;
+
+        @compute @workgroup_size(256)
+        fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
+            let stride = groups.x * 256u;
+            var row = gid.x;
+            loop {
+                if row >= params[0] { break; }
+                let bucket = row * 1u;
+                    let start = bucket + 0u;
+                    let count = buf0[start];
+                    if count == 0u { continue; }
+                    let dst = atomicAdd(&buf1[0], 1u);
+        buf2[dst] = row + params[1];
+        let record = dst * 1u;
+                        buf3[record] = count;
+
+                continuing {
+                    row += stride;
+                    break if row < stride;
+                }
+            }
+        }
+        ");
+
+        let empty = plan(&gpu, &[], sql)?;
+        assert!(empty.dispatches.is_empty());
+        assert_eq!(empty.output.row_count(), RowCount::Known(0));
+        snapshot::render(&plan(
+            &gpu,
+            &[1],
+            "select x, sum(x) from numbers group by x",
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn dense_count_resets_buckets_and_group_count_between_runs() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut input = vec![-300; 1025];
+        input.extend([0, 1, 1]);
+        let sql = "select x, count(*) from numbers where x <> 0 group by x";
+        let mut query = PreparedQuery::new(&gpu, plan(&gpu, &input, sql)?)?;
+
+        for _ in 0..2 {
+            let rows = query.execute()?.rows;
+            assert_eq!(rows.len(), 2);
+            assert!(rows.contains(&vec![
+                ScalarValue::from(-300i32),
+                ScalarValue::from(1025u64)
+            ]));
+            assert!(rows.contains(&vec![ScalarValue::from(1i32), ScalarValue::from(2u64)]));
+        }
+        for values in [&[][..], &[0, 0]] {
+            let compiled = plan(&gpu, values, sql)?;
+            assert!(
+                PreparedQuery::new(&gpu, compiled)?
+                    .execute()?
+                    .rows
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn dense_count_preserves_high_unsigned_keys() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let field = Field {
+            name: "x".into(),
+            data_type: DataType::integer(IntegerType::U32, 0),
+        };
+        let input = [u32::MAX, u32::MAX - 8, u32::MAX];
+        let column = Column::upload_fixed(&gpu, field, &input)?;
+        catalog.register("numbers", Table::new([column])?)?;
+
+        let mut query = crate::execution::prepare(
+            &gpu,
+            &catalog,
+            "select x, count(*) from numbers group by x",
+        )?;
+        let rows = query.execute()?.rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&vec![ScalarValue::from(u32::MAX), ScalarValue::from(2u64)]));
+        assert!(rows.contains(&vec![
+            ScalarValue::from(u32::MAX - 8),
+            ScalarValue::from(1u64)
+        ]));
         Ok(())
     }
 

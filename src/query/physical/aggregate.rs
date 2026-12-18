@@ -1,25 +1,26 @@
 use anyhow::{Result, ensure};
 
 use super::plan::{
-    Accumulator, AccumulatorId, AggregatePlan, FinalizeExpr, PhysicalAggregateOutput, ReductionOp,
+    Accumulator, AccumulatorId, AccumulatorSet, AggregatePlan, FinalizeExpr,
+    PhysicalAggregateOutput, ReductionOp,
 };
 use super::{AggregateInput, expr::ExprPlanner, scheduler::AggregateScheduler};
 use crate::query::logical::{AggregateFunction, AggregateOutput, AggregateValue};
 use crate::query::{expr::Expr, logical::ColumnId};
 
 pub(super) struct AggregatePlanner<'a> {
-    key: Option<ColumnId>,
+    keys: &'a [ColumnId],
     expressions: ExprPlanner<'a>,
-    accumulators: Vec<Accumulator>,
+    accumulators: AccumulatorSet,
 }
 
 impl<'a> AggregatePlanner<'a> {
-    pub(super) fn new(key: Option<ColumnId>) -> Self {
+    pub(super) fn new(keys: &'a [ColumnId]) -> Self {
         // every aggregate needs a row count to distinguish empty input from zero
         Self {
-            key,
+            keys,
             expressions: ExprPlanner::default(),
-            accumulators: vec![Accumulator::Count],
+            accumulators: AccumulatorSet::new(),
         }
     }
 
@@ -29,19 +30,20 @@ impl<'a> AggregatePlanner<'a> {
         scheduler: AggregateScheduler<'_>,
         predicates: Vec<&'a Expr>,
     ) -> Result<AggregatePlan<'a>> {
-        let outputs = outputs
+        let outputs: Vec<_> = outputs
             .iter()
             .map(|output| self.plan_output(output))
             .collect::<Result<_>>()?;
 
         Ok(AggregatePlan {
             schedule: scheduler.plan(
-                self.key,
+                self.keys,
                 AggregateInput {
                     predicates,
                     expressions: self.expressions.finish(),
                 },
                 &self.accumulators,
+                &outputs,
             )?,
             accumulators: self.accumulators,
             outputs,
@@ -51,7 +53,10 @@ impl<'a> AggregatePlanner<'a> {
     fn plan_output(&mut self, output: &'a AggregateOutput) -> Result<PhysicalAggregateOutput<'a>> {
         let value = match &output.value {
             AggregateValue::Key(id) => {
-                ensure!(self.key == Some(*id), "output column is not a grouping key");
+                ensure!(
+                    self.keys.contains(id),
+                    "output column is not a grouping key"
+                );
                 FinalizeExpr::Key(*id)
             }
             AggregateValue::Function(function) => self.plan_function(function),
@@ -78,21 +83,12 @@ impl<'a> AggregatePlanner<'a> {
     }
 
     fn count(&mut self) -> AccumulatorId {
-        self.register(Accumulator::Count)
+        self.accumulators.register(Accumulator::Count)
     }
 
     fn reduce(&mut self, op: ReductionOp, arg: &'a Expr) -> AccumulatorId {
         let argument = self.expressions.register(arg);
-        self.register(Accumulator::Reduce(op, argument))
-    }
-
-    fn register(&mut self, accumulator: Accumulator) -> AccumulatorId {
-        if let Some(index) = self.accumulators.iter().position(|a| *a == accumulator) {
-            return AccumulatorId(index);
-        }
-
-        let id = AccumulatorId(self.accumulators.len());
-        self.accumulators.push(accumulator);
-        id
+        self.accumulators
+            .register(Accumulator::Reduce(op, argument))
     }
 }
