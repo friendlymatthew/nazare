@@ -50,6 +50,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
 
         let predicates = std::mem::take(&mut self.rows.predicates);
         let scheduler = AggregateScheduler::new(grouping, self.rows.context(limits)?);
+
         Ok(AggregatePlan {
             schedule: scheduler.plan(
                 self.keys,
@@ -72,6 +73,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
                     self.keys.contains(id),
                     "output column is not a grouping key"
                 );
+
                 FinalizeExpr::Key(*id)
             }
             AggregateValue::Function(function) => {
@@ -102,12 +104,14 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
                     .sum_type()
                     .context("invalid average argument")?;
                 let sum = self.sum(arg, sum_type)?;
+
                 return Ok(FinalizeExpr::Average {
                     sum: self.accumulators.register(sum),
                     count: self.accumulators.register(Accumulator::Count),
                 });
             }
         };
+
         Ok(FinalizeExpr::State(self.accumulators.register(state)))
     }
 
@@ -120,6 +124,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
         let ExprRange::Wide(domain) = self.rows.range(arg)? else {
             return Ok(Accumulator::Sum(self.expressions.register(arg), data_type));
         };
+
         let Expr::Binary {
             left,
             op: BinaryOp::Multiply,
@@ -129,7 +134,9 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
         else {
             bail!("scaled arithmetic may overflow a 32-bit value")
         };
+
         check_sum_range(domain, data_type, self.rows.row_count()?)?;
+
         Ok(Accumulator::SumProduct {
             left: self.expressions.register(left),
             right: self.expressions.register(right),

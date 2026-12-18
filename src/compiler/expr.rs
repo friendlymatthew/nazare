@@ -14,7 +14,9 @@ fn column(compiler: &Compiler<'_>, id: crate::query::logical::ColumnId) -> Resul
     else {
         bail!("text predicates are not supported yet")
     };
+
     ensure!(*bits <= 32, "unsupported filter width: {bits}");
+
     Ok((*values, *bits))
 }
 
@@ -49,8 +51,10 @@ pub(super) fn validate(compiler: &Compiler<'_>, expressions: &[&Expr]) -> Result
             Expr::Binary { left, right, .. } => validate(compiler, &[left, right])?,
             _ => bail!("unsupported filter expression: {expr:?}"),
         }
+
         word_type(expr.data_type())?;
     }
+
     Ok(())
 }
 
@@ -103,7 +107,9 @@ fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Re
             if let Some(definition) = compiler.definitions.get(id) {
                 return lower(definition, compiler, kernel);
             }
+
             let (values, bits) = column(compiler, *id)?;
+
             kernel.load(values, bits)?
         }
         Expr::Literal(value) => kernel.parameter(literal(value)?),
@@ -136,6 +142,7 @@ fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Re
 
             let lhs = lower(left, compiler, kernel)?;
             let rhs = lower(right, compiler, kernel)?;
+
             return Ok(format!("({lhs} {token} {rhs})"));
         }
         _ => bail!("unsupported filter expression: {expr:?}"),

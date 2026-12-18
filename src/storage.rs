@@ -57,6 +57,7 @@ impl PackedBuffer {
         } else {
             gpu.upload_buffer(&Self::pack(values, width))?
         };
+
         Ok(Self { words, width })
     }
 }
@@ -74,6 +75,7 @@ impl Dictionary {
             values.iter().all(|value| unique.insert(value)),
             "duplicate dictionary label"
         );
+
         Ok(Self { values })
     }
 
@@ -81,19 +83,24 @@ impl Dictionary {
         let mut index = HashMap::new();
         let mut labels = Vec::new();
         let mut codes = Vec::with_capacity(values.len());
+
         for &value in values {
             let code = match index.entry(value) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
                     let code =
                         u32::try_from(labels.len()).context("dictionary code space exhausted")?;
+
                     labels.push(value.to_owned());
                     entry.insert(code);
+
                     code
                 }
             };
+
             codes.push(code);
         }
+
         Ok((Self { values: labels }, codes))
     }
 
@@ -146,13 +153,16 @@ impl ColumnDomain {
         let Some((&first, rest)) = values.split_first() else {
             return (None, true);
         };
+
         let (mut min, mut max) = (first, first);
         let mut ordered = true;
+
         for &value in rest {
             ordered &= value >= max;
             min = min.min(value);
             max = max.max(value);
         }
+
         (
             Some(Self {
                 min: min.into(),
@@ -191,6 +201,7 @@ impl Column {
                     .data_type
                     .fixed_width_bytes()
                     .context("expected fixed-width field")?;
+
                 ColumnBuffers::Words(bind(buffer), bytes * 8)
             }
             ColumnStorage::Packed(buffer) | ColumnStorage::Dictionary { codes: buffer, .. } => {
@@ -216,6 +227,7 @@ impl Column {
 
     pub fn upload_fixed<T: Pod>(gpu: &GpuContext, field: Field, values: &[T]) -> Result<Self> {
         let mut column = Self::fixed_width(field, gpu.upload_buffer(values)?)?;
+
         // fixed_width has verified the element type before we interpret the slice
         (column.domain, column.ordered) = match column.field.data_type {
             DataType::Integer {
@@ -239,6 +251,7 @@ impl Column {
             } => ColumnDomain::statistics::<u64>(bytemuck::cast_slice(values)),
             DataType::Float64 | DataType::Utf8 => (None, false),
         };
+
         Ok(column)
     }
 
@@ -250,6 +263,7 @@ impl Column {
     pub fn upload_packed(gpu: &GpuContext, field: Field, values: &[u32]) -> Result<Self> {
         let (domain, ordered) = ColumnDomain::statistics(values);
         let max = u32::try_from(domain.map_or(0, |d| d.max))?;
+
         match field.data_type {
             DataType::Boolean => ensure!(max <= 1, "invalid boolean value"),
             DataType::Date
@@ -261,6 +275,7 @@ impl Column {
             DataType::Float64 => bail!("floating-point values require fixed-width storage"),
             DataType::Utf8 => bail!("use dictionary codes for packed text"),
         }
+
         Ok(Self {
             field: Arc::new(field),
             row_count: values.len(),
@@ -293,6 +308,7 @@ impl Column {
             codes.is_empty() || (max as usize) < dictionary.values.len(),
             "dictionary code out of bounds"
         );
+
         Ok(Self {
             field: Arc::new(Field {
                 name: name.into(),
@@ -314,6 +330,7 @@ impl Column {
         values: &[&str],
     ) -> Result<Self> {
         let (dictionary, codes) = Dictionary::encode(values)?;
+
         // first-seen labels receive consecutive codes starting at zero
         let domain = dictionary
             .values
@@ -323,6 +340,7 @@ impl Column {
                 min: 0,
                 max: max as i128,
             });
+
         Self::upload_codes_with_domain(
             gpu,
             name,
@@ -373,6 +391,7 @@ impl Column {
         values: &[&str],
     ) -> Result<Self> {
         let (offsets, bytes) = encode_utf8(values)?;
+
         Self::variable_width(
             Field {
                 name: field_name.into(),
@@ -404,6 +423,7 @@ impl Column {
 fn encode_utf8(values: &[&str]) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut offsets = Vec::with_capacity(values.len() + 1);
     offsets.push(0);
+
     let mut total = 0u32;
     for value in values {
         total = total
@@ -411,6 +431,7 @@ fn encode_utf8(values: &[&str]) -> Result<(Vec<u32>, Vec<u8>)> {
             .context("UTF-8 data exceeds u32 offset range")?;
         offsets.push(total);
     }
+
     let mut bytes = Vec::with_capacity(total as usize);
     for value in values {
         bytes.extend_from_slice(value.as_bytes());
@@ -449,6 +470,7 @@ fn validate_fixed_width<T: Pod>(ty: DataType) -> Result<()> {
         "cannot store {ty:?} in a buffer of {}",
         type_name::<T>()
     );
+
     Ok(())
 }
 
@@ -465,6 +487,7 @@ impl Table {
             .context("a table needs at least one column")?;
         let row_count = first.row_count;
         let mut names = HashSet::with_capacity(columns.len());
+
         for column in &columns {
             let name = &column.field.name;
             ensure!(!name.is_empty(), "empty field name");
@@ -479,6 +502,7 @@ impl Table {
                 "field {name} belongs to a different GPU device"
             );
         }
+
         Ok(Self { columns })
     }
 
@@ -516,6 +540,7 @@ mod tests {
         let price = field("price", DataType::integer(IntegerType::I32, 2));
         let column = Column::upload_fixed(&gpu, price, &[75i32, -125, 75, 250])?;
         let domain = column.domain().unwrap();
+
         assert_eq!(
             domain,
             ColumnDomain {
@@ -527,8 +552,10 @@ mod tests {
 
         let key = field("key", DataType::integer(IntegerType::U32, 0));
         let packed = Column::upload_packed(&gpu, key, &[17, 24, 19, 24])?;
+
         assert_eq!(packed.domain(), Some(ColumnDomain { min: 17, max: 24 }));
         assert_eq!(packed.domain().unwrap().bucket_count(), Some(8));
+
         Ok(())
     }
 
@@ -537,17 +564,21 @@ mod tests {
         let gpu = GpuContext::noop();
         let key = || field("key", DataType::integer(IntegerType::U64, 0));
         let high = Column::upload_fixed(&gpu, key(), &[u64::MAX, u64::MAX - 2])?;
+
         assert_eq!(high.domain().unwrap().max, i128::from(u64::MAX));
         assert_eq!(high.domain().unwrap().bucket_count(), Some(3));
 
         let full = Column::upload_fixed(&gpu, key(), &[u64::MAX, 0])?;
         assert_eq!(full.domain().unwrap().bucket_count(), None);
+
         let time = Column::upload_fixed(
             &gpu,
             field("time", DataType::Timestamp),
             &[i64::MIN, i64::MAX],
         )?;
+
         assert_eq!(time.domain().unwrap().bucket_count(), None);
+
         Ok(())
     }
 
@@ -555,15 +586,20 @@ mod tests {
     fn dictionary_bounds_describe_the_codes_used_by_each_column() -> Result<()> {
         let gpu = GpuContext::noop();
         let labels = Column::upload_dictionary(&gpu, "labels", &["c", "b", "c", "a"])?;
+
         assert_eq!(labels.domain(), Some(ColumnDomain { min: 0, max: 2 }));
+
         let ColumnStorage::Dictionary { dictionary, .. } = labels.storage() else {
             unreachable!()
         };
+
         let subset = Column::upload_codes(&gpu, "subset", &[1, 1], dictionary.clone())?;
         assert_eq!(subset.domain(), Some(ColumnDomain { min: 1, max: 1 }));
         assert_eq!(subset.domain().unwrap().bucket_count(), Some(1));
+
         let empty = Column::upload_codes(&gpu, "empty", &[], dictionary.clone())?;
         assert_eq!(empty.domain(), None);
+
         Ok(())
     }
 
@@ -572,8 +608,11 @@ mod tests {
         let gpu = GpuContext::noop();
         let day = || field("day", DataType::Date);
         let zero = Column::upload_packed(&gpu, day(), &[0])?;
+
         assert_eq!(zero.domain(), Some(ColumnDomain { min: 0, max: 0 }));
+
         let buffer = gpu.upload_buffer(&[1i32, 2])?;
+
         for column in [
             Column::fixed_width(day(), buffer)?,
             Column::upload_fixed::<i32>(&gpu, day(), &[])?,
@@ -584,6 +623,7 @@ mod tests {
         ] {
             assert_eq!(column.domain(), None);
         }
+
         Ok(())
     }
 
@@ -623,11 +663,14 @@ mod tests {
             (u32::MAX, 32),
         ] {
             let width = PackedBuffer::width_for(max);
+
             assert_eq!(width, bits);
 
             let count = 32 / bits as usize;
             let mut values = vec![max; count + 1];
+
             values[0] = 0;
+
             let words = PackedBuffer::pack(&values, width);
             assert_eq!(words.len(), 2);
             assert_eq!(words[1], max);
@@ -652,21 +695,27 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let ty = DataType::integer(IntegerType::I32, 2);
         let price = Column::upload_packed(&gpu, field("price", ty), &[1, 5, 10, 0, 4])?;
+
         assert_eq!(price.field().data_type, ty);
+
         let ColumnStorage::Packed(buffer) = price.storage() else {
             panic!("expected packed storage")
         };
+
         assert_eq!(buffer.width(), 4);
         assert_eq!(buffer.words().len(), 1);
 
         let flags = Column::upload_dictionary(&gpu, "flags", &["N", "A", "N", "", "A"])?;
+
         let ColumnStorage::Dictionary { codes, dictionary } = flags.storage() else {
             panic!("expected dictionary")
         };
+
         assert_eq!(dictionary.values(), ["N", "A", ""]);
         assert_eq!(codes.width(), 2);
 
         let shared = Column::upload_codes(&gpu, "shared", &[1, 0, 2, 1, 2], dictionary.clone())?;
+
         assert!(
             matches!(shared.storage(), ColumnStorage::Dictionary {dictionary: other,..} if Arc::ptr_eq(dictionary,other))
         );
@@ -674,6 +723,7 @@ mod tests {
         let plain = Column::upload_utf8(&gpu, "plain", &["a"; 5])?;
         let fixed = Column::upload_fixed(&gpu, field("fixed", ty), &[0i32; 5])?;
         let table = Table::new([price, flags, shared, plain, fixed])?;
+
         assert_eq!(table.row_count(), 5);
 
         Ok(())
@@ -685,6 +735,7 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
 
         assert!(Dictionary::new(vec!["a".into(), "a".into()]).is_err());
+
         let dictionary = Arc::new(Dictionary::new(vec!["é".into()])?);
         assert!(Column::upload_codes(&gpu, "s", &[0, 1], dictionary).is_err());
 
@@ -696,6 +747,7 @@ mod tests {
             Column::upload_dictionary(&gpu, "s", &[])?,
             Column::upload_packed(&gpu, field("date", DataType::Date), &[])?,
         ])?;
+
         assert_eq!(empty.row_count(), 0);
 
         Ok(())
@@ -704,6 +756,7 @@ mod tests {
     #[test]
     fn utf8_offsets_count_bytes_and_include_the_end() -> Result<()> {
         let (offsets, bytes) = encode_utf8(&["", "é", "🌊", "", "a\0"])?;
+
         assert_eq!(offsets, [0, 0, 2, 6, 6, 8]);
         assert_eq!(bytes, "é🌊a\0".as_bytes());
 
@@ -737,9 +790,11 @@ mod tests {
 
         let names = &table.columns()[0];
         assert_eq!(names.field().data_type, DataType::Utf8);
+
         let ColumnStorage::VariableWidth { offsets, values } = names.storage() else {
             panic!("expected variable-width storage");
         };
+
         assert_eq!(offsets.len(), 4);
         assert_eq!(values.len(), 5);
 
@@ -753,6 +808,7 @@ mod tests {
         assert_eq!(blanks.row_count(), 2);
 
         let empty = Column::upload_utf8(&gpu, "empty", &[])?;
+
         assert!(
             matches!(empty.storage(), ColumnStorage::VariableWidth { offsets, .. } if offsets.len() == 1)
         );
@@ -800,6 +856,7 @@ mod tests {
     fn fixed_width_checks_types_even_for_empty_buffers() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let day = || field("day", DataType::Date);
+
         assert!(Column::fixed_width(day(), gpu.upload_buffer::<u32>(&[])?).is_err());
 
         let empty = Column::fixed_width(day(), gpu.upload_buffer::<i32>(&[])?)?;
@@ -814,6 +871,7 @@ mod tests {
     fn preserves_field_and_buffer_order() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let price = DataType::integer(IntegerType::I32, 2);
+
         assert!(Column::upload_fixed(&gpu, field("price", price), &[1u32]).is_err());
 
         let table = Table::new([

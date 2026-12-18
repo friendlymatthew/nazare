@@ -47,6 +47,7 @@ def text_value(result, col, row):
     value = varchar(result, col, row)
     if not value:
         raise RuntimeError("DuckDB could not convert result to text")
+
     try:
         return c.string_at(value).decode()
     finally:
@@ -59,6 +60,7 @@ def fetch(func, *args, value=number):
         if func(*args, c.byref(result)):
             raise RuntimeError(error(result))
         indices = range(columns(result))
+
         return [
             [None if is_null(result, j, i) else value(result, j, i) for j in indices]
             for i in range(rows(result))
@@ -78,10 +80,12 @@ class Prepared:
         # execute_prepared materializes the result. Validation and release are untimed.
         result = Result()
         out = c.byref(result)
+
         try:
             start = perf_counter_ns()
             status = execute(self.handle, out)
             elapsed = perf_counter_ns() - start
+
             if status:
                 raise RuntimeError(error(result))
             return elapsed
@@ -99,6 +103,7 @@ class Connection:
         try:
             if prepare(self.handle, statement.encode(), c.byref(plan)):
                 raise RuntimeError(prepare_error(plan))
+
             yield Prepared(plan)
         finally:
             finish(c.byref(plan))
@@ -116,6 +121,7 @@ def database():
     try:
         if open_db(None, c.byref(db)) or connect(db, c.byref(handle)):
             raise RuntimeError("Could not open in-memory DuckDB")
+
         yield Connection(handle)
     finally:
         if handle:

@@ -25,19 +25,23 @@ fn main() -> Result<()> {
     let mut query = prepare(&gpu, &catalog, Q6)?;
 
     let result = query.execute()?;
+
     if sf == 1 {
         let revenue = ScalarValue::I64 {
             units: 1_231_410_782_283,
             scale: 4,
         };
+
         assert_eq!(result.rows, [[revenue]]);
     }
 
     let mut duckdb = if with_duckdb {
         let mut worker = worker::Worker::duckdb("tpch", sf.to_string())?;
         let [_, _, config]: [String; 3] = serde_json::from_str(&worker.request("config")?)?;
+
         eprintln!("{config}");
         worker.verify(6, Q6, &result.rows)?;
+
         Some(worker)
     } else {
         None
@@ -45,6 +49,7 @@ fn main() -> Result<()> {
 
     let rows = catalog.table_by_name("lineitem").unwrap().row_count();
     let mut group = criterion.benchmark_group(format!("tpch/sf{sf}/q6"));
+
     group.throughput(Throughput::Elements(rows as u64));
 
     // Both timers stop at result materialization, before validation or cleanup.
@@ -54,17 +59,22 @@ fn main() -> Result<()> {
             for _ in 0..iterations {
                 let start = Instant::now();
                 let result = query.execute();
+
                 elapsed += start.elapsed();
                 black_box(result.expect("executing Q6"));
             }
+
             elapsed
         });
     });
+
     if let Some(worker) = &mut duckdb {
         group.bench_function("duckdb", |b| b.iter_custom(|n| worker.sample(n)));
     }
+
     group.finish();
     criterion.final_summary();
+
     Ok(())
 }
 
@@ -73,6 +83,7 @@ fn options() -> Result<(u32, bool)> {
     let mut command = Command::new(env::current_exe()?);
     let mut args = env::args_os().skip(1);
     let mut relaunch = false;
+
     while let Some(arg) = args.next() {
         if arg == "--with-duckdb" {
             command.env("NAZARE_DUCKDB", "1");
@@ -85,8 +96,10 @@ fn options() -> Result<(u32, bool)> {
             command.arg(arg);
             continue;
         }
+
         relaunch = true;
     }
+
     if relaunch {
         process::exit(command.status()?.code().unwrap_or(1));
     }
@@ -95,5 +108,6 @@ fn options() -> Result<(u32, bool)> {
         .unwrap_or_else(|_| "1".into())
         .parse::<NonZeroU32>()
         .context("--sf requires a positive integer")?;
+
     Ok((sf.get(), env::var("NAZARE_DUCKDB").as_deref() == Ok("1")))
 }

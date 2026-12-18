@@ -49,6 +49,7 @@ pub async fn load_hits(gpu: &GpuContext, paths: &[PathBuf]) -> Result<Table> {
 pub async fn load_cohort(gpu: &GpuContext, folder: &Path) -> Result<Table> {
     let u = ColumnFormat::Native(DataType::U32);
     let i = ColumnFormat::Native(DataType::I32);
+
     Table::from_jsonl_required(
         gpu,
         jsonl::reader(folder, "cohort")?,
@@ -70,6 +71,7 @@ pub async fn load(gpu: &GpuContext, db: &mut Database<'_>, folder: &Path) -> Res
     db.register_table("hits", hits)?;
 
     let cohort = load_cohort(gpu, folder).await?;
+
     println!("table cohort {}", cohort.row_count());
     db.register_table("cohort", cohort)?;
 

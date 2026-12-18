@@ -7,6 +7,7 @@ use harness::{Worker, clickbench, tpch};
 
 fn check(db: &Database<'_>, duckdb: &mut Worker, q: u32, sql: &str) -> Result<()> {
     let prepared = db.prepare(sql)?;
+
     // Public plan inspection must work for nested queries as well as simple scans.
     let _ = prepared.plan();
     let result = pollster::block_on(prepared.execute())?;
@@ -43,16 +44,20 @@ fn clickbench() -> Result<()> {
     let folder = harness::folder("NAZARE_HITS", "data/clickbench")?;
     let gpu = pollster::block_on(clickbench::context(wgpu::Features::SHADER_INT64))?;
     let mut db = Database::new(&gpu)?;
+
     pollster::block_on(clickbench::load(&gpu, &mut db, &folder))?;
+
     let mut duckdb = Worker::duckdb("clickbench", &folder)?;
 
     // Only these official statements use columns in the eight-field projection.
     let official = harness::queries::clickbench::COMPATIBILITY;
+
     for q in [1, 30] {
         let sql = official
             .lines()
             .nth(q - 1)
             .context("missing ClickBench SQL")?;
+
         check(&db, &mut duckdb, q as u32, sql).with_context(|| format!("ClickBench Q{q}"))?;
     }
 
@@ -68,10 +73,12 @@ fn composition() -> Result<()> {
     let folder = std::path::Path::new("tests/composition");
     let gpu = pollster::block_on(clickbench::context(wgpu::Features::SHADER_INT64))?;
     let mut db = Database::new(&gpu)?;
+
     pollster::block_on(clickbench::load(&gpu, &mut db, folder))?;
 
     let mut duckdb = Worker::duckdb("clickbench", folder)?;
     let queries = include_str!("composition/queries.sql");
+
     assert_eq!(queries.lines().count(), 27);
 
     for (i, sql) in queries.lines().enumerate() {
@@ -79,7 +86,9 @@ fn composition() -> Result<()> {
         let direct =
             pollster::block_on(db.sql(sql)).with_context(|| format!("query {q}: {sql}"))?;
         let plan = db.prepare(sql)?;
+
         assert_eq!(direct, pollster::block_on(plan.execute())?, "{sql}");
+
         // preserve the decimal point for integral floating point values in the native API
         let rows = direct
             .rows
@@ -93,6 +102,7 @@ fn composition() -> Result<()> {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+
         duckdb
             .verify(q, sql, &rows)
             .with_context(|| format!("query {q}: {sql}"))?;
@@ -113,6 +123,7 @@ fn nullable_batches() -> Result<()> {
         ("id", DataType::U32),
         ("x", DataType::I32),
     ];
+
     let mut events = Table::new(fields)?;
 
     for data in [
@@ -243,10 +254,13 @@ fn recursive_plans() -> Result<()> {
     use nazare::{
         AggregateAlgorithm, JoinAlgorithm, JoinKind, PhysicalOperator, SortKey, col, lit, sum,
     };
+
     let folder = std::path::Path::new("tests/composition");
     let gpu = pollster::block_on(clickbench::context(wgpu::Features::SHADER_INT64))?;
     let mut db = Database::new(&gpu)?;
+
     pollster::block_on(clickbench::load(&gpu, &mut db, folder))?;
+
     let mut duckdb = Worker::duckdb("clickbench", folder)?;
 
     let statements = [
@@ -275,6 +289,7 @@ fn recursive_plans() -> Result<()> {
     for (i, sql) in statements.iter().enumerate() {
         let query = db.prepare(sql).with_context(|| *sql)?;
         query.physical_plan().validate(db.catalog())?;
+
         let description = query.explain();
         assert!(description.contains("result <-"));
 
@@ -283,12 +298,15 @@ fn recursive_plans() -> Result<()> {
         duckdb
             .verify(i as u32 + 1, sql, &rows.rows)
             .with_context(|| *sql)?;
+
         assert_eq!(pollster::block_on(db.sql(sql))?, rows);
     }
+
     let catalog = db.catalog();
     let count_rows = |plan: nazare::PhysicalNode| {
         plan.aggregate(AggregateAlgorithm::Reduce, [], [("n", nazare::count())])
     };
+
     let outer = catalog
         .scan("hits")?
         .join(
@@ -298,6 +316,7 @@ fn recursive_plans() -> Result<()> {
             [(col("CounterID"), col("cid"))],
         )?
         .filter(col("cid").is_null())?;
+
     let unmatched = pollster::block_on(db.execute_plan(count_rows(outer)?))?;
     assert_eq!(unmatched.rows[0][0].to_string(), "3");
 
@@ -311,12 +330,14 @@ fn recursive_plans() -> Result<()> {
                 nulls_first: false,
             }])?
             .limit(2);
+
         let member = catalog.scan("hits")?.join(
             right,
             JoinKind::Semi,
             strategy,
             [(col("CounterID"), col("key"))],
         )?;
+
         let matched = pollster::block_on(db.execute_plan(count_rows(member)?))?;
         assert_eq!(matched.rows[0][0].to_string(), "4");
     }
@@ -326,7 +347,9 @@ fn recursive_plans() -> Result<()> {
         [("id", col("CounterID"))],
         [("total", sum(col("ResolutionWidth")))],
     )?;
+
     let filtered = grouped.filter(col("total").gt(lit(20i64)))?;
+
     let joined = filtered.join(
         catalog.scan("cohort")?,
         JoinKind::Inner,
@@ -347,7 +370,9 @@ fn recursive_plans() -> Result<()> {
         }])?;
 
     assert!(matches!(plan.operator(), PhysicalOperator::Sort { .. }));
+
     let expected = pollster::block_on(db.sql(statements[0]))?;
+
     assert_eq!(
         pollster::block_on(db.execute_plan(plan))?.rows,
         expected.rows

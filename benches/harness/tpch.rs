@@ -91,6 +91,7 @@ pub fn load(gpu: &GpuContext, scale: f64) -> Result<Catalog> {
         l_shipinstruct => dictionary,
         l_shipmode => dictionary,
     );
+
     Ok(catalog)
 }
 
@@ -122,7 +123,9 @@ fn number(
         name: name.into(),
         data_type: DataType::integer(IntegerType::I32, scale),
     };
+
     let values = units.map(i32::try_from).collect::<Result<Vec<_>, _>>()?;
+
     if values.iter().all(|&v| u16::try_from(v).is_ok()) {
         Column::upload_packed(gpu, field, bytemuck::cast_slice(&values))
     } else {
@@ -135,10 +138,12 @@ fn date(gpu: &GpuContext, name: &str, values: Vec<TPCHDate>) -> Result<Column> {
         name: name.into(),
         data_type: DataType::Date,
     };
+
     let days = values
         .iter()
         .map(|d| u32::try_from(d.to_unix_epoch()))
         .collect::<Result<Vec<_>, _>>()?;
+
     Column::upload_packed(gpu, field, &days)
 }
 

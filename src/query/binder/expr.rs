@@ -44,6 +44,7 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             let ast::Value::SingleQuotedString(text) = &literal.value.value else {
                 bail!("expected a quoted DATE literal")
             };
+
             bind_date(text)
         }
         ast::Expr::Cast {
@@ -63,6 +64,7 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
                 ast::Value::Number(n, false) => bind_number(n)?,
                 _ => bail!("unsupported literal: {value}"),
             };
+
             Ok(Expr::Literal(literal))
         }
         ast::Expr::UnaryOp {
@@ -72,6 +74,7 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             let Expr::Literal(ScalarValue::U64 { units, scale }) = bind_expr(expr, input)? else {
                 bail!("unary minus requires a numeric literal")
             };
+
             Ok(Expr::Literal(ScalarValue::I64 {
                 units: (-i128::from(units))
                     .try_into()
@@ -88,6 +91,7 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
                 expr.data_type() == DataType::Boolean,
                 "not requires a boolean operand"
             );
+
             Ok(Expr::Unary {
                 op: UnaryOp::Not,
                 expr: Box::new(expr),
@@ -114,6 +118,7 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             let value = bind_expr(expr, input)?;
             let lower = bind_binary(&lower_op, value.clone(), bind_expr(low, input)?)?;
             let upper = bind_binary(&upper_op, value, bind_expr(high, input)?)?;
+
             bind_binary(&combine, lower, upper)
         }
         _ => bail!("unsupported expression: {expr}"),
@@ -125,14 +130,17 @@ fn bind_date(text: &str) -> Result<Expr> {
         text.len() == 10,
         "invalid DATE '{text}', expected YYYY-MM-DD"
     );
+
     let date: Date = text
         .parse()
         .with_context(|| format!("invalid DATE '{text}'"))?;
+
     Ok(Expr::Literal(date.into()))
 }
 
 fn bind_binary(op: &ast::BinaryOperator, mut left: Expr, mut right: Expr) -> Result<Expr> {
     use ast::BinaryOperator as Sql;
+
     let op = match op {
         Sql::Eq => BinaryOp::Equal,
         Sql::NotEq => BinaryOp::NotEqual,
@@ -165,6 +173,7 @@ fn bind_binary(op: &ast::BinaryOperator, mut left: Expr, mut right: Expr) -> Res
         _ => {
             coerce_integer_literal(&mut left, right.data_type())?;
             coerce_integer_literal(&mut right, left.data_type())?;
+
             ensure!(
                 left.data_type() == right.data_type(),
                 "incompatible operand types"
@@ -192,6 +201,7 @@ mod tests {
             name: "ship_date".into(),
             data_type: DataType::Date,
         };
+
         catalog.register(
             "orders",
             Table::new([
@@ -199,12 +209,14 @@ mod tests {
                 Column::upload_utf8(&gpu, "label", &["1994-01-01"])?,
             ])?,
         )?;
+
         Ok(catalog)
     }
 
     #[test]
     fn date_literals_and_casts_bind_to_signed_epoch_days() -> Result<()> {
         let catalog = date_catalog()?;
+
         for (expr, days) in [
             ("date '1969-12-31'", -1),
             ("cast(('1970-01-01') as date)", 0),
@@ -215,12 +227,14 @@ mod tests {
                 Expr::Literal(ScalarValue::Date(days))
             );
         }
+
         Ok(())
     }
 
     #[test]
     fn rejects_invalid_dates_and_unsupported_casts_at_bind_time() -> Result<()> {
         let catalog = date_catalog()?;
+
         for expr in [
             "date '1900-02-29'",
             "cast('1994-04-31' as date)",
@@ -234,6 +248,7 @@ mod tests {
         ] {
             assert!(bind_order_expr(&catalog, expr).is_err(), "{expr}");
         }
+
         Ok(())
     }
 
@@ -260,6 +275,7 @@ mod tests {
                 "incompatible operand types"
             );
         }
+
         Ok(())
     }
 }

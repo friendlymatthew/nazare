@@ -50,12 +50,14 @@ impl GpuContext {
             .context("selecting a GPU adapter")?;
 
         let mut descriptor = wgpu::DeviceDescriptor::default();
+
         descriptor
             .required_limits
             .max_storage_buffers_per_shader_stage = adapter
             .limits()
             .max_storage_buffers_per_shader_stage
             .clamp(8, 16);
+
         let (device, queue) = adapter
             .request_device(&descriptor)
             .await
@@ -108,6 +110,7 @@ impl GpuContext {
         let oom = self.device.push_error_scope(ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(ErrorFilter::Validation);
         let internal = self.device.push_error_scope(ErrorFilter::Internal);
+
         let buffer = self.device.create_buffer(&BufferDescriptor {
             label: None,
             size,
@@ -132,6 +135,7 @@ impl GpuContext {
 
             buffer.unmap();
         }
+
         Ok(Buffer::from_allocation(&self.device, buffer, byte_len))
     }
 }
@@ -146,6 +150,7 @@ fn storage_size_bytes(byte_len: u64, limit: u64) -> Result<u64> {
         bytes <= limit,
         "{bytes} bytes exceed the storage buffer limit of {limit}"
     );
+
     Ok(bytes)
 }
 

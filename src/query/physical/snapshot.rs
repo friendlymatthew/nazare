@@ -17,9 +17,11 @@ impl Display for PhysicalPlan<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         for (index, pipeline) in self.pipelines.iter().enumerate() {
             writeln!(f, "Pipeline {index}")?;
+
             match &pipeline.input {
                 Input::Scan { columns, row_count } => {
                     writeln!(f, "  Scan rows={row_count}")?;
+
                     for column in columns {
                         writeln!(
                             f,
@@ -35,24 +37,31 @@ impl Display for PhysicalPlan<'_> {
             for (id, expr) in &pipeline.definitions {
                 writeln!(f, "  Let #{} = {}", id.0, expression(expr))?;
             }
+
             match &pipeline.output {
                 Output::Materialize(plan) => {
                     writeln!(f, "  Materialize")?;
                     projection_schedule(f, &plan.schedule)?;
                     expressions(f, &plan.expressions)?;
+
                     if !plan.writes.is_empty() {
                         writeln!(f, "    Writes")?;
+
                         for (index, write) in plan.writes.iter().enumerate() {
                             write!(f, "      w{index} = ")?;
+
                             match write {
                                 ProjectionWrite::Copy(id) => writeln!(f, "Copy(#{})", id.0)?,
                                 ProjectionWrite::Compute(id) => writeln!(f, "Compute(${})", id.0)?,
                             }
                         }
                     }
+
                     writeln!(f, "    Outputs")?;
+
                     for output in &plan.outputs {
                         write!(f, "      {} = ", output.field.field_ref.name)?;
+
                         match output.source {
                             ProjectionSource::Existing(id) => writeln!(f, "Existing(#{})", id.0)?,
                             ProjectionSource::Written(id) => writeln!(f, "Written(w{})", id.0)?,
@@ -66,19 +75,23 @@ impl Display for PhysicalPlan<'_> {
                             .map(|k| format!("#{}", k.0))
                             .collect::<Vec<_>>()
                             .join(",");
+
                         writeln!(f, "  GroupedAggregate key={labels}")?;
                     } else {
                         writeln!(f, "  GlobalAggregate")?;
                     }
+
                     match &plan.schedule {
                         AggregateSchedule::Metadata { values, .. } => {
                             write!(f, "    Metadata")?;
+
                             for (index, value) in values.iter().enumerate() {
                                 match value {
                                     Some(n) => write!(f, " @{index}={n}")?,
                                     None => write!(f, " @{index}=NULL")?,
                                 }
                             }
+
                             writeln!(f)?;
                         }
                         AggregateSchedule::Grouped {
@@ -87,6 +100,7 @@ impl Display for PhysicalPlan<'_> {
                             GroupExecution::Empty => writeln!(f, "    Empty groups=0")?,
                             GroupExecution::Buckets(groups) => {
                                 use super::GroupMethod;
+
                                 match &groups.method {
                                     GroupMethod::Dense(dims) if dims.len() == 1 => {
                                         write!(f, "    Dense base={}", dims[0].base)?
@@ -102,6 +116,7 @@ impl Display for PhysicalPlan<'_> {
                                         sort.scans.len()
                                     )?,
                                 }
+
                                 writeln!(
                                     f,
                                     " buckets={} capacity={}",
@@ -130,15 +145,19 @@ impl Display for PhysicalPlan<'_> {
                                 *rows,
                                 format_args!("{}ReduceRows", filter(&input.predicates)),
                             )?;
+
                             for &grid in partials {
                                 stage(f, grid, "ReducePartials")?;
                             }
                         }
                     }
+
                     expressions(f, &plan.schedule.input().expressions)?;
                     writeln!(f, "    Accumulators")?;
+
                     for (id, accumulator) in plan.accumulators.as_slice().iter().enumerate() {
                         write!(f, "      @{id} = ")?;
+
                         match accumulator {
                             Accumulator::Count => writeln!(f, "COUNT(*)")?,
                             Accumulator::Sum(id, _) => writeln!(f, "SUM(${})", id.0)?,
@@ -149,9 +168,12 @@ impl Display for PhysicalPlan<'_> {
                             Accumulator::Max(id, _) => writeln!(f, "MAX(${})", id.0)?,
                         }
                     }
+
                     writeln!(f, "    Outputs")?;
+
                     for output in &plan.outputs {
                         write!(f, "      {} = ", output.field.field_ref.name)?;
+
                         match output.value {
                             FinalizeExpr::Key(id) => writeln!(f, "#{}", id.0)?,
                             FinalizeExpr::Average { sum, count } => {
@@ -161,38 +183,47 @@ impl Display for PhysicalPlan<'_> {
                         }
                     }
                 }
-            }
-        }
-        if let Some(order) = &self.order {
-            writeln!(f, "  OrderBy")?;
-            for (i, pass) in order.passes.iter().enumerate() {
-                if order.passes.len() > 1 {
-                    writeln!(f, "    Pass {i}")?;
-                }
-                for key in &pass.keys {
-                    if let OrderSource::Average(sum) = key.source {
-                        stage(f, order.grid, format_args!("AverageKey sum=@{}", sum.0))?;
+                Output::Order(order) => {
+                    writeln!(f, "  OrderBy")?;
+
+                    for (i, pass) in order.passes.iter().enumerate() {
+                        if order.passes.len() > 1 {
+                            writeln!(f, "    Pass {i}")?;
+                        }
+
+                        for key in &pass.keys {
+                            if let OrderSource::Average(sum) = key.source {
+                                stage(f, order.grid, format_args!("AverageKey sum=@{}", sum.0))?;
+                            }
+                        }
+
+                        for key in &pass.keys {
+                            let direction = if key.descending { "DESC" } else { "ASC" };
+
+                            match key.source {
+                                OrderSource::Projection(index) => {
+                                    writeln!(f, "    output[{index}] {direction}")?
+                                }
+                                OrderSource::GroupKey(id) => {
+                                    writeln!(f, "    #{} {direction}", id.0)?
+                                }
+                                OrderSource::State(id) => writeln!(f, "    @{} {direction}", id.0)?,
+                                OrderSource::Average(sum) => {
+                                    writeln!(f, "    AVG(@{}) {direction}", sum.0)?
+                                }
+                            }
+                        }
+
+                        stage(f, order.grid, "BitonicSort")?;
+
+                        for width in &order.merge_widths {
+                            stage(f, order.grid, format_args!("Merge width={width}"))?;
+                        }
                     }
                 }
-                for key in &pass.keys {
-                    let direction = if key.descending { "DESC" } else { "ASC" };
-                    match key.source {
-                        OrderSource::Projection(index) => {
-                            writeln!(f, "    output[{index}] {direction}")?
-                        }
-                        OrderSource::GroupKey(id) => writeln!(f, "    #{} {direction}", id.0)?,
-                        OrderSource::State(id) => writeln!(f, "    @{} {direction}", id.0)?,
-                        OrderSource::Average(sum) => {
-                            writeln!(f, "    AVG(@{}) {direction}", sum.0)?
-                        }
-                    }
-                }
-                stage(f, order.grid, "BitonicSort")?;
-                for width in &order.merge_widths {
-                    stage(f, order.grid, format_args!("Merge width={width}"))?;
-                }
             }
         }
+
         Ok(())
     }
 }
@@ -201,11 +232,13 @@ fn filter(predicates: &[&Expr]) -> String {
     if predicates.is_empty() {
         return String::new();
     }
+
     let condition = predicates
         .iter()
         .map(|p| expression(p))
         .collect::<Vec<_>>()
         .join(" AND ");
+
     format!("Filter {condition} + ")
 }
 
@@ -223,9 +256,11 @@ fn projection_schedule(f: &mut Formatter<'_>, schedule: &ProjectionSchedule) -> 
     if schedule.stages.is_empty() {
         writeln!(f, "    No dispatch")?;
     }
+
     for (id, src) in &schedule.aliases {
         writeln!(f, "    w{} aliases w{}", id.0, src.0)?;
     }
+
     for (grid, op) in &schedule.stages {
         let name = match op {
             ProjectionOp::Select {
@@ -259,11 +294,13 @@ fn projection_schedule(f: &mut Formatter<'_>, schedule: &ProjectionSchedule) -> 
                         }
                     ),
                 };
+
                 let ids = writes
                     .iter()
                     .map(|id| format!("w{}", id.0))
                     .collect::<Vec<_>>()
                     .join(", ");
+
                 format!("{op} [{ids}]")
             }
             ProjectionOp::TextLengths { write, lengths, .. } => {
@@ -273,21 +310,26 @@ fn projection_schedule(f: &mut Formatter<'_>, schedule: &ProjectionSchedule) -> 
                 format!("ScatterText w{} lengths=t{}", write.0, lengths.0)
             }
         };
+
         stage(f, *grid, name)?;
     }
+
     if let ProjectionRows::Computed(count) = schedule.rows {
         writeln!(f, "    RowCount t{}", count.0)?;
     }
+
     Ok(())
 }
 
 fn expressions(f: &mut Formatter<'_>, expressions: &[&Expr]) -> fmt::Result {
     if !expressions.is_empty() {
         writeln!(f, "    Expressions")?;
+
         for (id, expr) in expressions.iter().enumerate() {
             writeln!(f, "      ${id} = {}", expression(expr))?;
         }
     }
+
     Ok(())
 }
 
@@ -314,6 +356,7 @@ fn expression(expr: &Expr) -> String {
                 BinaryOp::And => "AND",
                 BinaryOp::Or => "OR",
             };
+
             format!("({} {symbol} {})", expression(left), expression(right))
         }
         Expr::Unary { op, expr, .. } => format!("{op:?}({})", expression(expr)),

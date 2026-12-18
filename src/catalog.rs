@@ -88,6 +88,7 @@ mod tests {
         let mut catalog = Catalog::default();
 
         assert!(catalog.register("", table(&[])?).is_err());
+
         let orders = catalog.register("orders", table(&["a"])?)?;
         let customers = catalog.register("customers", table(&[])?)?;
 

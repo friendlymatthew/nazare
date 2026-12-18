@@ -51,11 +51,14 @@ impl KernelBuilder {
                 self.bindings[i].1 == access,
                 "conflicting access for {id:?}"
             );
+
             return Ok(format!("buf{i}"));
         }
 
         let index = self.bindings.len();
+
         self.bindings.push((id, access));
+
         Ok(format!("buf{index}"))
     }
 
@@ -65,12 +68,14 @@ impl KernelBuilder {
 
     pub fn load_at(&mut self, id: BufferId, width: u32, row: &str) -> Result<String> {
         let name = self.bind(id, Access::Read)?;
+
         if width == 32 {
             return Ok(format!("{name}[{row}]"));
         }
 
         let lanes = 32 / width;
         let mask = (1u32 << width) - 1;
+
         Ok(format!(
             "(({name}[{row} / {lanes}u] >> (({row} % {lanes}u) * {width}u)) & {mask}u)"
         ))
@@ -105,6 +110,7 @@ impl KernelBuilder {
                 Access::ReadWrite => ("read_write", "u32"),
                 Access::Atomic => ("read_write", "atomic<u32>"),
             };
+
             writeln!(
                 source,
                 "@group(0) @binding({i}) var<storage, {mode}> buf{i}: array<{ty}>;"
@@ -113,14 +119,17 @@ impl KernelBuilder {
         }
 
         let params = self.bindings.len();
+
         writeln!(
             source,
             "@group(0) @binding({params}) var<storage, read> params: array<u32>;"
         )
         .unwrap();
+
         for function in self.functions {
             source.push_str(&function);
         }
+
         source.push_str(&entry);
 
         Ok(Dispatch {
@@ -190,14 +199,17 @@ pub(super) fn validate(dispatch: &Dispatch) {
 
     let module = wgsl::parse_str(&dispatch.source)
         .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&dispatch.source)));
+
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .unwrap();
+
     let bindings = module
         .global_variables
         .iter()
         .filter(|(_, var)| var.binding.is_some())
         .count();
+
     assert_eq!(bindings, dispatch.bindings.len() + 1);
 }
 
@@ -210,15 +222,18 @@ mod tests {
             let mut kernel = KernelBuilder::new(Grid { rows, lanes: 256 })?;
             let input = kernel.bind(BufferId(9), Access::Read)?;
             let bitmap = kernel.bind(BufferId(3), Access::Atomic)?;
+
             assert_eq!(input, kernel.bind(BufferId(9), Access::Read)?);
 
             let threshold = kernel.parameter(cutoff);
+
             kernel.emit(format_args!(
                 "if {input}[row] <= {threshold} {{ continue; }}"
             ));
             kernel.emit(format_args!(
                 "atomicOr(&{bitmap}[row / 32u], 1u << (row % 32u));"
             ));
+
             kernel.finish()
         };
 
@@ -240,7 +255,9 @@ mod tests {
         for (rows, groups) in [(0, 0), (1, 1), (64, 1), (65, 2), (u32::MAX as usize, 65535)] {
             let mut kernel = KernelBuilder::new(Grid { rows, lanes: 64 })?;
             let output = kernel.bind(BufferId(0), Access::ReadWrite)?;
+
             kernel.emit(format_args!("{output}[row] = row;"));
+
             let dispatch = kernel.finish()?;
 
             validate(&dispatch);
@@ -266,6 +283,7 @@ mod tests {
             rows: usize::MAX,
             lanes: 128,
         })?;
+
         kernel.bind(BufferId(1), Access::Read)?;
         assert!(kernel.bind(BufferId(1), Access::Atomic).is_err());
 

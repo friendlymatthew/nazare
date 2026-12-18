@@ -15,8 +15,10 @@ pub(super) fn scan(
         lanes.is_power_of_two(),
         "scan requires a power-of-two workgroup size"
     );
+
     let data = scan.bind(values, Access::ReadWrite)?;
     let sums = scan.bind(totals, Access::ReadWrite)?;
+
     scan.emit(format_args!(
         "
         var value = 0u;
@@ -74,10 +76,13 @@ mod tests {
             rows: 65,
             lanes: 64,
         };
+
         let scan_pass = scan(KernelBuilder::new(grid)?, BufferId(0), BufferId(1))?;
         let add = add_offsets(KernelBuilder::new(grid)?, BufferId(0), BufferId(1))?;
+
         validate(&scan_pass);
         validate(&add);
+
         assert_eq!(scan_pass.workgroups, 2);
         assert!(scan_pass.source.contains("prefix: array<u32, 64>"));
         assert!(scan_pass.source.contains("distance < 64u"));
@@ -87,7 +92,9 @@ mod tests {
             rows: 65,
             lanes: 48,
         })?;
+
         assert!(scan(invalid, BufferId(0), BufferId(1)).is_err());
+
         Ok(())
     }
 }

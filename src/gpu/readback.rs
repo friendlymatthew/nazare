@@ -19,13 +19,17 @@ impl Readback {
 
         for (id, requested) in outputs {
             let copy = copies.get_mut(id).context("unknown output buffer")?;
+
             if copy.is_some() {
                 continue;
             }
 
             let buffer = &buffers[id];
+
             ensure!(buffer.device == gpu.device, "buffer belongs to another gpu");
+
             let bytes = requested.unwrap_or(buffer.byte_len());
+
             ensure!(
                 bytes <= buffer.byte_len(),
                 "readback exceeds buffer capacity"
@@ -34,6 +38,7 @@ impl Readback {
             let end = size
                 .checked_add(bytes.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT))
                 .context("readback size overflow")?;
+
             *copy = Some((buffer.buffer.clone(), size..end));
             size = end;
         }
@@ -44,12 +49,14 @@ impl Readback {
         );
 
         let scope = gpu.device.push_error_scope(ErrorFilter::OutOfMemory);
+
         let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
             usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(error).context("creating readback buffer");
         }
@@ -62,6 +69,7 @@ impl Readback {
             if range.is_empty() {
                 continue;
             }
+
             encoder.copy_buffer_to_buffer(
                 buffer,
                 0,
@@ -79,6 +87,7 @@ impl Readback {
         decode: impl FnOnce(&[u32]) -> Result<T>,
     ) -> Result<T> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
         self.staging
             .map_async(wgpu::MapMode::Read, .., move |result| {
                 let _ = tx.send(result);
@@ -94,7 +103,9 @@ impl Readback {
             .get_mapped_range(..)
             .map_err(anyhow::Error::from)
             .and_then(|bytes| decode(bytemuck::cast_slice(&bytes)));
+
         self.staging.unmap();
+
         result
     }
 
@@ -136,17 +147,21 @@ mod tests {
             @compute @workgroup_size(1)
             fn main() { result[0] = arrayLength(&values); }
         ";
+
         let kernel = Kernel::new(&gpu, source.into(), &[&view, &size], 1)?;
 
         let buffers = [full, view, size];
+
         let readback = Readback::new(
             &gpu,
             &buffers,
             [2, 1, 0, 1].into_iter().map(|id| (id, None)),
         )?;
+
         assert_eq!(readback.staging.size(), 28);
 
         let index = submit(&gpu, &[kernel], &buffers[1..2], &readback);
+
         readback.map(&gpu, index, |data| {
             assert_eq!(readback.words(data, 0), [0, 0, 7, 7]);
             assert_eq!(readback.words(data, 1), [0, 0]);

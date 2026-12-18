@@ -16,7 +16,6 @@ pub struct PipelineId(pub usize);
 #[derive(Debug)]
 pub struct PhysicalPlan<'a> {
     pub pipelines: Vec<Pipeline<'a>>,
-    pub order: Option<super::OrderSchedule>,
 }
 
 /// operations that share one input stream without materializing intermediate rows
@@ -49,6 +48,8 @@ pub struct PhysicalColumn<'a> {
 pub enum Output<'a> {
     Aggregate(AggregatePlan<'a>),
     Materialize(ProjectionPlan<'a>),
+    /// Preserve the input buffers and produce a permutation of their row IDs.
+    Order(super::OrderSchedule),
 }
 
 #[derive(Debug)]
@@ -114,7 +115,9 @@ impl AccumulatorSet {
         }
 
         let id = AccumulatorId(self.states.len());
+
         self.states.push(accumulator);
+
         id
     }
 

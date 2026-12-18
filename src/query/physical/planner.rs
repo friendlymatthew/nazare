@@ -43,6 +43,7 @@ impl<'a> Rows<'a> {
         let Input::Scan { row_count, .. } = self.input else {
             anyhow::bail!("unknown input row count")
         };
+
         Ok(row_count)
     }
 
@@ -50,6 +51,7 @@ impl<'a> Rows<'a> {
         let ExprRange::Word(domain) = self.range(expr)? else {
             anyhow::bail!("scaled arithmetic may overflow a 32-bit value")
         };
+
         Ok(domain)
     }
 
@@ -58,9 +60,11 @@ impl<'a> Rows<'a> {
         let domain = match expr {
             Expr::Column { id, .. } => {
                 let binding = self.columns.get(id).context("unknown column")?;
+
                 if let Some(definition) = binding.definition {
                     self.definitions.insert(*id, definition);
                 }
+
                 binding.domain
             }
             Expr::Binary {
@@ -79,6 +83,7 @@ impl<'a> Rows<'a> {
             }
             Expr::Literal(value) => literal_domain(value),
         };
+
         Ok(ExprRange::Word(domain))
     }
 
@@ -132,12 +137,25 @@ impl<'a> PhysicalPlanner<'a> {
             LogicalPlan::OrderBy { input, keys } => (input.as_ref(), keys.as_slice()),
             _ => (logical, &[][..]),
         };
+
         let pipeline = self.plan_node(input)?;
-        let plan = PhysicalPlan {
-            order: OrderPlanner::new(&pipeline, self.limits).plan(keys)?,
-            pipelines: vec![pipeline],
-        };
+        let order = OrderPlanner::new(&pipeline, self.limits).plan(keys)?;
+        let mut pipelines = vec![pipeline];
+
+        if let Some(schedule) = order {
+            pipelines.push(Pipeline {
+                input: Input::Intermediate {
+                    pipeline: PipelineId(0),
+                },
+                definitions: BTreeMap::new(),
+                output: Output::Order(schedule),
+            });
+        }
+
+        let plan = PhysicalPlan { pipelines };
+
         plan.validate()?;
+
         Ok(plan)
     }
 
@@ -152,13 +170,16 @@ impl<'a> PhysicalPlanner<'a> {
                 let mut rows = self.plan_rows(node)?;
                 let predicates = std::mem::take(&mut rows.predicates);
                 let compaction = (!predicates.is_empty()).then_some(self.compaction);
+
                 let fields = rows
                     .fields
                     .iter()
                     .map(|&field| (field, rows.columns[&field.id].definition));
+
                 let scheduler = ProjectionScheduler::new(rows.context(self.limits)?);
                 let projection =
                     ProjectionPlanner::new(compaction).plan(fields, scheduler, predicates)?;
+
                 Ok(rows.finish(Output::Materialize(projection)))
             }
         }
@@ -195,6 +216,7 @@ impl<'a> PhysicalPlanner<'a> {
         let mut rows = self.plan_rows(input)?;
         rows.resolve(predicate)?;
         rows.predicates.push(predicate);
+
         Ok(rows)
     }
 
@@ -205,6 +227,7 @@ impl<'a> PhysicalPlanner<'a> {
     ) -> Result<Rows<'a>> {
         let mut rows = self.plan_rows(input)?;
         rows.fields.clear();
+
         for assignment in assignments {
             let field = &assignment.output;
             ensure!(
@@ -216,6 +239,7 @@ impl<'a> PhysicalPlanner<'a> {
             let binding = match &assignment.expr {
                 Expr::Column { id, .. } => {
                     let source = rows.columns.get(id).context("unknown column")?;
+
                     Binding {
                         definition: source.definition.or(Some(&assignment.expr)),
                         domain: source.domain,
@@ -230,6 +254,7 @@ impl<'a> PhysicalPlanner<'a> {
                 rows.columns.insert(field.id, binding).is_none(),
                 "duplicate column id"
             );
+
             rows.fields.push(field);
         }
 
@@ -264,6 +289,7 @@ impl<'a> PhysicalPlanner<'a> {
                 bindings.insert(scan.output.id, binding).is_none(),
                 "duplicate column id"
             );
+
             physical_columns.push(PhysicalColumn {
                 output: &scan.output,
                 column,
@@ -330,6 +356,7 @@ mod tests {
             "select city as place, population from places order by place, 2 desc",
         )?;
         let plan = planner.plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=2
@@ -340,13 +367,16 @@ mod tests {
             Outputs
               place = Existing(#3)
               population = Existing(#4)
+        Pipeline 1
+          Read pipeline 0
           OrderBy
             output[0] ASC
             output[1] DESC
             BitonicSort rows=2 lanes=2 groups=1
         ");
+
         let global = optimize(&catalog, "select count(*) as n from places order by n")?;
-        assert!(planner.plan(&global)?.order.is_none());
+        assert_eq!(planner.plan(&global)?.pipelines.len(), 1);
 
         for sql in [
             "select city from places order by country",
@@ -357,6 +387,31 @@ mod tests {
         ] {
             assert!(optimize(&catalog, sql).is_err(), "{sql}");
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn validates_order_pipeline_dependency() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let key = Column::upload_packed(&gpu, group_key(IntegerType::U32), &[2, 1])?;
+        catalog.register("items", Table::new([key])?)?;
+
+        let logical = optimize(&catalog, "select k from items order by k")?;
+        let mut plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+
+        for id in [1, 2] {
+            plan.pipelines[1].input = Input::Intermediate {
+                pipeline: PipelineId(id),
+            };
+
+            assert!(plan.validate().is_err());
+        }
+
+        plan.pipelines.swap(0, 1);
+        assert!(plan.validate().is_err());
+
         Ok(())
     }
 
@@ -366,22 +421,35 @@ mod tests {
         let mut catalog = Catalog::default();
         let key = Column::upload_packed(&gpu, group_key(IntegerType::U32), &[1; 513])?;
         catalog.register("items", Table::new([key])?)?;
+
         let logical = optimize(&catalog, "select k from items order by k")?;
         let planner = PhysicalPlanner::new(&catalog);
         let mut plan = planner.plan(&logical)?;
-        let order = plan.order.as_mut().unwrap();
+        let Output::Order(order) = &mut plan.pipelines[1].output else {
+            panic!("expected order pipeline")
+        };
+
         assert_eq!(order.merge_widths, [256, 512]);
         order.merge_widths.pop();
+
         assert!(plan.validate().is_err());
+
         let mut plan = planner.plan(&logical)?;
-        plan.order.as_mut().unwrap().passes[0].keys[0].source = OrderSource::Projection(1);
+        let Output::Order(order) = &mut plan.pipelines[1].output else {
+            panic!("expected order pipeline")
+        };
+
+        order.passes[0].keys[0].source = OrderSource::Projection(1);
         assert!(plan.validate().is_err());
+
         let limits = GpuLimits {
             max_storage_buffer_bytes: 512,
             ..Default::default()
         };
+
         let error = planner.with_limits(limits).plan(&logical).unwrap_err();
         assert!(error.to_string().contains("order by"), "{error}");
+
         Ok(())
     }
 
@@ -393,18 +461,24 @@ mod tests {
             name: "price".into(),
             data_type: DataType::integer(IntegerType::I32, 2),
         };
+
         let values = [-1_000_000_000i32, 1_000_000_000, 1_000_000_000];
+
         catalog.register(
             "items",
             Table::new([Column::upload_fixed(&gpu, price, &values)?])?,
         )?;
+
         let planner = PhysicalPlanner::new(&catalog);
+
         let logical = optimize(
             &catalog,
             "select sum(price * 0.02) as net, sum(price * 0.02 * 1.08) as charge,
                     avg(price * 0.02 * 1.08) as mean from items where price > 0",
         )?;
+
         let plan = planner.plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=3
@@ -423,10 +497,13 @@ mod tests {
               charge = @2
               mean = AVG(@2, @0)
         ");
+
         let Output::Aggregate(aggregate) = &plan.pipelines[0].output else {
             panic!("expected aggregate")
         };
+
         let states = aggregate.accumulators.as_slice();
+
         assert_eq!(
             states[1].data_type(),
             DataType::integer(IntegerType::I64, 4)
@@ -449,6 +526,7 @@ mod tests {
             let error = planner.plan(&logical).unwrap_err();
             assert!(error.to_string().contains("overflow"), "{sql}: {error}");
         }
+
         Ok(())
     }
 
@@ -460,12 +538,14 @@ mod tests {
             name: "k".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_packed(&gpu, key, &[1, 2, 1])?;
         catalog.register("items", Table::new([column])?)?;
 
         let planner = PhysicalPlanner::new(&catalog);
         let sql = "select count(*) as n, count(k) as copies from items";
         let global = optimize(&catalog, sql)?;
+
         insta::assert_snapshot!(planner.plan(&global)?, @"
         Pipeline 0
           Scan rows=3
@@ -480,6 +560,7 @@ mod tests {
 
         // the key is needed to form groups even though it isn't projected
         let grouped = optimize(&catalog, &format!("{sql} group by k"))?;
+
         insta::assert_snapshot!(planner.plan(&grouped)?, @"
         Pipeline 0
           Scan rows=3
@@ -506,12 +587,15 @@ mod tests {
             name: "qty".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, field, &[] as &[i32])?;
         catalog.register("orders", Table::new([column])?)?;
+
         let logical = optimize(
             &catalog,
             "select count(*) as n, sum(qty) as total from orders",
         )?;
+
         insta::assert_snapshot!(PhysicalPlanner::new(&catalog).plan(&logical)?, @"
         Pipeline 0
           Scan rows=0
@@ -527,6 +611,7 @@ mod tests {
               n = @0
               total = @1
         ");
+
         Ok(())
     }
 
@@ -538,8 +623,11 @@ mod tests {
             "select population + 1 as a, population + 2 as b from places",
         )?;
         let mut limits = GpuContext::noop().limits();
+
         limits.max_storage_bindings = 3;
+
         let planner = PhysicalPlanner::new(&catalog).with_limits(limits);
+
         insta::assert_snapshot!(planner.plan(&logical)?, @"
         Pipeline 0
           Scan rows=2
@@ -557,6 +645,7 @@ mod tests {
               a = Written(w0)
               b = Written(w1)
         ");
+
         Ok(())
     }
 
@@ -568,12 +657,15 @@ mod tests {
             name: "qty".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, field, &vec![1i32; 16385])?;
         catalog.register("orders", Table::new([column])?)?;
+
         let logical = optimize(
             &catalog,
             "select sum(qty) as total, count(*) as n from orders where qty > 0",
         )?;
+
         insta::assert_snapshot!(PhysicalPlanner::new(&catalog).plan(&logical)?, @"
         Pipeline 0
           Scan rows=16385
@@ -591,6 +683,7 @@ mod tests {
               total = @1
               n = @0
         ");
+
         Ok(())
     }
 
@@ -602,6 +695,7 @@ mod tests {
             "select population, population * 2 as doubled from places where population > 0",
         )?;
         let planner = PhysicalPlanner::new(&catalog).with_compaction(Compaction::WorkgroupAtomic);
+
         insta::assert_snapshot!(planner.plan(&logical)?, @"
         Pipeline 0
           Scan rows=2
@@ -618,6 +712,7 @@ mod tests {
               population = Written(w0)
               doubled = Written(w1)
         ");
+
         Ok(())
     }
 
@@ -630,6 +725,7 @@ mod tests {
                     avg(population * 2) as repeated, avg(population) as other
              from places where population > 0",
         )?;
+
         insta::assert_snapshot!(PhysicalPlanner::new(&catalog).plan(&logical)?, @"
         Pipeline 0
           Scan rows=2
@@ -650,6 +746,7 @@ mod tests {
               repeated = AVG(@1, @0)
               other = AVG(@2, @0)
         ");
+
         Ok(())
     }
 
@@ -662,7 +759,9 @@ mod tests {
                     max(population * 2) as largest, sum(population * 2) as repeated
              from places where population > 3000000",
         )?;
+
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=2
@@ -696,23 +795,28 @@ mod tests {
                     sum(population * 2) as doubled, sum(population) as repeated
              from places group by population",
         )?;
+
         // the full domain needs five words per bucket even with only two input rows
         let mut limits = GpuLimits {
             max_storage_buffer_bytes: 128 << 20,
             ..Default::default()
         };
+
         let error = PhysicalPlanner::new(&catalog)
             .with_group_strategy(GroupStrategy::Dense)
             .with_limits(limits)
             .plan(&logical)
             .unwrap_err();
+
         assert!(error.to_string().contains("dense group table"), "{error}");
 
         limits.max_storage_buffer_bytes = 7_000_001 * 5 * 4;
+
         let plan = PhysicalPlanner::new(&catalog)
             .with_group_strategy(GroupStrategy::Dense)
             .with_limits(limits)
             .plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=2
@@ -744,9 +848,11 @@ mod tests {
             name: "v".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let values = Column::upload_packed(gpu, value, &vec![1; key.row_count()])?;
         let mut catalog = Catalog::default();
         catalog.register("items", Table::new([key, values])?)?;
+
         Ok(catalog)
     }
 
@@ -768,6 +874,7 @@ mod tests {
                 max_storage_buffer_bytes: bytes,
                 ..Default::default()
             };
+
             Ok(PhysicalPlanner::new(&catalog)
                 .with_limits(limits)
                 .plan(&logical)?
@@ -793,6 +900,7 @@ mod tests {
         assert!(plan(&[0, 0, 1024, 1024], 64)?.contains("Sort radix_passes=0"));
         assert!(plan(&sparse, 32)?.contains("Sort radix_passes=11"));
         assert!(plan(&sparse, 31).is_err());
+
         Ok(())
     }
 
@@ -801,20 +909,24 @@ mod tests {
         let gpu = GpuContext::noop();
         let key = Column::upload_fixed(&gpu, group_key(IntegerType::I32), &[-3i32, 2, -3, 1])?;
         let catalog = grouped_items(&gpu, key)?;
+
         let logical = optimize(
             &catalog,
             "select k, sum(v * 2) as total, avg(v * 2) as mean, count(*) as n
             from items where v > 0 group by k order by mean desc, total, k, n, mean",
         )?;
+
         let mut limits = GpuLimits {
             max_storage_buffer_bytes: 6 * 3 * 4,
             max_storage_bindings: 5,
             ..Default::default()
         };
+
         let mut plan = PhysicalPlanner::new(&catalog)
             .with_group_strategy(GroupStrategy::Dense)
             .with_limits(limits)
             .plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=4
@@ -834,6 +946,8 @@ mod tests {
               total = @1
               mean = AVG(@1, @0)
               n = @0
+        Pipeline 1
+          Read pipeline 0
           OrderBy
             Pass 0
             @1 ASC
@@ -847,25 +961,33 @@ mod tests {
         ");
 
         // Count is available as a state, but cannot supply the sum for an average.
-        plan.order.as_mut().unwrap().passes[1].keys[0].source =
-            OrderSource::Average(AccumulatorId(0));
+        let Output::Order(order) = &mut plan.pipelines[1].output else {
+            panic!("expected order pipeline")
+        };
+
+        order.passes[1].keys[0].source = OrderSource::Average(AccumulatorId(0));
         assert!(plan.validate().is_err());
 
         limits.max_storage_bindings = 4;
+
         let error = PhysicalPlanner::new(&catalog)
             .with_group_strategy(GroupStrategy::Dense)
             .with_limits(limits)
             .plan(&logical)
             .unwrap_err();
+
         assert!(error.to_string().contains("group compaction"), "{error}");
 
         limits.max_storage_bindings = 3;
+
         let error = PhysicalPlanner::new(&catalog)
             .with_group_strategy(GroupStrategy::Dense)
             .with_limits(limits)
             .plan(&logical)
             .unwrap_err();
+
         assert!(error.to_string().contains("dense aggregation"), "{error}");
+
         Ok(())
     }
 
@@ -877,6 +999,7 @@ mod tests {
         let catalog = grouped_items(&gpu, key)?;
         let logical = optimize(&catalog, "select k from items group by k")?;
         let mut plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=2
@@ -892,9 +1015,11 @@ mod tests {
         ");
 
         use crate::query::physical::{AggregateSchedule, GroupExecution};
+
         let Output::Aggregate(aggregate) = &mut plan.pipelines[0].output else {
             unreachable!()
         };
+
         let AggregateSchedule::Grouped {
             execution: GroupExecution::Buckets(dense),
             ..
@@ -902,8 +1027,10 @@ mod tests {
         else {
             unreachable!()
         };
+
         dense.compact.rows = 1;
         assert!(plan.validate().is_err());
+
         Ok(())
     }
 
@@ -913,6 +1040,7 @@ mod tests {
         let key = Column::upload_fixed::<i32>(&gpu, group_key(IntegerType::I32), &[])?;
         let catalog = grouped_items(&gpu, key)?;
         let logical = optimize(&catalog, "select k, count(*) as n from items group by k")?;
+
         insta::assert_snapshot!(PhysicalPlanner::new(&catalog).plan(&logical)?, @"
         Pipeline 0
           Scan rows=0
@@ -925,6 +1053,7 @@ mod tests {
               k = #0
               n = @0
         ");
+
         Ok(())
     }
 
@@ -932,6 +1061,7 @@ mod tests {
     fn dense_grouping_requires_a_proven_addressable_domain() -> Result<()> {
         let gpu = GpuContext::noop();
         let key = || group_key(IntegerType::I32);
+
         for (column, expected) in [
             (
                 Column::fixed_width(key(), gpu.upload_buffer(&[1i32, 2])?)?,
@@ -952,8 +1082,10 @@ mod tests {
                 .with_group_strategy(GroupStrategy::Dense)
                 .plan(&logical)
                 .unwrap_err();
+
             assert!(error.to_string().contains(expected), "{error}");
         }
+
         Ok(())
     }
 
@@ -965,6 +1097,7 @@ mod tests {
             "select country, city, country as name from places",
         )?;
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=2
@@ -982,6 +1115,7 @@ mod tests {
         let [pipeline] = plan.pipelines.as_slice() else {
             panic!("expected one pipeline");
         };
+
         let Input::Scan { columns, row_count } = &pipeline.input else {
             panic!("expected scan");
         };
@@ -991,6 +1125,7 @@ mod tests {
         let Output::Materialize(projection) = &pipeline.output else {
             panic!("expected materialization")
         };
+
         assert!(matches!(projection.schedule.rows, ProjectionRows::Input));
         assert_eq!(projection.outputs.len(), columns.len());
 
@@ -1000,8 +1135,10 @@ mod tests {
         else {
             panic!("expected folded projection");
         };
+
         let stored = catalog.table_by_name("places").unwrap().columns();
         assert_eq!(columns.len(), 3);
+
         for (i, source) in [2, 1, 2].into_iter().enumerate() {
             assert!(ptr::eq(projection.outputs[i].field, columns[i].output));
             assert!(ptr::eq(columns[i].output, &outputs[i].output));
@@ -1019,6 +1156,7 @@ mod tests {
         let catalog = places()?;
         let logical = optimize(&catalog, "select city from places where country = 'France'")?;
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+
         insta::assert_snapshot!(plan, @r#"
         Pipeline 0
           Scan rows=2
@@ -1040,6 +1178,7 @@ mod tests {
         let [pipeline] = plan.pipelines.as_slice() else {
             panic!("expected one pipeline");
         };
+
         let Input::Scan { columns, .. } = &pipeline.input else {
             panic!("expected scan");
         };
@@ -1052,6 +1191,7 @@ mod tests {
         let LogicalPlan::Projection { assignments, .. } = &logical else {
             panic!("expected projection")
         };
+
         let [assignment] = assignments.as_slice() else {
             panic!("expected a single assignment")
         };
@@ -1059,6 +1199,7 @@ mod tests {
         let Output::Materialize(projection) = &pipeline.output else {
             panic!("expected materialization")
         };
+
         assert_eq!(projection.outputs.len(), 1);
         assert!(ptr::eq(projection.outputs[0].field, &assignment.output));
         assert!(
@@ -1078,6 +1219,7 @@ mod tests {
             "select city as place, population > 3000000 as large, city from places",
         )?;
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=2
@@ -1094,14 +1236,17 @@ mod tests {
               large = Written(w0)
               city = Existing(#1)
         ");
+
         let pipeline = &plan.pipelines[0];
 
         let LogicalPlan::Projection { assignments, .. } = &logical else {
             panic!("expected a projection");
         };
+
         let Output::Materialize(projection) = &pipeline.output else {
             panic!("expected materialization")
         };
+
         assert_eq!(projection.outputs.len(), 3);
         assert!(ptr::eq(projection.outputs[1].field, &assignments[1].output));
         assert!(matches!(projection.schedule.rows, ProjectionRows::Input));
@@ -1118,7 +1263,9 @@ mod tests {
             "select population, population * 2 as a, population as size, population * 2 as b
              from places where population > 1",
         )?;
+
         let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+
         insta::assert_snapshot!(plan, @"
         Pipeline 0
           Scan rows=2
@@ -1139,6 +1286,7 @@ mod tests {
               size = Written(w0)
               b = Written(w1)
         ");
+
         Ok(())
     }
 
@@ -1151,10 +1299,13 @@ mod tests {
             name: "x".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, field, &[1i32; 129])?;
         catalog.register("items", Table::new([column])?)?;
+
         let logical = optimize(&catalog, "select sum(x) from items")?;
         let planner = PhysicalPlanner::new(&catalog);
+
         for (lanes, expected) in [
             (0, "workgroup size"),
             (64, "row count"),
@@ -1164,17 +1315,21 @@ mod tests {
             let Output::Aggregate(aggregate) = &mut plan.pipelines[0].output else {
                 unreachable!()
             };
+
             let AggregateSchedule::Reduce { rows, partials, .. } = &mut aggregate.schedule else {
                 unreachable!()
             };
+
             if lanes == rows.lanes {
                 partials.clear();
             } else {
                 rows.lanes = lanes;
             }
+
             let error = plan.validate().unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
+
         Ok(())
     }
 
@@ -1187,21 +1342,27 @@ mod tests {
             "select population from places where population > 0",
         )?;
         let planner = PhysicalPlanner::new(&catalog);
+
         let reject = |change: fn(&mut ProjectionSchedule<'_>), expected: &str| -> Result<()> {
             let mut plan = planner.plan(&logical)?;
             let Output::Materialize(projection) = &mut plan.pipelines[0].output else {
                 unreachable!()
             };
+
             change(&mut projection.schedule);
+
             let error = plan.validate().unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
+
             Ok(())
         };
+
         reject(
             |s| {
                 let ProjectionOp::Select { selection, .. } = &mut s.stages[0].1 else {
                     unreachable!()
                 };
+
                 selection.bitmap = TempId(usize::MAX);
             },
             "temporary",
@@ -1211,6 +1372,7 @@ mod tests {
                 let ProjectionOp::Project { writes, .. } = &mut s.stages[2].1 else {
                     unreachable!()
                 };
+
                 writes.push(WriteId(0));
             },
             "duplicate word write",
@@ -1233,6 +1395,7 @@ mod tests {
             },
             "write alias",
         )?;
+
         Ok(())
     }
 
@@ -1252,8 +1415,11 @@ mod tests {
             max_storage_bindings: 3,
             ..Default::default()
         };
+
         let planner = PhysicalPlanner::new(&catalog).with_limits(limits);
+
         planner.plan(&aggregate)?;
+
         assert!(
             planner
                 .plan(&projection)
@@ -1262,7 +1428,9 @@ mod tests {
                 .contains("bindings")
         );
         limits.max_storage_bindings = 2;
+
         let planner = PhysicalPlanner::new(&catalog).with_limits(limits);
+
         assert!(
             planner
                 .plan(&aggregate)
@@ -1276,7 +1444,9 @@ mod tests {
             max_storage_buffer_bytes: 12,
             ..Default::default()
         };
+
         let planner = PhysicalPlanner::new(&catalog).with_limits(limits);
+
         assert!(
             planner
                 .plan(&aggregate)
@@ -1289,11 +1459,14 @@ mod tests {
             max_workgroup_storage_bytes: 1024,
             ..Default::default()
         };
+
         let planner = PhysicalPlanner::new(&catalog).with_limits(limits);
+
         for logical in [&aggregate, &projection] {
             let error = planner.plan(logical).unwrap_err();
             assert!(error.to_string().contains("workgroup memory"), "{error}");
         }
+
         Ok(())
     }
 
@@ -1308,6 +1481,7 @@ mod tests {
             let LogicalPlan::Projection { assignments, .. } = &mut invalid else {
                 panic!("expected projection")
             };
+
             modify(assignments);
             assert_eq!(planner.plan(&invalid).unwrap_err().to_string(), expected);
         };
@@ -1332,6 +1506,7 @@ mod tests {
             let LogicalPlan::Scan { columns, .. } = &mut invalid else {
                 panic!("expected scan");
             };
+
             columns[0].source_index = index;
 
             let error = PhysicalPlanner::new(&catalog).plan(&invalid).unwrap_err();
@@ -1339,6 +1514,7 @@ mod tests {
         }
 
         catalog.remove("places").unwrap();
+
         let error = PhysicalPlanner::new(&catalog).plan(&logical).unwrap_err();
         assert!(error.to_string().contains("no longer exists"), "{error}");
 

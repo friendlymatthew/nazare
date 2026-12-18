@@ -22,6 +22,7 @@ def create_table(table, schema, folder):
         if p.stem == table or p.stem[len(table) :].isdigit()
     )
     paths = ", ".join("'" + str(p).replace("'", "''") + "'" for p in files)
+
     return (
         f"CREATE TABLE {table} AS SELECT * FROM read_json([{paths}], "
         f"format='newline_delimited', compression='none', columns={schema})"
@@ -37,16 +38,19 @@ def ingest(db, folder):
                 db.sql("DROP TABLE hits")
                 print(count, flush=True)
                 continue
+
             elapsed = 0
             for _ in range(int(request)):
                 elapsed += plan.elapsed_ns()
                 db.sql("DROP TABLE hits")
+
             print(elapsed, flush=True)
 
 
 def load_tpch(db, sf):
     db.sql("INSTALL tpch; LOAD tpch")
     db.sql(f"CALL dbgen(sf={sf})")
+
     # Match the benchmark projection and decimal widths before compression.
     for table, schema in TABLES.items():
         fields = ", ".join(
@@ -58,11 +62,13 @@ def load_tpch(db, sf):
 def load(db, suite, source):
     db.sql("ATTACH ':memory:' AS native (COMPRESS)")
     db.sql("USE native")
+
     if suite == "tpch":
         load_tpch(db, int(source))
     else:
         for table, schema in {"hits": HITS, "cohort": COHORT}.items():
             db.sql(create_table(table, schema, Path(source)))
+
     db.sql("CHECKPOINT native")
 
 
@@ -73,6 +79,7 @@ def verify(q, rows, expected):
             if any(Decimal(a[1]) < Decimal(b[1]) for a, b in zip(result, result[1:])):
                 raise ValueError("Q11 values out of order")
             result.sort(key=lambda row: int(row[0]))
+
     floats = {1: (6, 7, 8), 8: (1,), 14: (0,), 17: (0,)}
     decimals = {
         1: (2, 3, 4, 5),
@@ -89,10 +96,12 @@ def verify(q, rows, expected):
         19: (0,),
         22: (2,),
     }
+
     for row, reference in zip(rows, expected, strict=True):
         for i, (actual, value) in enumerate(zip(row, reference, strict=True)):
             if actual == ("NULL" if value is None else value):
                 continue
+
             if i in floats.get(q, ()):
                 if math.isclose(
                     float(actual), float(value), rel_tol=1e-12 if q == 17 else 2e-15
@@ -125,6 +134,7 @@ def host_summary():
             return f"{model} ({cpus}, {int(ram) / 2**30:g} GiB RAM)"
         except (OSError, ValueError, subprocess.CalledProcessError):
             pass
+
     host = platform.processor() or platform.machine()
     logical = os.cpu_count()
     return f"{host} ({logical} logical CPUs)" if logical else host
@@ -137,11 +147,13 @@ def configuration(db, suite, source):
         text=True,
     )[0]
     optimizer = "Default optimizers" if not disabled else "Custom optimizers"
+
     if suite == "tpch":
         workload = f"TPC-H SF{source}"
     else:
         rows = db.sql("SELECT count(*) FROM hits")[0][0]
         workload = f"ClickBench-derived ({rows:,} hits)"
+
     return [
         workload,
         host_summary(),
@@ -153,13 +165,17 @@ def configuration(db, suite, source):
 def main(suite, source):
     with database() as db:
         db.sql("SET threads=18; SET memory_limit='30GiB'")
+
         if suite == "ingest":
             return ingest(db, Path(source))
+
         load(db, suite, source)
+
         request = sys.stdin.readline()
         if request.strip() == "config":
             print(json.dumps(configuration(db, suite, source)), flush=True)
             request = sys.stdin.readline()
+
         while request:
             q, sql, rows = json.loads(request)
             with db.prepared(sql) as plan:

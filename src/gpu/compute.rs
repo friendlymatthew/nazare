@@ -30,6 +30,7 @@ impl Kernel {
             label: None,
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
+
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
             layout: None,
@@ -38,6 +39,7 @@ impl Kernel {
             compilation_options: Default::default(),
             cache: None,
         });
+
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(error).context("compiling generated kernel");
         }
@@ -56,11 +58,13 @@ impl Kernel {
             .collect();
 
         let scope = device.push_error_scope(ErrorFilter::Validation);
+
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
+
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(error).context("binding kernel resources");
         }
@@ -94,5 +98,6 @@ pub(crate) fn submit(
     }
 
     readback.encode_copies(&mut encoder);
+
     gpu.queue.submit([encoder.finish()])
 }

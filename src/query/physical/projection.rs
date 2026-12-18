@@ -35,12 +35,14 @@ impl<'a> ProjectionPlanner<'a> {
                         self.register_write(ProjectionWrite::Compute(id))
                     }
                 };
+
                 ProjectionOutput { field, source }
             })
             .collect();
 
         let expressions = self.expressions.finish();
         let schedule = scheduler.plan(self.compaction, predicates, &expressions, &self.writes)?;
+
         Ok(ProjectionPlan {
             schedule,
             expressions,
@@ -65,6 +67,7 @@ impl<'a> ProjectionPlanner<'a> {
                 self.writes.push(write);
                 self.writes.len() - 1
             });
+
         ProjectionSource::Written(WriteId(index))
     }
 }

@@ -20,6 +20,7 @@ fn main() -> Result<()> {
         for path in &paths {
             let mut file = File::open(path)?;
             let mut magic = [0; 2];
+
             file.read_exact(&mut magic)?;
 
             ensure!(
@@ -38,9 +39,11 @@ fn main() -> Result<()> {
         let rows = read()?.row_count();
 
         ensure!(rows > 0, "no hits loaded");
+
         eprintln!("{rows} rows, {bytes} bytes");
 
         let mut group = c.benchmark_group("ingest");
+
         group.throughput(Throughput::Bytes(bytes));
         group.sample_size(10).sampling_mode(SamplingMode::Flat);
 
@@ -51,6 +54,7 @@ fn main() -> Result<()> {
                 for _ in 0..n {
                     let start = Instant::now();
                     let table = read().unwrap();
+
                     elapsed += start.elapsed();
 
                     assert_eq!(table.row_count(), rows);

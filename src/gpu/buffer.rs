@@ -11,6 +11,7 @@ pub struct RawBuffer {
 impl RawBuffer {
     pub(crate) fn view(&self, byte_len: u64) -> Self {
         assert!(byte_len <= self.allocated_bytes());
+
         Self {
             byte_len,
             ..self.clone()

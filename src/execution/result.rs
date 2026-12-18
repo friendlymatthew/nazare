@@ -31,6 +31,7 @@ pub(super) fn output_ranges(
     bytes: impl Fn(usize) -> Option<u64>,
 ) -> impl Iterator<Item = (usize, Option<u64>)> {
     let rows = rows as u64;
+
     output.layouts().flat_map(move |layout| {
         let (first, second) = match layout {
             BufferLayout::Constant(_) => (None, None),
@@ -50,6 +51,7 @@ pub(super) fn output_ranges(
                 Some((values.0, byte_count.and_then(|id| bytes(id.0)))),
             ),
         };
+
         first.into_iter().chain(second)
     })
 }
@@ -61,6 +63,7 @@ pub(super) fn decode_rows<'a>(
 ) -> Result<QueryResult> {
     let order = layout.order().filter(|_| count > 0).map(&words);
     let indices = (0..count).map(|i| order.map_or(i, |ids| ids[i] as usize));
+
     match layout {
         OutputLayout::Projection { columns, .. } => decode_projection(columns, indices, words),
         OutputLayout::Aggregate {
@@ -99,6 +102,7 @@ fn decode_projection<'a>(
             .iter()
             .map(|column| decode_column(column, row, &words))
             .collect::<Result<_>>()?;
+
         rows.push(values);
     }
 
@@ -119,6 +123,7 @@ fn decode_aggregate<'a>(
 
     for row in indices {
         decoded.clear();
+
         for state in states {
             decoded.push(decode_value(
                 state.layout,
@@ -130,13 +135,16 @@ fn decode_aggregate<'a>(
         }
 
         decoded_keys.clear();
+
         for key in keys {
             decoded_keys.push((key.id, decode_column(&key.column, row, &words)?));
         }
+
         let finalizer = Finalizer {
             keys: &decoded_keys,
             states: &decoded,
         };
+
         rows.push(
             outputs
                 .iter()
@@ -179,6 +187,7 @@ impl Finalizer<'_> {
         else {
             bail!("expected an unsigned row count")
         };
+
         if count == 0 {
             return Ok(ScalarValue::Null(DataType::Float64));
         }
@@ -188,6 +197,7 @@ impl Finalizer<'_> {
             ScalarValue::U64 { units, scale } => (units as f64, scale),
             _ => bail!("expected an integer sum"),
         };
+
         Ok(ScalarValue::F64(
             total / count as f64 / 10f64.powi(i32::from(scale)),
         ))
@@ -210,6 +220,7 @@ fn decode_value<'a>(
             stride,
         } => {
             let data = &words(values)[row * stride..];
+
             if offset == 0 {
                 ScalarValue::from(u64::from(data[0]))
             } else if data[0] == 0 {
@@ -219,6 +230,7 @@ fn decode_value<'a>(
                 if ty.fixed_width_bytes() == Some(8) {
                     bits |= u64::from(data[offset + 1]) << 32;
                 }
+
                 scalar(ty, bits)?
             }
         }
@@ -236,6 +248,7 @@ fn decode_value<'a>(
                     .values()
                     .get(value as usize)
                     .context("invalid dictionary code")?;
+
                 ScalarValue::Utf8(label.clone())
             } else {
                 scalar(ty, value)?
@@ -248,6 +261,7 @@ fn decode_value<'a>(
             let bytes = bytemuck::cast_slice::<u32, u8>(words(values));
             let range = offsets[row] as usize..offsets[row + 1] as usize;
             let text = bytes.get(range).context("invalid string offsets")?;
+
             ScalarValue::from(std::str::from_utf8(text)?)
         }
     })
@@ -295,6 +309,7 @@ mod tests {
         let count = AccumulatorId(0);
         let sum = AccumulatorId(1);
         let average = FinalizeExpr::Average { sum, count };
+
         let state = |kind, offset| AggregateState {
             data_type: DataType::integer(kind, 0),
             layout: BufferLayout::Aggregate {
@@ -303,6 +318,7 @@ mod tests {
                 stride: 3,
             },
         };
+
         let output = |name: &str, data_type, value| AggregateOutput {
             field: Field {
                 name: name.into(),
@@ -311,6 +327,7 @@ mod tests {
             .into(),
             value,
         };
+
         let layout = OutputLayout::Aggregate {
             order: None,
             keys: Vec::new(),
@@ -331,11 +348,13 @@ mod tests {
             ],
             row_count: RowCount::Known(2),
         };
+
         let reads = Cell::new(0);
         let result = decode_rows(&layout, 2, |_| {
             reads.set(reads.get() + 1);
             &[2, 5, 0, 0, 0, 0]
         })?;
+
         assert_eq!(reads.get(), 4);
         assert_eq!(
             result.rows[0],
@@ -355,6 +374,7 @@ mod tests {
                 ScalarValue::from(0u64),
             ]
         );
+
         Ok(())
     }
 }

@@ -92,6 +92,7 @@ impl fmt::Display for ScalarValue {
                 let date = Span::new()
                     .try_days(*days)
                     .and_then(|span| UNIX_EPOCH.checked_add(span));
+
                 return match date {
                     Ok(date) => date.fmt(f),
                     Err(_) => days.fmt(f),
@@ -100,18 +101,24 @@ impl fmt::Display for ScalarValue {
             Self::Timestamp(micros) => return micros.fmt(f),
             Self::Utf8(text) => return f.write_str(text),
         };
+
         if scale == 0 {
             return units.fmt(f);
         }
+
         if units < 0 {
             f.write_str("-")?;
         }
+
         let digits = units.unsigned_abs().to_string();
         let places = usize::from(scale);
+
         if places >= digits.len() {
             return write!(f, "0.{digits:0>places$}");
         }
+
         let (whole, fraction) = digits.split_at(digits.len() - places);
+
         write!(f, "{whole}.{fraction}")
     }
 }
@@ -154,6 +161,7 @@ mod tests {
         assert_eq!(ScalarValue::from(true), ScalarValue::Boolean(true));
 
         let text = String::from("café");
+
         assert_eq!(
             ScalarValue::from(text.as_str()),
             ScalarValue::Utf8(text.clone())
@@ -165,6 +173,7 @@ mod tests {
     fn date_display_preserves_days_outside_the_calendar_range() {
         assert_eq!(ScalarValue::Date(-1).to_string(), "1969-12-31");
         assert_eq!(ScalarValue::Date(0).to_string(), "1970-01-01");
+
         for days in [i32::MIN, i32::MAX] {
             assert_eq!(ScalarValue::Date(days).to_string(), days.to_string());
         }
@@ -208,6 +217,7 @@ mod tests {
             ),
         ] {
             let ty = DataType::integer(kind, scale);
+
             assert_eq!(value.data_type(), ty);
             assert_eq!(value.to_string(), text);
             assert_eq!(ScalarValue::Null(ty).data_type(), ty);

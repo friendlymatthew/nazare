@@ -15,10 +15,12 @@ pub(in crate::compiler) fn compile(
     let mut ranks = None;
     for (index, pass) in schedule.passes.iter().enumerate() {
         let final_pass = index + 1 == schedule.passes.len();
+
         ranks = Some(sort_pass(
             compiler, output, schedule, pass, ranks, final_pass,
         )?);
     }
+
     Ok(ranks.expect("validated order schedule"))
 }
 
@@ -45,12 +47,16 @@ fn sort_pass(
         (grid.lanes + 1) * 4 <= compiler.limits.max_workgroup_storage_bytes,
         "insufficient workgroup memory for order by"
     );
+
     let mut kernel = KernelBuilder::new(grid)?;
+
     compare::emit(compiler, &mut kernel, output, pass, grid, ranks)?;
+
     let count = match output.row_count() {
         RowCount::Known(_) => "params[0]".to_owned(),
         RowCount::Computed(id) => format!("{}[0]", kernel.bind(id, Access::Read)?),
     };
+
     kernel.emit(format_args!("let n = {count};"));
 
     let bytes = grid.rows as u64 * 4;
@@ -59,6 +65,7 @@ fn sort_pass(
     let dst = local.bind(order, Access::ReadWrite)?;
     let lanes = grid.lanes;
     let write = store(&dst, "row", !final_pass && schedule.merge_widths.is_empty());
+
     // Pad the last block with a sentinel that sorts after every live row.
     local.emit(format_args!(
         "
@@ -75,7 +82,9 @@ fn sort_pass(
         }}
         if row < n {{ {write} }}"
     ));
+
     let shared = format!("var<workgroup> ids: array<u32, {lanes}>;");
+
     compiler.dispatches.push(local.finish_blocks(&shared)?);
 
     for &width in &schedule.merge_widths {
@@ -86,6 +95,7 @@ fn sort_pass(
         let inverse = !final_pass && schedule.merge_widths.last() == Some(&width);
         let write = store(&dst, "position", inverse);
         let width = merge.parameter(width);
+
         // Each row keeps its rank in its own run and finds its rank in the other.
         merge.emit(format_args!(
             "
@@ -110,5 +120,6 @@ fn sort_pass(
         compiler.dispatches.push(merge.finish()?);
         order = next;
     }
+
     Ok(order)
 }

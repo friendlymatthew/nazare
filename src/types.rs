@@ -32,11 +32,13 @@ impl DataType {
         let Self::Integer { kind, scale } = self else {
             return None;
         };
+
         let wide = match kind {
             IntegerType::I32 => IntegerType::I64,
             IntegerType::U32 => IntegerType::U64,
             _ => return None,
         };
+
         Some(Self::integer(wide, scale))
     }
 

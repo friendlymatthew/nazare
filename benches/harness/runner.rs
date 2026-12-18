@@ -22,6 +22,7 @@ pub fn run(suite: &str, bench: fn(&mut Criterion, bool) -> Result<()>) -> Result
             duckdb = true;
         } else if suite == "tpch" && arg == "--sf" {
             let value = args.next().context("--sf requires a positive integer")?;
+
             sf = Some(
                 value
                     .to_string_lossy()
@@ -62,8 +63,10 @@ pub fn run(suite: &str, bench: fn(&mut Criterion, bool) -> Result<()>) -> Result
     let mut criterion = Criterion::default()
         .output_directory(&chart::home())
         .configure_from_args();
+
     bench(&mut criterion, paired)?;
     criterion.final_summary();
+
     Ok(())
 }
 
@@ -78,6 +81,7 @@ pub fn folder(key: &str, default: &str) -> Result<PathBuf> {
     );
 
     eprintln!("input: {}", folder.display());
+
     Ok(folder)
 }
 
@@ -98,6 +102,7 @@ pub fn measure(
             Ok(lines)
         })
         .transpose()?;
+
     let start = std::time::SystemTime::now();
     let mut group = c.benchmark_group(suite);
 
@@ -120,6 +125,7 @@ pub fn measure(
                 for _ in 0..n {
                     let start = Instant::now();
                     let result = pollster::block_on(plan.execute());
+
                     elapsed += start.elapsed();
                     std::hint::black_box(result.unwrap());
                 }
@@ -136,8 +142,10 @@ pub fn measure(
     }
 
     group.finish();
+
     if let Some(config) = config {
         chart::report(suite, queries, start, &config)?;
     }
+
     Ok(())
 }

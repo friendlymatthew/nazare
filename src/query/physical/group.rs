@@ -38,15 +38,18 @@ impl<'a> GroupPlanner<'a> {
         let mut columns = Vec::with_capacity(keys.len());
         let (output, projected) = projection(keys, outputs)?;
         let mut key_reads = HashSet::new();
+
         for &id in keys {
             let (column, buffer) = context.group_key(id)?;
             check_key(column)?;
             columns.push(column);
             reads.insert(buffer);
+
             if projected.contains(&id) {
                 key_reads.insert(buffer);
             }
         }
+
         Ok(Self {
             context,
             keys,
@@ -63,10 +66,12 @@ impl<'a> GroupPlanner<'a> {
         if self.context.rows == 0 {
             return Ok(GroupExecution::Empty);
         }
+
         let plan = match strategy {
             GroupStrategy::Auto => self.choose()?,
             explicit => self.candidate(explicit)?,
         };
+
         Ok(GroupExecution::Buckets(plan))
     }
 
@@ -74,6 +79,7 @@ impl<'a> GroupPlanner<'a> {
         // tolerate one workgroup of gaps, otherwise compare against the hash table size
         let dense = self.candidate(GroupStrategy::Dense);
         let threshold = self.context.rows.saturating_mul(2).max(BLOCK);
+
         if matches!(&dense, Ok(plan) if plan.buckets() <= threshold) {
             return dense;
         }
@@ -83,6 +89,7 @@ impl<'a> GroupPlanner<'a> {
         } else {
             [GroupStrategy::Hash, GroupStrategy::Sort]
         };
+
         self.candidate(first)
             .or_else(|_| self.candidate(second))
             .or_else(|error| {
@@ -95,19 +102,24 @@ impl<'a> GroupPlanner<'a> {
             rows: self.context.rows,
             lanes: BLOCK,
         };
+
         let (method, buckets) = schedule_method(strategy, self.keys, &self.columns, aggregate)?;
         let words = buckets
             .checked_mul(self.state_words + method.header_words())
             .context("group table size overflow")?;
+
         ensure!(
             u32::try_from(words).is_ok(),
             "group table exceeds 32-bit indexing"
         );
+
         let name = strategy.name();
+
         self.context
             .check_words(words)
             .with_context(|| format!("{name} group table exceeds storage buffer limit"))?;
         self.check_bindings(&method, name)?;
+
         Ok(GroupSchedule {
             method,
             aggregate,
@@ -122,19 +134,24 @@ impl<'a> GroupPlanner<'a> {
 
     fn check_bindings(&self, method: &GroupMethod, name: &str) -> Result<()> {
         let limits = self.context.limits;
+
         // accumulation binds the table and parameters alongside the input buffers
         let mut bindings = self.input_bindings + 2;
+
         if let GroupMethod::Sort(sort) = method {
             ensure!(
                 (BLOCK + 1) * 4 <= limits.max_workgroup_storage_bytes,
                 "insufficient scan memory"
             );
+
             bindings += 1; // segment ids
+
             if !sort.digits.is_empty() {
                 // permutation input and a separate six-binding radix scatter
                 bindings = (bindings + 1).max(6);
             }
         }
+
         ensure!(
             bindings <= limits.max_storage_bindings,
             "insufficient storage bindings for {name} aggregation"
@@ -146,11 +163,14 @@ impl<'a> GroupPlanner<'a> {
         } else {
             self.projected_bindings
         };
+
         let writes = self.projected.len() + usize::from(self.output != GroupOutput::Keys);
+
         ensure!(
             3 + writes + reads <= limits.max_storage_bindings,
             "insufficient storage bindings for group compaction"
         );
+
         Ok(())
     }
 }
@@ -177,6 +197,7 @@ pub(super) fn check_key(column: &Column) -> Result<()> {
         ) || matches!(column.storage(), ColumnStorage::Dictionary { .. }),
         "grouping requires a 32-bit integer key or dictionary codes"
     );
+
     Ok(())
 }
 
@@ -188,6 +209,7 @@ pub(super) fn projection(
         !outputs.is_empty(),
         "grouped aggregation requires an output"
     );
+
     let projected: Vec<_> = keys
         .iter()
         .copied()
@@ -197,6 +219,7 @@ pub(super) fn projection(
                 .any(|out| out.value == FinalizeExpr::Key(key))
         })
         .collect();
+
     let output = if projected.is_empty() {
         GroupOutput::States
     } else if outputs
@@ -207,6 +230,7 @@ pub(super) fn projection(
     } else {
         GroupOutput::KeysAndStates
     };
+
     Ok((output, projected))
 }
 
@@ -220,23 +244,28 @@ pub(super) fn schedule_method(
         GroupStrategy::Dense => {
             let mut buckets = 1usize;
             let mut dimensions = Vec::new();
+
             for column in columns {
                 let domain = column
                     .domain()
                     .context("dense grouping requires known key bounds")?;
                 let radix = domain.bucket_count().context("invalid grouping domain")?;
+
                 buckets = buckets
                     .checked_mul(radix)
                     .context("composite key range overflow")?;
+
                 ensure!(
                     u32::try_from(buckets).is_ok(),
                     "dense group table exceeds 32-bit indexing"
                 );
+
                 dimensions.push(DenseKey {
                     base: i64::try_from(domain.min)?,
                     radix,
                 });
             }
+
             Ok((GroupMethod::Dense(dimensions), buckets))
         }
         // one slot per possible distinct tuple plus room for linear probing
@@ -246,22 +275,27 @@ pub(super) fn schedule_method(
         )),
         GroupStrategy::Sort => {
             let mut digits = Vec::new();
+
             if !columns.iter().all(|c| c.ordered()) {
                 for (&id, column) in keys.iter().zip(columns).rev() {
                     let (base, span) = column
                         .domain()
                         .map_or((0, u32::MAX), |d| (d.min as u32, (d.max - d.min) as u32));
+
                     for bit in 0..(32 - span.leading_zeros()) {
                         digits.push(RadixDigit { key: id, base, bit });
                     }
                 }
             }
+
             let mut scans = vec![grid];
             let mut level = grid;
+
             while level.blocks() > 1 {
                 level.rows = level.blocks();
                 scans.push(level);
             }
+
             Ok((GroupMethod::Sort(SortSchedule { digits, scans }), grid.rows))
         }
         GroupStrategy::Auto => anyhow::bail!("expected a concrete grouping strategy"),

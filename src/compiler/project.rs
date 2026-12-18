@@ -57,6 +57,7 @@ impl Projection<'_> {
         let Some(Write::Text(output)) = self.writes.get(id.0) else {
             anyhow::bail!("expected text write")
         };
+
         Ok(*output)
     }
 }
@@ -76,6 +77,7 @@ fn destination(
             } else {
                 compiler.scratch(bytes)
             };
+
             (
                 BufferLayout::Words { values: dst, bits },
                 Write::Copy { src, bits, dst },
@@ -91,6 +93,7 @@ fn destination(
                 values: compiler.zeroed_scratch(compiler.capacity(values)),
                 byte_count: compiler.scratch(4),
             };
+
             (
                 BufferLayout::Utf8 {
                     offsets: output.offsets,
@@ -115,6 +118,7 @@ fn prepare<'a>(
         let value = match *write {
             ProjectionWrite::Copy(id) => {
                 let mut value = compiler.column(id)?.clone();
+
                 if matches!(plan.schedule.rows, ProjectionRows::Empty { .. }) {
                     writes.push(Write::Alias);
                 } else if let Some(alias) = plan.schedule.aliases.get(&WriteId(i)) {
@@ -125,6 +129,7 @@ fn prepare<'a>(
                     value.layout = layout;
                     writes.push(write);
                 }
+
                 value
             }
             ProjectionWrite::Compute(id) => {
@@ -133,7 +138,9 @@ fn prepare<'a>(
                     .get(id.0)
                     .context("unknown projection expression")?;
                 let dst = compiler.scratch(rows as u64 * 4);
+
                 writes.push(Write::Compute { expression, dst });
+
                 MaterializedColumn {
                     layout: BufferLayout::Words {
                         values: dst,
@@ -143,6 +150,7 @@ fn prepare<'a>(
                 }
             }
         };
+
         destinations.push(value);
     }
 
@@ -180,17 +188,21 @@ fn emit(
         }
         Write::Copy { src, bits, dst } => {
             let out = kernel.bind(dst, word_access(bits))?;
+
             if bits == 64 {
                 let src = kernel.bind(src, Access::Read)?;
+
                 kernel.emit(format_args!(
                     "{out}[2u*{index}] = {src}[2u*row]; {out}[2u*{index}+1u] = {src}[2u*row+1u];"
                 ));
             } else {
                 let value = kernel.load(src, bits)?;
+
                 if bits == 32 {
                     kernel.emit(format_args!("{out}[{index}] = {value};"));
                 } else {
                     let lanes = 32 / bits;
+
                     kernel.emit(format_args!(
                     "atomicOr(&{out}[{index} / {lanes}u], {value} << (({index} % {lanes}u) * {bits}u));"
                 ));
@@ -198,6 +210,7 @@ fn emit(
             }
         }
     }
+
     Ok(())
 }
 
@@ -208,6 +221,7 @@ pub(super) fn compile<'a>(
 ) -> Result<OutputLayout> {
     let projection = prepare(compiler, rows, plan)?;
     let schedule = &plan.schedule;
+
     if let ProjectionRows::Empty { predicates } = &schedule.rows {
         expr::validate(compiler, predicates)?;
         expr::validate(compiler, &plan.expressions)?;
@@ -221,7 +235,9 @@ pub(super) fn compile<'a>(
             Temp::ByteCount(id) => projection.text(id)?.byte_count,
         });
     }
+
     let buffer = |id: TempId| temps[id.0];
+
     for (grid, op) in &schedule.stages {
         let mut kernel = KernelBuilder::new(*grid)?;
         let dispatch = match *op {
@@ -230,6 +246,7 @@ pub(super) fn compile<'a>(
                 ref predicates,
             } => {
                 let predicate = expr::condition(compiler, predicates, &mut kernel)?;
+
                 compact::select(
                     kernel,
                     &predicate,
@@ -256,6 +273,7 @@ pub(super) fn compile<'a>(
                             buffer(selection.bitmap),
                             buffer(selection.offsets),
                         )?;
+
                         "dst"
                     }
                     Placement::Atomic {
@@ -268,11 +286,14 @@ pub(super) fn compile<'a>(
                         "dst"
                     }
                 };
+
                 for id in writes {
                     emit(compiler, &mut kernel, &projection.writes[id.0], index)?;
                 }
+
                 if let Placement::Atomic { local, .. } = placement {
                     kernel.emit("}");
+
                     if *local {
                         kernel.finish_blocks(
                             "var<workgroup> matches: atomic<u32>; var<workgroup> base: u32;",
@@ -303,16 +324,20 @@ pub(super) fn compile<'a>(
                     buffer(selection.bitmap),
                     buffer(selection.offsets),
                 )?;
+
                 compact::scatter_text(kernel, projection.text(write)?, buffer(lengths))?
             }
         };
+
         compiler.dispatches.push(dispatch);
     }
+
     let row_count = match schedule.rows {
         ProjectionRows::Computed(count) => RowCount::Computed(buffer(count)),
         ProjectionRows::Input => RowCount::Known(rows),
         ProjectionRows::Empty { .. } => RowCount::Known(0),
     };
+
     Ok(OutputLayout::Projection {
         order: None,
         columns: projection.columns,

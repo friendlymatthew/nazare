@@ -67,14 +67,17 @@ impl<'a> PreparedQuery<'a> {
     pub fn execute(&mut self) -> Result<QueryResult> {
         let gpu = self.gpu;
         let output = &self.output;
+
         let Some(first) = &self.first_read else {
             let RowCount::Known(rows) = output.row_count() else {
                 unreachable!()
             };
+
             return decode_rows(output, rows, |_| &[]);
         };
 
         let submission = gpu::submit(gpu, &self.kernels, &self.resources.clear, first);
+
         let (rows, data, submission) = match output.row_count() {
             RowCount::Known(rows) => (rows, first, submission),
             RowCount::Computed(id) => {
@@ -86,6 +89,7 @@ impl<'a> PreparedQuery<'a> {
                         let sizes = |id| Some(u64::from(first.words(metadata, id)[0]));
                         let ranges = output_ranges(output, rows, sizes);
                         let data = Readback::new(gpu, &self.resources.buffers, ranges)?;
+
                         *cached = Some(CachedReadback {
                             counts: metadata.to_vec(),
                             data,
@@ -100,6 +104,7 @@ impl<'a> PreparedQuery<'a> {
                 }
 
                 let data = &cached.as_ref().context("missing result readback")?.data;
+
                 (rows, data, gpu::submit(gpu, &[], &[], data))
             }
         };
@@ -139,7 +144,9 @@ mod tests {
             BufferId, BufferLayout, Dispatch, Initialization, MaterializedColumn, OutputColumn,
             Resource,
         };
+
         let gpu = pollster::block_on(GpuContext::try_new())?;
+
         let plan = CompiledPlan {
             resources: vec![
                 Resource::Scratch {
@@ -207,6 +214,7 @@ mod tests {
             name: "v".into(),
             data_type: DataType::integer(IntegerType::I64, 0),
         };
+
         catalog.register(
             "t",
             Table::new([
@@ -216,8 +224,11 @@ mod tests {
                 Column::upload_utf8(&gpu, "title", &labels)?,
             ])?,
         )?;
+
         let mut expected: Vec<_> = (0..ids.len()).filter(|i| i % 3 != 0).collect();
+
         expected.sort_by_key(|&i| (labels[i], std::cmp::Reverse(values[i])));
+
         let expected: Vec<_> = expected
             .into_iter()
             .map(|i| {
@@ -228,15 +239,18 @@ mod tests {
                 ]
             })
             .collect();
+
         for key in ["label", "title"] {
             let sql = format!(
                 "select id, {key} as name, v from t where id % 3 <> 0 order by name, v desc"
             );
             let mut query = prepare(&gpu, &catalog, &sql)?;
+
             for _ in 0..2 {
                 assert_eq!(query.execute()?.rows, expected);
             }
         }
+
         Ok(())
     }
 
@@ -249,6 +263,7 @@ mod tests {
             name: "score".into(),
             data_type: DataType::Float64,
         };
+
         let values = [
             f64::NAN,
             0.0,
@@ -259,6 +274,7 @@ mod tests {
             f64::INFINITY,
             -2.0,
         ];
+
         catalog.register(
             "t",
             Table::new([
@@ -266,10 +282,13 @@ mod tests {
                 Column::upload_fixed(&gpu, score, &values)?,
             ])?,
         )?;
+
         let result =
             prepare(&gpu, &catalog, "select id, score from t order by score, id")?.execute()?;
         let ids: Vec<_> = result.rows.iter().map(|row| row[0].clone()).collect();
+
         assert_eq!(ids, [7i32, 2, 1, 5, 4, 3, 6, 0].map(ScalarValue::from));
+
         Ok(())
     }
 
@@ -292,6 +311,7 @@ mod tests {
         for threshold in [10, 15, 0] {
             let sql = format!("select price as cost from orders where quantity > {threshold}");
             let mut query = prepare(&gpu, &catalog, &sql)?;
+
             assert_eq!(query.kernels.len(), 3);
 
             let expected: Vec<_> = prices
@@ -303,11 +323,13 @@ mod tests {
 
             for _ in 0..2 {
                 let result = query.execute()?;
+
                 assert_eq!(result.fields[0].name, "cost");
                 assert_eq!(result.rows, expected);
 
                 let counts = query.first_read.as_ref().unwrap();
                 let cached = &query.cached;
+
                 assert_eq!(counts.size(), 4);
                 assert_eq!(
                     cached.as_ref().map_or(0, |cache| cache.data.size()),
@@ -324,6 +346,7 @@ mod tests {
     fn signed_predicate_and_reused_output_buffers() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
+
         catalog.register(
             "orders",
             Table::new([
@@ -371,6 +394,7 @@ mod tests {
     fn empty_input_and_direct_scans_skip_dispatch() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
+
         catalog.register(
             "orders",
             Table::new([Column::upload_fixed(
@@ -409,6 +433,7 @@ mod tests {
             name: "num".into(),
             data_type: DataType::integer(IntegerType::I64, 0),
         };
+
         catalog.register(
             "orders",
             Table::new([
@@ -431,9 +456,12 @@ mod tests {
 
         for _ in 0..2 {
             let result = query.execute()?;
+
             assert_eq!(result.rows.len(), selected.len());
+
             for (row, &i) in result.rows.iter().zip(&selected) {
                 let tag = ScalarValue::from(tags[i]);
+
                 assert_eq!(
                     *row,
                     [
@@ -448,6 +476,7 @@ mod tests {
 
             let counts = query.first_read.as_ref().unwrap();
             let data = &query.cached.as_ref().unwrap().data;
+
             assert_eq!(counts.size(), 8);
             assert_eq!(
                 data.size(),
@@ -468,6 +497,7 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
         let offsets = gpu.upload_buffer(&[0u32, 1, 3])?;
+
         let text = |name: &str, bytes: &[u8]| {
             Column::variable_width(
                 Field {
@@ -511,6 +541,7 @@ mod tests {
     fn compact_only_empty_strings() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
+
         catalog.register(
             "orders",
             Table::new([
@@ -531,6 +562,7 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
         let mut flags = vec![0u32; 65_535 * 256 + 3];
+
         flags[7] = 1;
         *flags.last_mut().unwrap() = 2;
 
@@ -540,6 +572,7 @@ mod tests {
         )?;
 
         let mut query = prepare(&gpu, &catalog, "select flag from orders where flag > 0")?;
+
         assert_eq!(
             query.execute()?.rows,
             [[ScalarValue::from(1i32)], [ScalarValue::from(2i32)]]
@@ -565,7 +598,9 @@ mod tests {
         let mut catalog = Catalog::default();
         let qty = Column::upload_packed(&gpu, field("qty", 0), &[1, 15, 2, 5, 20])?;
         catalog.register("orders", Table::new([qty])?)?;
+
         let sql = "select qty, qty > 10 as large, qty < 20 as small from orders";
+
         let expected = |n: i32| {
             vec![
                 ScalarValue::from(n),
@@ -573,6 +608,7 @@ mod tests {
                 ScalarValue::Boolean(n < 20),
             ]
         };
+
         let mut direct = prepare(&gpu, &catalog, sql)?;
         assert_eq!(direct.kernels.len(), 1);
         assert_eq!(direct.execute()?.rows, [1, 15, 2, 5, 20].map(expected));
@@ -580,6 +616,7 @@ mod tests {
         let filtered = format!("{sql} where qty > 2");
         let stmt = Parser::parse_sql(&GenericDialect, &filtered)?.remove(0);
         let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
+
         for mode in [
             Compaction::Stable,
             Compaction::GlobalAtomic,
@@ -591,6 +628,7 @@ mod tests {
                 .plan(&logical)?;
             let mut query = PreparedQuery::new(&gpu, compile(&plan, gpu.limits())?)?;
             let mut rows = query.execute()?.rows;
+
             if mode == Compaction::Stable {
                 assert_eq!(query.kernels.len(), 3);
                 assert_eq!(rows, [15, 5, 20].map(expected));
@@ -600,9 +638,11 @@ mod tests {
                     ScalarValue::I32 { units, .. } => units,
                     _ => panic!(),
                 });
+
                 assert_eq!(rows, [5, 15, 20].map(expected));
             }
         }
+
         Ok(())
     }
 
@@ -618,6 +658,7 @@ mod tests {
             },
         };
         use sqlparser::{dialect::GenericDialect, parser::Parser};
+
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
         let ids: Vec<i32> = (0..1027).collect();
@@ -666,6 +707,7 @@ mod tests {
 
                 for _ in 0..2 {
                     let mut rows = query.execute()?.rows;
+
                     if mode != Compaction::Stable {
                         rows.sort_unstable_by_key(|row| match row[0] {
                             ScalarValue::I32 { units, .. } => units,
@@ -674,8 +716,10 @@ mod tests {
                     }
 
                     assert_eq!(rows.len(), cutoff);
+
                     for (i, row) in rows.iter().enumerate() {
                         let id = ScalarValue::from(ids[i]);
+
                         assert_eq!(
                             *row,
                             [

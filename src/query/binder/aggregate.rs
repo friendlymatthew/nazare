@@ -19,7 +19,9 @@ pub(super) fn bind_keys(group: &[ast::Expr], input: &LogicalPlan) -> Result<Vec<
         let ast::Expr::Identifier(key) = expression else {
             bail!("expected a group by column")
         };
+
         let id = resolve_column(input, &key.value)?.id;
+
         if !keys.contains(&id) {
             keys.push(id);
         }
@@ -37,6 +39,7 @@ pub(super) fn bind_output(
         let (function, data_type) = bind_aggregate(call, input)?;
         let name = alias.map_or_else(|| call.to_string(), |a| a.value.clone());
         let field = Arc::new(Field { name, data_type });
+
         return Ok((AggregateValue::Function(function), field));
     }
 
@@ -53,7 +56,9 @@ pub(super) fn bind_output(
         } => (id, Some(alias)),
         _ => bail!("expected a grouping column or aggregate function"),
     };
+
     let key = resolve_column(input, &column.value)?;
+
     ensure!(keys.contains(&key.id), "column {column} is not grouped");
 
     let field = match alias {
@@ -63,6 +68,7 @@ pub(super) fn bind_output(
         }),
         None => key.field_ref.clone(),
     };
+
     Ok((AggregateValue::Key(key.id), field))
 }
 
@@ -106,6 +112,7 @@ fn bind_aggregate(
     };
 
     let name = call.name.to_string().to_ascii_lowercase();
+
     if name == "count" {
         // stored columns are non-nullable, so counting a column needs no data binding
         match arg {
@@ -155,11 +162,13 @@ mod tests {
     fn grouped_projections_require_a_key_or_aggregate() -> Result<()> {
         let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();
+
         let column = |name: &str| {
             let field = Field {
                 name: name.into(),
                 data_type: DataType::integer(IntegerType::I32, 0),
             };
+
             Column::upload_fixed(&gpu, field, &[1i32])
         };
         catalog.register("t", Table::new([column("k")?, column("x")?])?)?;

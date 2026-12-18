@@ -13,6 +13,7 @@ pub(super) fn reserve(
     local: bool,
 ) -> Result<()> {
     let counter = filter.bind(count, Access::Atomic)?;
+
     if local {
         filter.emit(format_args!(
             "
@@ -48,9 +49,11 @@ pub(super) fn select(
         filter.lanes().is_multiple_of(32),
         "selection requires whole bitmap words"
     );
+
     let words = filter.lanes() / 32;
     let bits = filter.bind(bitmap, Access::ReadWrite)?;
     let counts = filter.bind(offsets, Access::ReadWrite)?;
+
     filter.emit(format_args!(
         "
         if lane < {words}u {{ atomicStore(&flags[lane], 0u); }}
@@ -70,6 +73,7 @@ pub(super) fn select(
             {counts}[block] = total;
         }}"
     ));
+
     filter.finish_blocks(&format!(
         "var<workgroup> flags: array<atomic<u32>, {words}>;"
     ))
@@ -84,6 +88,7 @@ pub(super) fn selected(
     let words = lanes / 32;
     let bits = kernel.bind(bitmap, Access::Read)?;
     let blocks = kernel.bind(offsets, Access::Read)?;
+
     kernel.emit(format_args!(
         "
             let word = row / 32u;
@@ -109,11 +114,13 @@ pub(super) fn text_lengths(
     let mask = sizes.bind(bitmap, Access::Read)?;
     let positions = sizes.bind(offsets, Access::Read)?;
     let bytes = sizes.bind(lengths, Access::ReadWrite)?;
+
     sizes.emit(format_args!(
         "
                     let keep = ({mask}[row / 32u] & (1u << (row % 32u))) != 0u;
                     {bytes}[row] = select(0u, {positions}[row+1u] - {positions}[row], keep);"
     ));
+
     sizes.finish()
 }
 

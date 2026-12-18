@@ -66,6 +66,7 @@ impl<'a> Resources<'a> {
         let mut buffers = vec![None; plan.resources.len()];
 
         let mut order = lifetimes(plan)?;
+
         order.sort_unstable_by_key(|span| (span.first_use, span.id));
 
         for span in order {
@@ -84,6 +85,7 @@ impl<'a> Resources<'a> {
                     initialization,
                 } => (*byte_len, *initialization),
             };
+
             anyhow::ensure!(
                 span.first_use != usize::MAX,
                 "scratch resource has no dispatch"
@@ -105,15 +107,19 @@ impl<'a> Resources<'a> {
             } else {
                 let allocation = Scratch::acquire(gpu, bytes)?;
                 let buffer = allocation.buffer.clone();
+
                 if init == Initialization::Zeroed {
                     clear.push(buffer.clone());
                 }
+
                 slots.push(ScratchSlot {
                     allocation,
                     available_after: span.last_use,
                 });
+
                 buffer
             };
+
             buffers[id] = Some(buffer);
         }
 

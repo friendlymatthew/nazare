@@ -7,10 +7,12 @@ use crate::{
 
 pub(super) fn bind_number(text: &str) -> Result<ScalarValue> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+
     // only significant fractional digits count towards the required scale
     let fraction = fraction.trim_end_matches('0');
     let scale = u8::try_from(fraction.len()).context("decimal literal scale overflow")?;
     let whole = if whole.is_empty() { "0" } else { whole };
+
     let units = if fraction.is_empty() {
         whole.parse()
     } else {
@@ -24,6 +26,7 @@ pub(super) fn bind_number(text: &str) -> Result<ScalarValue> {
 pub(super) fn bind_arithmetic(left: Expr, op: BinaryOp, right: Expr) -> Result<Expr> {
     let (left_kind, a) = integer_type(&left)?;
     let (right_kind, b) = integer_type(&right)?;
+
     let kind = match (&left, &right) {
         (Expr::Literal(_), Expr::Literal(_)) => IntegerType::I32,
         (Expr::Literal(_), _) => right_kind,
@@ -48,6 +51,7 @@ pub(super) fn bind_arithmetic(left: Expr, op: BinaryOp, right: Expr) -> Result<E
     };
 
     let right = at_scale(right, kind, right_scale)?;
+
     if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
         let nonzero = match right {
             Expr::Literal(ScalarValue::I32 { units, .. }) => units != 0,
@@ -58,6 +62,7 @@ pub(super) fn bind_arithmetic(left: Expr, op: BinaryOp, right: Expr) -> Result<E
     }
 
     let left = at_scale(left, kind, left_scale)?;
+
     Ok(Expr::binary(
         left,
         op,
@@ -76,6 +81,7 @@ fn integer_type(expr: &Expr) -> Result<(IntegerType, u8)> {
 fn at_scale(mut expr: Expr, kind: IntegerType, scale: u8) -> Result<Expr> {
     let target = DataType::integer(kind, scale);
     coerce_integer_literal(&mut expr, target)?;
+
     if expr.data_type() == target {
         return Ok(expr);
     }
@@ -83,7 +89,9 @@ fn at_scale(mut expr: Expr, kind: IntegerType, scale: u8) -> Result<Expr> {
     // multiplying by 1.00, for example, adds two stored digits without changing the value
     let (_, current) = integer_type(&expr)?;
     let mut one = Expr::Literal(ScalarValue::from(1u64));
+
     coerce_integer_literal(&mut one, DataType::integer(kind, scale - current))?;
+
     Ok(Expr::binary(expr, BinaryOp::Multiply, one, target))
 }
 
@@ -103,6 +111,7 @@ pub(super) fn coerce_integer_literal(expr: &mut Expr, target: DataType) -> Resul
         literal_scale <= scale,
         "numeric literal would lose precision at scale {scale}"
     );
+
     for _ in literal_scale..scale {
         units = units.checked_mul(10).context("scaled literal overflow")?;
     }
@@ -146,6 +155,7 @@ mod tests {
             name: name.into(),
             data_type: DataType::integer(kind, scale),
         };
+
         catalog.register(
             "orders",
             Table::new([
@@ -155,6 +165,7 @@ mod tests {
                 Column::upload_fixed(&gpu, field("tiny", IntegerType::I32, 255), &[1i32])?,
             ])?,
         )?;
+
         Ok(catalog)
     }
 
@@ -174,12 +185,14 @@ mod tests {
             let Expr::Binary { right, .. } = bind(&format!("price = {literal}"))? else {
                 panic!("expected a comparison")
             };
+
             assert_eq!(*right, Expr::Literal(ScalarValue::I32 { units, scale: 2 }));
         }
 
         let Expr::Binary { left, .. } = bind("42949672.95 >= discount")? else {
             panic!("expected a comparison")
         };
+
         assert_eq!(
             *left,
             Expr::Literal(ScalarValue::U32 {
@@ -200,12 +213,14 @@ mod tests {
         ] {
             assert!(bind(sql).is_err(), "{sql}");
         }
+
         Ok(())
     }
 
     #[test]
     fn arithmetic_preserves_the_scale_of_each_factor() -> Result<()> {
         let catalog = numeric_catalog()?;
+
         for (sql, scale) in [
             ("price * quantity", 2),
             ("price * 2", 2),
@@ -218,6 +233,7 @@ mod tests {
             ("price % 0.125", 3),
         ] {
             let expr = bind_order_expr(&catalog, sql)?;
+
             assert_eq!(
                 expr.data_type(),
                 DataType::integer(IntegerType::I32, scale),
@@ -227,6 +243,7 @@ mod tests {
 
         let product = bind_order_expr(&catalog, "discount * 0.05")?;
         assert_eq!(product.data_type(), DataType::integer(IntegerType::U32, 4));
+
         for sql in [
             "tiny * price",
             "tiny / 0.1",
@@ -239,6 +256,7 @@ mod tests {
         ] {
             assert!(bind_order_expr(&catalog, sql).is_err(), "{sql}");
         }
+
         Ok(())
     }
 
@@ -254,6 +272,7 @@ mod tests {
         assert!(bind_number("184467440737095516.16").is_err());
         assert!(bind_number(&format!("0.{}1", "0".repeat(255))).is_err());
         assert!(bind_number("1.2e3").is_err());
+
         Ok(())
     }
 
@@ -265,6 +284,7 @@ mod tests {
             name: name.into(),
             data_type: DataType::integer(kind, 0),
         };
+
         catalog.register(
             "orders",
             Table::new([
@@ -276,8 +296,10 @@ mod tests {
         for (name, kind) in [("qty", IntegerType::I32), ("id", IntegerType::U32)] {
             for op in ["/", "%"] {
                 let bind = |rhs: &str| bind_order_expr(&catalog, &format!("{name} {op} {rhs}"));
+
                 assert_eq!(bind("2")?.data_type(), DataType::integer(kind, 0));
                 assert_eq!(bind("0").unwrap_err().to_string(), "division by zero");
+
                 for rhs in [name, &format!("({name} + 1)")] {
                     assert_eq!(
                         bind(rhs).unwrap_err().to_string(),
@@ -286,6 +308,7 @@ mod tests {
                 }
             }
         }
+
         Ok(())
     }
 }

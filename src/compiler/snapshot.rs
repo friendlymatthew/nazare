@@ -22,10 +22,13 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
     }
 
     let mut shaders = Vec::new();
+
     writeln!(summary, "\ndispatches: {}", plan.dispatches.len()).unwrap();
+
     for (i, dispatch) in plan.dispatches.iter().enumerate() {
         kernel::validate(dispatch);
         let source = dispatch.source.as_str();
+
         let shader = shaders
             .iter()
             .position(|&s| s == source)
@@ -33,11 +36,13 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
                 shaders.push(source);
                 shaders.len() - 1
             });
+
         let bindings = dispatch
             .bindings
             .iter()
             .map(|id| format!("b{}", id.0))
             .collect::<Vec<_>>();
+
         writeln!(
             summary,
             "{i}: shader {shader} groups={} bindings=[{}] params={:?}",
@@ -49,19 +54,23 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
     }
 
     writeln!(summary, "\nrows: {:?}", plan.output.row_count()).unwrap();
+
     if let Some(id) = plan.output.order() {
         writeln!(summary, "order: b{}", id.0).unwrap();
     }
+
     match &plan.output {
         OutputLayout::Projection { columns, .. } => {
             for column in columns {
                 let field = &column.field;
                 let value = &column.value;
+
                 let encoding = if value.dictionary.is_some() {
                     "dictionary "
                 } else {
                     ""
                 };
+
                 writeln!(
                     summary,
                     "{} {:?}: {encoding}{:?}",
@@ -84,9 +93,11 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
                 )
                 .unwrap();
             }
+
             for (id, state) in states.iter().enumerate() {
                 writeln!(summary, "@{id} {:?}: {:?}", state.data_type, state.layout).unwrap();
             }
+
             for output in outputs {
                 writeln!(
                     summary,
@@ -97,16 +108,20 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
             }
         }
     }
+
     let mut wgsl = String::new();
     for (i, source) in shaders.iter().enumerate() {
         if i > 0 {
             wgsl.push('\n');
         }
+
         writeln!(wgsl, "// shader {i}").unwrap();
+
         for line in source.lines() {
             writeln!(wgsl, "{}", line.trim_end()).unwrap();
         }
     }
+
     (summary, wgsl)
 }
 

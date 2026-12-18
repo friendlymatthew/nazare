@@ -18,5 +18,6 @@ pub(super) fn bind_order_expr(catalog: &Catalog, expr: &str) -> Result<Expr> {
     else {
         panic!("expected projection")
     };
+
     Ok(assignments.pop().unwrap().expr)
 }

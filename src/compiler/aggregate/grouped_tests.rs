@@ -36,6 +36,7 @@ fn items(gpu: &GpuContext, repeats: usize) -> Result<Catalog> {
     let keys = [-2, 1, 0, -2, 1, -2].repeat(repeats);
     let labels = ["a", "a", "b", "a", "a", "b"].repeat(repeats);
     let values = [i32::MIN, i32::MAX, 30, -1, i32::MAX, 0].repeat(repeats);
+
     catalog.register(
         "items",
         Table::new([
@@ -44,6 +45,7 @@ fn items(gpu: &GpuContext, repeats: usize) -> Result<Catalog> {
             Column::upload_fixed(gpu, field("v", IntegerType::I32), &values)?,
         ])?,
     )?;
+
     Ok(catalog)
 }
 
@@ -59,6 +61,7 @@ fn compile(
         .with_group_strategy(strategy)
         .with_limits(gpu.limits())
         .plan(&logical)?;
+
     compiler::compile(&physical, gpu.limits())
 }
 
@@ -66,23 +69,29 @@ fn compile(
 fn validate_group_shaders_without_gpu() -> Result<()> {
     let gpu = GpuContext::noop();
     let catalog = items(&gpu, 100)?;
+
     for strategy in STRATEGIES {
         let compiled = compile(&gpu, &catalog, strategy, QUERY)?;
         snapshot::render(&compiled);
+
         let compiler::OutputLayout::Aggregate { keys, states, .. } = &compiled.output else {
             unreachable!()
         };
+
         assert_eq!(keys.len(), 2);
         assert_eq!(states.len(), 4);
+
         let hidden = compile(
             &gpu,
             &catalog,
             strategy,
             "select label from items group by label, k",
         )?;
+
         snapshot::render(&hidden);
         assert_eq!(hidden.output.layouts().count(), 1);
     }
+
     Ok(())
 }
 
@@ -90,18 +99,23 @@ fn validate_group_shaders_without_gpu() -> Result<()> {
 fn wide_products_share_one_helper_and_only_run_on_input_rows() -> Result<()> {
     let gpu = GpuContext::noop();
     let catalog = items(&gpu, 100)?;
+
     for suffix in ["", " group by k"] {
         let sql = format!("{WIDE_SUMS}{suffix}");
         let plan = compile(&gpu, &catalog, GroupStrategy::Auto, &sql)?;
+
         let [rows, finish] = plan.dispatches.as_slice() else {
             panic!("expected two passes")
         };
+
         compiler::kernel::validate(rows);
         compiler::kernel::validate(finish);
+
         assert_eq!(rows.source.matches("fn wide_product(").count(), 1);
         assert_eq!(rows.source.matches("= wide_product(").count(), 2);
         assert!(!finish.source.contains("wide_product"));
     }
+
     Ok(())
 }
 
@@ -110,8 +124,10 @@ fn wide_products_share_one_helper_and_only_run_on_input_rows() -> Result<()> {
 fn wide_products_preserve_signs_and_carries_across_reductions() -> Result<()> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let catalog = items(&gpu, 100)?;
+
     let expected = |total: i64, count: u32| {
         let units = total * -65_537;
+
         vec![
             ScalarValue::I64 { units, scale: 2 },
             ScalarValue::F64(units as f64 / f64::from(count) / 100.0),
@@ -121,20 +137,24 @@ fn wide_products_preserve_signs_and_carries_across_reductions() -> Result<()> {
             },
         ]
     };
+
     let a = (i64::from(i32::MIN) - 1) * 100;
     let b = i64::from(i32::MAX) * 200;
     let plan = compile(&gpu, &catalog, GroupStrategy::Auto, WIDE_SUMS)?;
     let global = PreparedQuery::new(&gpu, plan)?.execute()?;
+
     assert_eq!(global.rows, [expected(a + b, 500)]);
 
     for strategy in STRATEGIES {
         let sql = format!("{WIDE_SUMS} group by k");
         let plan = compile(&gpu, &catalog, strategy, &sql)?;
         let rows = PreparedQuery::new(&gpu, plan)?.execute()?.rows;
+
         assert_eq!(rows.len(), 2);
         assert!(rows.contains(&expected(a, 300)), "{strategy:?}: {rows:?}");
         assert!(rows.contains(&expected(b, 200)), "{strategy:?}: {rows:?}");
     }
+
     Ok(())
 }
 
@@ -147,11 +167,14 @@ fn wide_unsigned_product_preserves_the_top_bit() -> Result<()> {
         name: "price".into(),
         data_type: DataType::integer(IntegerType::U32, 2),
     };
+
     let column = Column::upload_fixed(&gpu, price, &[u32::MAX])?;
     catalog.register("items", Table::new([column])?)?;
+
     let sql = "select sum(price * price) from items";
     let plan = compile(&gpu, &catalog, GroupStrategy::Auto, sql)?;
     let rows = PreparedQuery::new(&gpu, plan)?.execute()?.rows;
+
     assert_eq!(
         rows,
         [[ScalarValue::U64 {
@@ -159,6 +182,7 @@ fn wide_unsigned_product_preserves_the_top_bit() -> Result<()> {
             scale: 4
         }]]
     );
+
     Ok(())
 }
 
@@ -169,6 +193,7 @@ fn order_by_compares_group_labels_and_exact_averages_for_every_strategy() -> Res
     let mut catalog = Catalog::default();
     let labels = ["z", "aa", "a", "aa", "z", "é"];
     let values = [i32::MAX, i32::MAX, i32::MAX, i32::MAX - 1, i32::MAX, -1];
+
     catalog.register(
         "items",
         Table::new([
@@ -176,6 +201,7 @@ fn order_by_compares_group_labels_and_exact_averages_for_every_strategy() -> Res
             Column::upload_fixed(&gpu, field("v", IntegerType::I32), &values)?,
         ])?,
     )?;
+
     for strategy in STRATEGIES {
         for (order, expected) in [
             ("label", ["a", "aa", "z", "é"]),
@@ -188,6 +214,7 @@ fn order_by_compares_group_labels_and_exact_averages_for_every_strategy() -> Res
             let plan = compile(&gpu, &catalog, strategy, &sql)?;
             let result = PreparedQuery::new(&gpu, plan)?.execute()?;
             let labels: Vec<_> = result.rows.iter().map(|r| r[0].clone()).collect();
+
             assert_eq!(
                 labels,
                 expected.map(ScalarValue::from),
@@ -195,6 +222,7 @@ fn order_by_compares_group_labels_and_exact_averages_for_every_strategy() -> Res
             );
         }
     }
+
     Ok(())
 }
 
@@ -203,6 +231,7 @@ fn order_by_compares_group_labels_and_exact_averages_for_every_strategy() -> Res
 fn all_strategies_agree_on_composite_keys_and_signed_carries() -> Result<()> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let catalog = items(&gpu, 100)?;
+
     let expected = |label: &str, key: i32, count: u64, sum: i64, min: i32, max: i32| {
         vec![
             ScalarValue::from(label),
@@ -215,11 +244,14 @@ fn all_strategies_agree_on_composite_keys_and_signed_carries() -> Result<()> {
             sum.into(),
         ]
     };
+
     for strategy in STRATEGIES {
         let mut query = PreparedQuery::new(&gpu, compile(&gpu, &catalog, strategy, QUERY)?)?;
         for _ in 0..2 {
             let rows = query.execute()?.rows;
+
             assert_eq!(rows.len(), 3, "{strategy:?}: {rows:?}");
+
             for row in [
                 expected("a", -2, 200, -214748364900, i32::MIN, -1),
                 expected("a", 1, 200, 429496729400, i32::MAX, i32::MAX),
@@ -229,6 +261,7 @@ fn all_strategies_agree_on_composite_keys_and_signed_carries() -> Result<()> {
             }
         }
     }
+
     Ok(())
 }
 
@@ -236,10 +269,12 @@ fn all_strategies_agree_on_composite_keys_and_signed_carries() -> Result<()> {
 #[ignore = "requires a gpu"]
 fn colliding_packed_keys_preserve_unsigned_extrema() -> Result<()> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
+
     // all four keys start at slot zero in the sixteen-bucket hash table
     let keys = [49, 1, 33, 17, 17, 33, 1, 49];
     let values = [0, u32::MAX, 2, 3, 4, 5, u32::MAX, 7];
     let mut catalog = Catalog::default();
+
     catalog.register(
         "items",
         Table::new([
@@ -247,14 +282,19 @@ fn colliding_packed_keys_preserve_unsigned_extrema() -> Result<()> {
             Column::upload_fixed(&gpu, field("v", IntegerType::U32), &values)?,
         ])?,
     )?;
+
     let sql = "select k, sum(v), min(v), max(v) from items group by k";
+
     for strategy in STRATEGIES {
         let mut query = PreparedQuery::new(&gpu, compile(&gpu, &catalog, strategy, sql)?)?;
         let rows = query.execute()?.rows;
+
         assert_eq!(rows.len(), 4);
+
         for i in 0..4 {
             let (a, b) = (values[i], values[7 - i]);
             let sum = u64::from(a) + u64::from(b);
+
             assert!(
                 rows.contains(&vec![
                     keys[i].into(),
@@ -265,8 +305,10 @@ fn colliding_packed_keys_preserve_unsigned_extrema() -> Result<()> {
                 "{strategy:?}: {rows:?}"
             );
         }
+
         let filtered = "select count(*) from items where k > 50 group by k";
         let compiled = compile(&gpu, &catalog, strategy, filtered)?;
+
         assert!(
             PreparedQuery::new(&gpu, compiled)?
                 .execute()?
@@ -274,6 +316,7 @@ fn colliding_packed_keys_preserve_unsigned_extrema() -> Result<()> {
                 .is_empty()
         );
     }
+
     Ok(())
 }
 
@@ -282,6 +325,7 @@ fn colliding_packed_keys_preserve_unsigned_extrema() -> Result<()> {
 fn grouped_revenue_reuses_a_filtered_product_across_strategies() -> Result<()> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let mut catalog = Catalog::default();
+
     catalog.register(
         "orders",
         Table::new([
@@ -291,13 +335,17 @@ fn grouped_revenue_reuses_a_filtered_product_across_strategies() -> Result<()> {
             Column::upload_packed(&gpu, field("quantity", IntegerType::I32), &[10, 5, 7, 9, 3])?,
         ])?,
     )?;
+
     let sql = "select region, category, count(*), sum(price * quantity),
         avg(price * quantity), min(price), max(price)
         from orders where quantity > 5 group by region, category";
+
     for strategy in STRATEGIES {
         let compiled = compile(&gpu, &catalog, strategy, sql)?;
         let aggregate = &compiled.dispatches[compiled.dispatches.len() - 2];
+
         assert_eq!(aggregate.source.matches("let expr").count(), 2);
+
         let rows = PreparedQuery::new(&gpu, compiled)?.execute()?.rows;
         assert_eq!(rows.len(), 2);
         assert!(rows.contains(&vec![
@@ -319,5 +367,6 @@ fn grouped_revenue_reuses_a_filtered_product_across_strategies() -> Result<()> {
             2i32.into()
         ]));
     }
+
     Ok(())
 }

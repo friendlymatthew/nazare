@@ -143,6 +143,7 @@ impl BufferLayout {
                 byte_count,
             } => [Some(offsets), Some(values), byte_count],
         };
+
         ids.into_iter().flatten()
     }
 }
@@ -168,6 +169,7 @@ impl OutputLayout {
                 Self::Projection { columns, .. } => (columns, &[], &[]),
                 Self::Aggregate { states, keys, .. } => (&[], states, keys),
             };
+
         columns
             .iter()
             .map(|c| c.value.layout)
@@ -184,6 +186,7 @@ impl OutputLayout {
             RowCount::Known(_) => None,
             RowCount::Computed(id) => Some(id),
         };
+
         count
             .into_iter()
             .chain(self.layouts().flat_map(BufferLayout::buffers))
@@ -192,25 +195,22 @@ impl OutputLayout {
 
 pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPlan> {
     plan.validate()?;
-    let pipeline = &plan.pipelines[0];
 
     let mut compiler = Compiler {
         limits,
         columns: HashMap::new(),
-        definitions: &pipeline.definitions,
+        definitions: &BTreeMap::new(),
         existing: HashMap::new(),
         resources: Vec::new(),
         dispatches: Vec::new(),
     };
-    let mut output = compiler.compile_pipeline(pipeline)?;
-    if let Some(schedule) = &plan.order {
-        let ids = order::compile(&mut compiler, &output, schedule)?;
-        match &mut output {
-            OutputLayout::Projection { order, .. } | OutputLayout::Aggregate { order, .. } => {
-                *order = Some(ids)
-            }
-        }
+
+    let mut output = None;
+    for pipeline in &plan.pipelines {
+        output = Some(compiler.compile_pipeline(pipeline, output)?);
     }
+
+    let output = output.context("missing pipeline output")?;
 
     for dispatch in &compiler.dispatches {
         let bindings = dispatch.bindings.len() + usize::from(!dispatch.parameters.is_empty());
@@ -238,26 +238,47 @@ pub(super) struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    fn compile_pipeline(&mut self, pipeline: &Pipeline<'a>) -> Result<OutputLayout> {
-        let Input::Scan { row_count, columns } = &pipeline.input else {
-            bail!("intermediate inputs are not supported yet");
-        };
+    fn compile_pipeline(
+        &mut self,
+        pipeline: &'a Pipeline<'a>,
+        previous: Option<OutputLayout>,
+    ) -> Result<OutputLayout> {
+        self.definitions = &pipeline.definitions;
 
-        self.columns.reserve(columns.len());
-        for input in columns {
-            let value = self.register(input.column)?;
-            self.columns.insert(
-                input.output.id,
-                OutputColumn {
-                    field: input.output.field_ref.clone(),
-                    value,
-                },
-            );
+        // Validation guarantees that intermediate inputs read the preceding pipeline.
+        if let Input::Scan { columns, .. } = &pipeline.input {
+            self.columns.reserve(columns.len());
+
+            for input in columns {
+                let value = self.register(input.column)?;
+
+                self.columns.insert(
+                    input.output.id,
+                    OutputColumn {
+                        field: input.output.field_ref.clone(),
+                        value,
+                    },
+                );
+            }
         }
 
-        match &pipeline.output {
-            Output::Aggregate(plan) => aggregate::compile(self, plan),
-            Output::Materialize(plan) => project::compile(self, *row_count, plan),
+        match (&pipeline.input, &pipeline.output) {
+            (Input::Scan { .. }, Output::Aggregate(plan)) => aggregate::compile(self, plan),
+            (Input::Scan { row_count, .. }, Output::Materialize(plan)) => {
+                project::compile(self, *row_count, plan)
+            }
+            (Input::Intermediate { .. }, Output::Order(schedule)) => {
+                let mut output = previous.context("missing order by input")?;
+                let ids = order::compile(self, &output, schedule)?;
+
+                match &mut output {
+                    OutputLayout::Projection { order, .. }
+                    | OutputLayout::Aggregate { order, .. } => *order = Some(ids),
+                }
+
+                Ok(output)
+            }
+            _ => bail!("unsupported pipeline input and output"),
         }
     }
 
@@ -286,8 +307,11 @@ impl<'a> Compiler<'a> {
             (bytes.len() as u64).next_multiple_of(4) <= self.limits.max_storage_buffer_bytes,
             "constant buffer exceeds storage buffer limit"
         );
+
         let id = BufferId(self.resources.len());
+
         self.resources.push(Resource::Data(bytes));
+
         Ok(id)
     }
 
@@ -297,10 +321,12 @@ impl<'a> Compiler<'a> {
 
     fn allocate(&mut self, byte_len: u64, initialization: Initialization) -> BufferId {
         let id = BufferId(self.resources.len());
+
         self.resources.push(Resource::Scratch {
             byte_len,
             initialization,
         });
+
         id
     }
 
@@ -349,12 +375,14 @@ mod tests {
         let OutputLayout::Projection { columns, .. } = output else {
             panic!("expected projection")
         };
+
         columns
     }
 
     fn compile_sql(gpu: &GpuContext, catalog: &Catalog, sql: &str) -> Result<CompiledPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         let logical = optimizer(Binder::new(catalog).try_bind(&statement)?);
+
         compile(
             &PhysicalPlanner::new(catalog)
                 .with_limits(gpu.limits())
@@ -369,8 +397,10 @@ mod tests {
         let mut catalog = Catalog::default();
         let column = Column::upload_dictionary(&gpu, "label", &["z", "a"].repeat(257))?;
         catalog.register("items", Table::new([column])?)?;
+
         let plan = compile_sql(&gpu, &catalog, "select label from items order by label")?;
         let (summary, _) = crate::compiler::snapshot::render(&plan);
+
         insta::assert_snapshot!(summary, @"
         b0: input 68 bytes
         b1: constant 14 bytes
@@ -387,6 +417,7 @@ mod tests {
         order: b4
         label Utf8: dictionary Words { values: BufferId(0), bits: 1 }
         ");
+
         Ok(())
     }
 
@@ -399,12 +430,16 @@ mod tests {
         let Output::Materialize(projection) = &mut plan.pipelines[0].output else {
             unreachable!()
         };
+
         let ProjectionOp::Scan { totals, .. } = &mut projection.schedule.stages[1].1 else {
             unreachable!()
         };
+
         *totals = TempId(usize::MAX);
+
         let error = compile(&plan, gpu.limits()).unwrap_err();
         assert!(error.to_string().contains("temporary"), "{error}");
+
         Ok(())
     }
 
@@ -416,11 +451,13 @@ mod tests {
             name: "quantity".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, quantity, &[5i32, 15, 20])?;
         catalog.register("orders", Table::new([column])?)?;
 
         let plan = compile_sql(&gpu, &catalog, "select quantity > 10 as keep from orders")?;
         let (summary, _) = crate::compiler::snapshot::render(&plan);
+
         insta::assert_snapshot!(summary, @r"
         b0: input 12 bytes
         b1: scratch 12 bytes Uninitialized
@@ -431,6 +468,7 @@ mod tests {
         rows: Known(3)
         keep Boolean: Words { values: BufferId(1), bits: 32 }
         ");
+
         Ok(())
     }
 
@@ -442,6 +480,7 @@ mod tests {
             name: "qty".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, field, &[1i32, 2, 3])?;
         catalog.register("orders", Table::new([column])?)?;
 
@@ -454,6 +493,7 @@ mod tests {
             assert_eq!(columns[1].field.name, "b");
             assert_eq!(columns[0].value.layout, columns[1].value.layout);
             assert_eq!(plan.resources.len(), if suffix.is_empty() { 2 } else { 5 });
+
             let (_, wgsl) = crate::compiler::snapshot::render(&plan);
             assert_eq!(wgsl.matches("* i32(params[").count(), 1);
         }
@@ -469,6 +509,7 @@ mod tests {
             name: "qty".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, qty, &[5i32, 15, 20])?;
         catalog.register("orders", Table::new([column])?)?;
 
@@ -482,7 +523,9 @@ mod tests {
                 .plan(&logical)?;
             let plan = compile(&physical, gpu.limits())?;
             let (_, wgsl) = crate::compiler::snapshot::render(&plan);
+
             assert_eq!(plan.dispatches.len(), overhead + 1);
+
             if overhead == 0 {
                 assert_eq!(plan.resources.len(), 3);
                 assert!(wgsl.contains("[row] = select(0u, 1u,"));
@@ -492,18 +535,23 @@ mod tests {
 
             // Allow one source, one destination and params, plus stable selection bindings.
             let mut limits = gpu.limits();
+
             limits.max_storage_bindings = 3 + overhead;
             assert!(compile(&physical, limits).is_err());
+
             let physical = PhysicalPlanner::new(&catalog)
                 .with_limits(limits)
                 .plan(&logical)?;
             let split = compile(&physical, limits)?;
+
             crate::compiler::snapshot::render(&split);
+
             let batches = &split.dispatches[overhead..];
             assert_eq!(batches.len(), 2 + usize::from(overhead > 0));
             assert_eq!(batches[0].parameters, [3, 10]);
             assert_eq!(batches[1].parameters, [3, 20]);
         }
+
         Ok(())
     }
 
@@ -511,11 +559,13 @@ mod tests {
     fn snapshot_filtered_utf8_and_packed_output() -> Result<()> {
         let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();
+
         // Cross a workgroup boundary to exercise the recursive scan and its tail.
         let qty = Field {
             name: "qty".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         catalog.register(
             "orders",
             Table::new([
@@ -523,12 +573,15 @@ mod tests {
                 Column::upload_utf8(&gpu, "note", &["abc"; 257])?,
             ])?,
         )?;
+
         let plan = compile_sql(
             &gpu,
             &catalog,
             "select qty, note from orders where qty > 10",
         )?;
+
         let (summary, wgsl) = crate::compiler::snapshot::render(&plan);
+
         insta::assert_snapshot!(summary, @r"
         b0: input 132 bytes
         b1: input 1032 bytes
@@ -558,6 +611,7 @@ mod tests {
         note Utf8: Utf8 { offsets: BufferId(4), values: BufferId(5), byte_count: Some(BufferId(6)) }
         ");
         crate::compiler::snapshot::assert_filtered_orders_wgsl(&wgsl);
+
         Ok(())
     }
 
@@ -571,6 +625,7 @@ mod tests {
         };
 
         let mut catalog = Catalog::default();
+
         catalog.register(
             "orders",
             Table::new([
@@ -623,9 +678,11 @@ mod tests {
             &catalog,
             "select country, city, population, id, country as label from places",
         )?;
+
         drop(catalog);
 
         let (summary, wgsl) = crate::compiler::snapshot::render(&compiled);
+
         insta::assert_snapshot!(summary, @r"
         b0: input 4 bytes
         b1: input 12 bytes
@@ -656,6 +713,7 @@ mod tests {
         let [country, city, population, id, label] = projection(&compiled.output) else {
             panic!("expected five columns");
         };
+
         assert_eq!(label.field.name, "label");
         assert!(matches!(
             country.value.layout,
@@ -685,12 +743,15 @@ mod tests {
     #[test]
     fn rejects_unsupported_text_filters_and_computed_outputs() -> Result<()> {
         let gpu = GpuContext::noop();
+
         for cities in [&["Paris"][..], &[]] {
             let mut catalog = Catalog::default();
+
             catalog.register(
                 "places",
                 Table::new([Column::upload_utf8(&gpu, "city", cities)?])?,
             )?;
+
             for sql in [
                 "select city from places where city = 'Paris'",
                 "select city = 'Paris' as local from places",
@@ -700,6 +761,7 @@ mod tests {
                 assert!(error.to_string().contains("text predicates"), "{error}");
             }
         }
+
         Ok(())
     }
 
@@ -709,6 +771,7 @@ mod tests {
             name: "qty".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(gpu, qty, &[1i32, 3, 2])?;
         catalog.register("orders", Table::new([column])?)?;
 
@@ -719,8 +782,11 @@ mod tests {
         let LogicalPlan::Projection { assignments, .. } = &mut logical else {
             panic!("expected projection")
         };
+
         let mut output = assignments.pop().unwrap();
+
         output.expr = Expr::from(&assignments[0].output);
+
         let predicate = Expr::from(&assignments[1].output);
 
         let logical = LogicalPlan::Projection {
@@ -730,6 +796,7 @@ mod tests {
             }),
             assignments: vec![output],
         };
+
         Ok((logical, catalog))
     }
 
@@ -740,6 +807,7 @@ mod tests {
         let physical = PhysicalPlanner::new(&catalog)
             .with_limits(gpu.limits())
             .plan(&logical)?;
+
         insta::assert_snapshot!(physical, @"
         Pipeline 0
           Scan rows=3
@@ -755,11 +823,13 @@ mod tests {
             Outputs
               qty = Written(w0)
         ");
+
         let plan = compile(&physical, gpu.limits())?;
 
         let inline = compile_sql(&gpu, &catalog, "select qty from orders where qty > 1")?;
         let (summary, wgsl) = crate::compiler::snapshot::render(&plan);
         let (inline_summary, inline_wgsl) = crate::compiler::snapshot::render(&inline);
+
         assert_eq!(summary, inline_summary);
         assert_eq!(wgsl, inline_wgsl);
 
@@ -779,6 +849,7 @@ mod tests {
         rows: Computed(BufferId(4))
         qty Integer { kind: I32, scale: 0 }: Words { values: BufferId(1), bits: 32 }
         ");
+
         Ok(())
     }
 
@@ -792,6 +863,7 @@ mod tests {
             .plan(&logical)?;
         let plan = compile(&physical, gpu.limits())?;
         let result = crate::execution::PreparedQuery::new(&gpu, plan)?.execute()?;
+
         assert_eq!(
             result.rows,
             [
@@ -808,6 +880,7 @@ mod tests {
     fn filters_around_projection_keep_both_predicates_and_projected_schema() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
+
         let flag = |name: &str, values: &[u32]| {
             Column::upload_fixed(
                 &gpu,
@@ -827,6 +900,7 @@ mod tests {
         let stmt =
             Parser::parse_sql(&GenericDialect, "select b as keep from orders where a")?.remove(0);
         let input = Binder::new(&catalog).try_bind(&stmt)?;
+
         let LogicalPlan::Projection { assignments, .. } = &input else {
             panic!("expected projection")
         };

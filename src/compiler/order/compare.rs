@@ -31,7 +31,9 @@ fn precedes(x: u32, y: u32) -> bool {
         } else {
             ("x", "y")
         };
+
         writeln!(code, "    {{ let a = {a}; let b = {b};")?;
+
         match (key.source, output) {
             (OrderSource::Projection(index), OutputLayout::Projection { columns, .. }) => {
                 column(compiler, kernel, &mut code, &columns[index])?;
@@ -41,6 +43,7 @@ fn precedes(x: u32, y: u32) -> bool {
                     .iter()
                     .find(|key| key.id == id)
                     .context("missing group key")?;
+
                 column(compiler, kernel, &mut code, &key.column)?;
             }
             (OrderSource::State(id), OutputLayout::Aggregate { states, .. }) => {
@@ -57,8 +60,10 @@ fn precedes(x: u32, y: u32) -> bool {
             }
             _ => bail!("order by source does not match output layout"),
         }
+
         code.push_str("    }\n");
     }
+
     // Prior ranks preserve the order of less significant keys across passes.
     if let Some(id) = ranks {
         let ranks = kernel.bind(id, Access::Read)?;
@@ -66,8 +71,10 @@ fn precedes(x: u32, y: u32) -> bool {
     } else {
         code.push_str("    return x < y;\n");
     }
+
     code.push_str("}\n");
     kernel.include(&code);
+
     Ok(())
 }
 
@@ -78,11 +85,13 @@ fn column(
     column: &OutputColumn,
 ) -> Result<()> {
     let ty = column.field.data_type;
+
     match column.value.layout {
         BufferLayout::Words { values, bits: 64 } => wide(kernel, code, values, ty),
         BufferLayout::Words { values, bits } => {
             let a = kernel.load_at(values, bits, "a")?;
             let b = kernel.load_at(values, bits, "b")?;
+
             if ty == DataType::Boolean {
                 // Like predicates and readback, treat every nonzero word as true.
                 return compare(
@@ -93,10 +102,12 @@ fn column(
                     false,
                 );
             }
+
             if let Some(dictionary) = &column.value.dictionary {
                 let labels = compiler.data(label_table(dictionary)?)?;
                 return text(kernel, code, labels, labels, &a, &b);
             }
+
             compare(
                 code,
                 a,
@@ -120,8 +131,10 @@ fn wide(
 ) -> Result<()> {
     let data = kernel.bind(values, Access::Read)?;
     let word = |row| format!("vec2u({data}[2u * {row}], {data}[2u * {row} + 1u])");
+
     if ty == DataType::Float64 {
         kernel.include(FLOAT_KEY);
+
         return compare(
             code,
             format!("float_key({})", word("a")),
@@ -130,6 +143,7 @@ fn wide(
             false,
         );
     }
+
     compare(code, word("a"), word("b"), 2, signed(ty))
 }
 
@@ -142,12 +156,15 @@ fn state(kernel: &mut KernelBuilder, code: &mut String, state: &AggregateState) 
     else {
         bail!("expected a grouped aggregate state")
     };
+
     let data = kernel.bind(values, Access::Read)?;
     let signed = signed(state.data_type);
     let value = |row| format!("{data}[{row} * {stride}u + {offset}u]");
+
     if offset == 0 || state.data_type.fixed_width_bytes() == Some(4) {
         return compare(code, value("a"), value("b"), 1, signed);
     }
+
     let pair = |row| {
         format!(
             "vec2u({}, {data}[{row} * {stride}u + {}u])",
@@ -155,6 +172,7 @@ fn state(kernel: &mut KernelBuilder, code: &mut String, state: &AggregateState) 
             offset + 1
         )
     };
+
     compare(code, pair("a"), pair("b"), 2, signed)
 }
 
@@ -173,6 +191,7 @@ fn signed(ty: DataType) -> bool {
 // Compare high words first. Only the most significant word carries the sign.
 fn compare(code: &mut String, a: String, b: String, words: usize, signed: bool) -> Result<()> {
     writeln!(code, "        let lhs = {a}; let rhs = {b};")?;
+
     for i in (0..words).rev() {
         let part = if words == 1 { "" } else { [".x", ".y"][i] };
         let ty = if signed && i == words - 1 {
@@ -180,11 +199,13 @@ fn compare(code: &mut String, a: String, b: String, words: usize, signed: bool) 
         } else {
             "u32"
         };
+
         writeln!(
             code,
             "        if lhs{part} != rhs{part} {{ return {ty}(lhs{part}) < {ty}(rhs{part}); }}"
         )?;
     }
+
     Ok(())
 }
 
@@ -193,13 +214,17 @@ fn compare(code: &mut String, a: String, b: String, words: usize, signed: bool) 
 fn label_table(dictionary: &Dictionary) -> Result<Vec<u8>> {
     let labels = dictionary.values();
     let mut data = vec![0u8; (labels.len() + 1) * 4];
+
     for (i, label) in labels.iter().enumerate() {
         let offset = u32::try_from(data.len())?;
         data[4 * i..4 * i + 4].copy_from_slice(&offset.to_le_bytes());
         data.extend_from_slice(label.as_bytes());
     }
+
     let end = u32::try_from(data.len())?;
+
     data[4 * labels.len()..4 * labels.len() + 4].copy_from_slice(&end.to_le_bytes());
+
     Ok(data)
 }
 
@@ -214,6 +239,7 @@ fn text(
     let offsets = kernel.bind(offsets, Access::Read)?;
     let left = kernel.load_at(values, 8, "i")?;
     let right = kernel.load_at(values, 8, "j")?;
+
     writeln!(
         code,
         "
@@ -227,6 +253,7 @@ fn text(
         }}
         if i != end_a || j != end_b {{ return i == end_a; }}"
     )?;
+
     Ok(())
 }
 

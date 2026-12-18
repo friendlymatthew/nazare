@@ -21,6 +21,7 @@ COHORT = dict(cid="UINTEGER", home="UINTEGER", cutoff="INTEGER")
 def generate(source, limit, folder):
     folder.mkdir(parents=True, exist_ok=False)
     db = duckdb.connect()
+
     hits = str(folder / "hits.jsonl")
     rows = f"LIMIT {limit}" if limit else ""
     db.execute(
@@ -28,6 +29,7 @@ def generate(source, limit, folder):
                    TO ? (FORMAT JSON, ARRAY false)""",
         [str(source), hits],
     )
+
     db.execute(
         f"""COPY (
         SELECT CounterID AS cid, min(RegionID) AS home, 800+(CounterID%800)::INTEGER AS cutoff
@@ -38,6 +40,7 @@ def generate(source, limit, folder):
     ) TO ? (FORMAT JSON, ARRAY false)""",
         [hits, str(folder / "cohort.jsonl")],
     )
+
     print(folder)
 
 
@@ -50,7 +53,9 @@ if __name__ == "__main__":
         type=Path,
         default=Path(__file__).resolve().parents[1] / "data/clickbench",
     )
+
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+
     generate(args.source, args.limit, args.output)

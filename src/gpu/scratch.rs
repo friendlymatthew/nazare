@@ -50,6 +50,7 @@ impl<'a> Scratch<'a> {
 impl Drop for Scratch<'_> {
     fn drop(&mut self) {
         let mut idle = self.pool.idle.lock().unwrap();
+
         if idle.len() < MAX_BUFFERS
             && idle.iter().map(RawBuffer::allocated_bytes).sum::<u64>()
                 + self.buffer.allocated_bytes()

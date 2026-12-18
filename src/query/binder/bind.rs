@@ -55,10 +55,13 @@ impl<'a> Binder<'a> {
         let ast::SetExpr::Select(select) = query.body.as_ref() else {
             bail!("expected a simple select query")
         };
+
         let input = self.try_bind_select(select)?;
+
         let Some(order) = &query.order_by else {
             return Ok(input);
         };
+
         Ok(LogicalPlan::OrderBy {
             keys: order::bind_keys(order, &input)?,
             input: Box::new(input),
@@ -67,6 +70,7 @@ impl<'a> Binder<'a> {
 
     fn try_bind_select(&mut self, select: &ast::Select) -> Result<LogicalPlan> {
         ensure!(select.distinct.is_none(), "distinct is not supported");
+
         let group = match &select.group_by {
             ast::GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => keys,
             _ => bail!("unsupported group by clause"),
@@ -121,6 +125,7 @@ impl<'a> Binder<'a> {
                 id: self.try_allocate_column_id()?,
                 field_ref,
             };
+
             outputs.push(AggregateOutput { field, value });
         }
 
@@ -348,6 +353,7 @@ mod tests {
         let LogicalPlan::Projection { input, assignments } = &plan else {
             panic!("expected projection")
         };
+
         let LogicalPlan::Filter {
             input: scan,
             predicate,
@@ -355,6 +361,7 @@ mod tests {
         else {
             panic!("expected filter")
         };
+
         let LogicalPlan::Scan { columns, .. } = scan.as_ref() else {
             panic!("expected scan")
         };
@@ -372,6 +379,7 @@ mod tests {
         else {
             panic!("expected comparison")
         };
+
         assert!(matches!(**left, Expr::Column {id, ..} if id == columns[1].output.id));
         assert!(matches!(
             **right,
@@ -386,9 +394,11 @@ mod tests {
             fields.push(field.id);
             ControlFlow::<()>::Continue(())
         });
+
         assert!(result.is_continue());
         assert_eq!(fields, [columns[0].output.id, columns[1].output.id]);
         bind("select * from orders where 100 < price and not (name = 'pear' or false)")?;
+
         for sql in [
             "select name from orders where price",
             "select name from orders where missing = 1",
@@ -418,6 +428,7 @@ mod tests {
         let scan = binder.try_bind_scan("places")?;
 
         let mut assignments = Vec::new();
+
         let result = scan.visit_outputs(&mut |field| {
             assignments.push(Assignment {
                 output: LogicalField {
@@ -429,6 +440,7 @@ mod tests {
                     data_type: field.field_ref.data_type,
                 },
             });
+
             ControlFlow::<()>::Continue(())
         });
 
@@ -437,6 +449,7 @@ mod tests {
         assert_eq!(assignments[0].output.field_ref.name, "city");
 
         assignments.reverse();
+
         let plan = LogicalPlan::Projection {
             input: Box::new(scan),
             assignments,

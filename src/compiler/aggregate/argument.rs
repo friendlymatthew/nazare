@@ -12,15 +12,18 @@ impl Reduction {
                 } else {
                     "0u".into()
                 };
+
                 (low, high)
             }
             Accumulator::SumProduct { left, right, .. } => {
                 kernel.include(WIDE_PRODUCT);
                 let product = format!("product{}", self.offset);
+
                 kernel.emit(format_args!(
                     "let {product} = wide_product(expr{}, expr{}, {});",
                     left.0, right.0, self.signed
                 ));
+
                 (format!("{product}.x"), format!("{product}.y"))
             }
         }

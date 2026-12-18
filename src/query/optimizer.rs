@@ -13,9 +13,11 @@ struct RequiredColumns {
 impl RequiredColumns {
     fn insert(&mut self, ColumnId(id): ColumnId) {
         let word = (id / u64::BITS) as usize;
+
         if word >= self.words.len() {
             self.words.resize(word + 1, 0);
         }
+
         self.words[word] |= 1u64 << (id % u64::BITS);
     }
 
@@ -41,6 +43,7 @@ pub fn optimizer(mut plan: LogicalPlan) -> LogicalPlan {
 
     prune_columns(&mut plan, &mut required);
     eliminate_projection(&mut plan);
+
     plan
 }
 
@@ -122,6 +125,7 @@ fn prune_columns(plan: &mut LogicalPlan, required: &mut RequiredColumns) {
             for key in keys {
                 required.insert(key.column);
             }
+
             prune_columns(input, required);
         }
         LogicalPlan::Scan { columns, .. } => {
@@ -193,6 +197,7 @@ mod tests {
     fn folds_direct_projections_and_preserves_output_identity() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
+
         let table = catalog.register(
             "places",
             Table::new([
@@ -224,6 +229,7 @@ mod tests {
             let LogicalPlan::Scan { table: id, columns } = optimizer(plan) else {
                 panic!("expected scan for {sql}");
             };
+
             assert_eq!(id, table);
             assert_eq!(columns.len(), outputs.len());
             assert!(
@@ -240,6 +246,7 @@ mod tests {
         }
 
         let computed = bind("select city, country = 'France' as local from places")?;
+
         assert!(matches!(
             optimizer(computed),
             LogicalPlan::Projection { .. }
@@ -253,6 +260,7 @@ mod tests {
     fn pruning_preserves_filter_inputs_and_source_indices() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
+
         catalog.register(
             "places",
             Table::new([
@@ -269,16 +277,19 @@ mod tests {
         let LogicalPlan::Projection { input, assignments } = optimizer(plan) else {
             panic!("expected projection");
         };
+
         assert_eq!(assignments.len(), 2);
 
         let LogicalPlan::Filter { input, .. } = *input else {
             panic!("expected filter");
         };
+
         let LogicalPlan::Scan { columns, .. } = *input else {
             panic!("expected scan");
         };
 
         assert_eq!(columns.len(), 2);
+
         for (column, index) in columns.iter().zip([1, 2]) {
             assert_eq!(column.source_index, index);
             assert_eq!(column.output.id, ColumnId(index as u32));

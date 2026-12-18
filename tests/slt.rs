@@ -37,6 +37,7 @@ impl DB for Connection<'_> {
             .and_then(|mut query| query.execute())
             .map_err(io::Error::other)?;
         let mut types = Vec::new();
+
         for field in &result.fields {
             types.push(match field.data_type {
                 DataType::Integer { scale: 0, .. } => Type('I'),
@@ -48,6 +49,7 @@ impl DB for Connection<'_> {
                 ty => return Err(io::Error::other(format!("unsupported SLT type {ty:?}"))),
             });
         }
+
         Ok(DBOutput::Rows {
             types,
             rows: result
@@ -64,18 +66,22 @@ fn orders(gpu: &GpuContext) -> Result<Table> {
         name: name.into(),
         data_type: DataType::integer(IntegerType::I32, scale),
     };
+
     let quantities = [5, 15, 20, 10, 0, 25, 10, 1, 16, 9];
     let prices = [
         1001i32, 250, 399, 12345, 23456, 45678, 34567, 500, 2000, 1600,
     ];
     let discounts = [0, 4, 5, 5, 6, 7, 7, 8, 10, 50];
+
     // days since 1970-01-01, including both boundaries of 1994
     let ship_dates = [-1i32, 0, 8765, 8766, 8824, 8917, 9130, 9131, 9132, 11016];
     let ship_date = Field {
         name: "ship_date".into(),
         data_type: DataType::Date,
     };
+
     let ids: Vec<i32> = (1..=quantities.len() as i32).collect();
+
     Table::new([
         Column::upload_fixed(gpu, integer("id", 0), &ids)?,
         Column::upload_packed(gpu, integer("quantity", 0), &quantities)?,
@@ -98,17 +104,22 @@ fn slt() -> Result<()> {
             catalog: &catalog,
         })
     });
+
     runner.with_column_validator(sqllogictest::strict_column_validator);
 
     // the older aggregate and distinct suites use a separate events fixture
     let mut files = std::fs::read_dir("tests/slt/orders")?
         .map(|entry| entry.map(|e| e.path()))
         .collect::<io::Result<Vec<_>>>()?;
+
     files.retain(|path| path.extension().is_some_and(|ext| ext == "slt") && path.is_file());
     files.sort();
+
     anyhow::ensure!(!files.is_empty(), "no orders SLT cases found");
+
     for path in files {
         runner.run_file(path)?;
     }
+
     Ok(())
 }

@@ -42,6 +42,7 @@ impl AccumulatorLayout {
         for &accumulator in plan.accumulators.as_slice() {
             let ty = accumulator.data_type();
             states.push((ty, offset));
+
             if accumulator != Accumulator::Count {
                 let signed = matches!(
                     ty,
@@ -50,12 +51,14 @@ impl AccumulatorLayout {
                         ..
                     }
                 );
+
                 reductions.push(Reduction {
                     op: accumulator,
                     signed,
                     offset,
                 });
             }
+
             offset += accumulator.words();
         }
 
@@ -94,6 +97,7 @@ pub(super) fn compile(
         AggregateSchedule::Metadata { input, values } => {
             expr::validate(compiler, &input.predicates)?;
             expr::validate(compiler, &input.expressions)?;
+
             let states = layout
                 .states
                 .iter()
@@ -103,6 +107,7 @@ pub(super) fn compile(
                     layout: BufferLayout::Constant(value),
                 })
                 .collect();
+
             (states, Vec::new(), RowCount::Known(1))
         }
         AggregateSchedule::Reduce {
@@ -114,6 +119,7 @@ pub(super) fn compile(
             for &grid in partials {
                 state = pass(compiler, grid, &layout, ReductionInput::Partials(state))?;
             }
+
             (layout.bind(state), Vec::new(), RowCount::Known(1))
         }
         AggregateSchedule::Grouped {
@@ -164,8 +170,10 @@ fn pass(
         grid.lanes.is_power_of_two(),
         "reduction requires a power-of-two workgroup size"
     );
+
     let blocks = grid.blocks();
     let bytes = layout.bytes(blocks);
+
     ensure!(
         bytes <= compiler.limits.max_storage_buffer_bytes,
         "aggregate partials exceed storage buffer limit"
@@ -177,6 +185,7 @@ fn pass(
     match input {
         ReductionInput::Partials(input) => {
             let src = kernel.bind(input, Access::Read)?;
+
             kernel.emit(format_args!(
                 "
                     if row < params[0] {{
@@ -192,9 +201,12 @@ fn pass(
     }
 
     reduce(&mut kernel, &layout.reductions, width, output)?;
+
     let lanes = grid.lanes;
     let globals = format!("var<workgroup> state: array<array<u32, {width}>, {lanes}>;");
+
     compiler.dispatches.push(kernel.finish_blocks(&globals)?);
+
     Ok(output)
 }
 
@@ -207,6 +219,7 @@ fn load_key(
     let BufferLayout::Words { values, bits } = compiler.column(id)?.layout else {
         anyhow::bail!("expected a word-encoded group key")
     };
+
     kernel.load_at(values, bits, row)
 }
 
@@ -230,6 +243,7 @@ fn load_rows(
     layout: &AccumulatorLayout,
 ) -> Result<()> {
     let mut condition = String::from("row < params[0]");
+
     if !input.predicates.is_empty() {
         let filter = expr::condition(compiler, &input.predicates, kernel)?;
         condition.push_str(&format!(" && ({filter})"));
@@ -246,6 +260,7 @@ fn load_rows(
     for reduction in &layout.reductions {
         let offset = reduction.offset;
         let (low, high) = reduction.input_words(kernel);
+
         kernel.emit(format_args!("state[lane][{offset}] = {low};"));
 
         if reduction.op.is_sum() {
@@ -282,6 +297,7 @@ fn reduce(
 
     for reduction in reductions {
         let i = reduction.offset;
+
         if reduction.op.is_sum() {
             let hi = i + 1;
 
@@ -298,6 +314,7 @@ fn reduce(
             } else {
                 "max"
             };
+
             let ty = if reduction.signed { "i32" } else { "u32" };
 
             kernel.emit(format_args!("
@@ -342,6 +359,7 @@ mod tests {
             name: "x".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(gpu, field, values)?;
         catalog.register("numbers", Table::new([column])?)?;
 
@@ -366,26 +384,34 @@ mod tests {
             name: "x".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, field, &[1i32; 32])?;
         catalog.register("numbers", Table::new([column])?)?;
+
         let stmt = Parser::parse_sql(&GenericDialect, "select sum(x) from numbers")?.remove(0);
         let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
         let mut physical = PhysicalPlanner::new(&catalog).plan(&logical)?;
         let Output::Aggregate(plan) = &mut physical.pipelines[0].output else {
             panic!("expected aggregate")
         };
+
         let AggregateSchedule::Reduce { rows, .. } = &mut plan.schedule else {
             panic!("expected reduction")
         };
+
         rows.lanes = 64;
+
         let compiled = compiler::compile(&physical, gpu.limits())?;
+
         let [dispatch] = compiled.dispatches.as_slice() else {
             panic!("expected one pass")
         };
+
         compiler::kernel::validate(dispatch);
         assert!(dispatch.source.contains("@workgroup_size(64)"));
         assert!(dispatch.source.contains("state: array<array<u32, 3>, 64>"));
         assert!(dispatch.source.contains("var step = 32u"));
+
         Ok(())
     }
 
@@ -396,12 +422,14 @@ mod tests {
 
         let count = plan(&gpu, &input, "select count(*) as n from numbers")?;
         assert!(count.dispatches.is_empty() && count.resources.is_empty());
+
         let OutputLayout::Aggregate {
             states, outputs, ..
         } = &count.output
         else {
             panic!("expected aggregate")
         };
+
         assert_eq!(outputs[0].field.name, "n");
         assert_eq!(states[0].layout, BufferLayout::Constant(Some(129)));
 
@@ -410,6 +438,7 @@ mod tests {
             &input,
             "select count(*), sum(x * 2), min(x), max(x) from numbers where x > 1",
         )?;
+
         let (summary, _) = snapshot::render(&fused);
 
         insta::assert_snapshot!(summary, @"
@@ -446,24 +475,30 @@ mod tests {
 
         // only the input and the two partial reduction buffers are needed
         assert_eq!(compiled.resources.len(), 3);
+
         let [first, merge] = compiled.dispatches.as_slice() else {
             panic!("expected one input pass and one merge");
         };
+
         assert_eq!(first.parameters, [129, 1, 2]);
         assert!(!merge.source.contains("expr0"));
+
         let (_, wgsl) = snapshot::render(&compiled);
+
         let locals = wgsl
             .lines()
             .map(str::trim)
             .filter(|line| line.contains("expr0"))
             .collect::<Vec<_>>()
             .join("\n");
+
         insta::assert_snapshot!(locals, @"
         let expr0 = bitcast<u32>((i32(buf0[row]) * i32(params[2])));
         state[lane][1] = expr0;
         state[lane][2] = select(0u, 0xffffffffu, expr0 >= 0x80000000u);
         state[lane][3] = expr0;
         ");
+
         Ok(())
     }
 
@@ -482,14 +517,17 @@ mod tests {
         else {
             panic!("expected aggregate")
         };
+
         assert_eq!(outputs[0].field.name, "a");
         assert_eq!(outputs[2].field.name, "b");
         assert_eq!(outputs[0].value, outputs[2].value);
         assert_eq!(states.len(), 5);
+
         for (state, expected) in states.iter().zip([0, 1, 3, 4, 5]) {
             let BufferLayout::Aggregate { offset, .. } = state.layout else {
                 panic!("expected aggregate state")
             };
+
             assert_eq!(offset, expected);
         }
 
@@ -504,8 +542,10 @@ mod tests {
             name: "x".into(),
             data_type: DataType::integer(IntegerType::I32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, field, &[3i32; BLOCK + 1])?;
         catalog.register("numbers", Table::new([column])?)?;
+
         let compile = |outputs: &str| -> Result<CompiledPlan> {
             let sql = format!("select {outputs} from numbers where x > 1");
             let stmt = Parser::parse_sql(&GenericDialect, &sql)?.remove(0);
@@ -513,10 +553,13 @@ mod tests {
             let physical = PhysicalPlanner::new(&catalog)
                 .with_limits(gpu.limits())
                 .plan(&logical)?;
+
             compiler::compile(&physical, gpu.limits())
         };
+
         let baseline = compile("sum(x * 2), count(*)")?;
         assert_eq!(baseline.dispatches.len(), 2);
+
         for outputs in [
             "avg(x * 2)",
             "sum(x * 2), avg(x * 2), count(x)",
@@ -526,6 +569,7 @@ mod tests {
             assert_eq!(compiled.dispatches, baseline.dispatches);
             assert_eq!(compiled.resources, baseline.resources);
         }
+
         Ok(())
     }
 
@@ -535,6 +579,7 @@ mod tests {
         let sql = "select x, count(*) as n, count(*) as again from numbers where x <> 0 group by x";
         let compiled = plan(&gpu, &[-2, 0, 1, 1], sql)?;
         let (summary, wgsl) = snapshot::render(&compiled);
+
         insta::assert_snapshot!(summary, @"
         b0: input 16 bytes
         b1: scratch 16 bytes Zeroed
@@ -616,6 +661,7 @@ mod tests {
             &[1],
             "select x, sum(x) from numbers group by x",
         )?);
+
         Ok(())
     }
 
@@ -624,12 +670,15 @@ mod tests {
     fn dense_count_resets_buckets_and_group_count_between_runs() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut input = vec![-300; 1025];
+
         input.extend([0, 1, 1]);
+
         let sql = "select x, count(*) from numbers where x <> 0 group by x";
         let mut query = PreparedQuery::new(&gpu, plan(&gpu, &input, sql)?)?;
 
         for _ in 0..2 {
             let rows = query.execute()?.rows;
+
             assert_eq!(rows.len(), 2);
             assert!(rows.contains(&vec![
                 ScalarValue::from(-300i32),
@@ -637,8 +686,10 @@ mod tests {
             ]));
             assert!(rows.contains(&vec![ScalarValue::from(1i32), ScalarValue::from(2u64)]));
         }
+
         for values in [&[][..], &[0, 0]] {
             let compiled = plan(&gpu, values, sql)?;
+
             assert!(
                 PreparedQuery::new(&gpu, compiled)?
                     .execute()?
@@ -646,6 +697,7 @@ mod tests {
                     .is_empty()
             );
         }
+
         Ok(())
     }
 
@@ -658,6 +710,7 @@ mod tests {
             name: "x".into(),
             data_type: DataType::integer(IntegerType::U32, 0),
         };
+
         let input = [u32::MAX, u32::MAX - 8, u32::MAX];
         let column = Column::upload_fixed(&gpu, field, &input)?;
         catalog.register("numbers", Table::new([column])?)?;
@@ -667,6 +720,7 @@ mod tests {
             &catalog,
             "select x, count(*) from numbers group by x",
         )?;
+
         let rows = query.execute()?.rows;
         assert_eq!(rows.len(), 2);
         assert!(rows.contains(&vec![ScalarValue::from(u32::MAX), ScalarValue::from(2u64)]));
@@ -674,6 +728,7 @@ mod tests {
             ScalarValue::from(u32::MAX - 8),
             ScalarValue::from(1u64)
         ]));
+
         Ok(())
     }
 
@@ -703,6 +758,7 @@ mod tests {
     fn reductions_preserve_signed_carries_across_passes() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut input = vec![i32::MIN; BLOCK * BLOCK + 1];
+
         input[0] = i32::MAX;
 
         let compiled = plan(
@@ -710,6 +766,7 @@ mod tests {
             &input,
             "select sum(x), min(x), max(x), count(*), avg(x) from numbers",
         )?;
+
         assert_eq!(compiled.dispatches.len(), 3);
 
         let mut query = PreparedQuery::new(&gpu, compiled)?;
@@ -737,6 +794,7 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
         let mut input = vec![0u32; BLOCK * 3 + 1];
+
         input[BLOCK] = u32::MAX;
         input[BLOCK * 3] = 2;
 
@@ -744,6 +802,7 @@ mod tests {
             name: "x".into(),
             data_type: DataType::integer(IntegerType::U32, 0),
         };
+
         let column = Column::upload_fixed(&gpu, field, &input)?;
         catalog.register("numbers", Table::new([column])?)?;
 
@@ -776,11 +835,14 @@ mod tests {
             name: "price".into(),
             data_type: DataType::integer(IntegerType::I32, 2),
         };
+
         let column = Column::upload_fixed(&gpu, price, &[-350i32, 125])?;
         catalog.register("items", Table::new([column])?)?;
+
         let mut query =
             crate::execution::prepare(&gpu, &catalog, "select avg(price), sum(price) from items")?;
         let result = query.execute()?;
+
         assert_eq!(result.fields[0].data_type, DataType::Float64);
         assert_eq!(
             result.rows,
@@ -792,6 +854,7 @@ mod tests {
                 }
             ]]
         );
+
         Ok(())
     }
 
@@ -804,6 +867,7 @@ mod tests {
             &[],
             "select count(*), sum(x), min(x), max(x), avg(x) from numbers",
         )?;
+
         assert!(compiled.dispatches.is_empty());
 
         let result = PreparedQuery::new(&gpu, compiled)?.execute()?;

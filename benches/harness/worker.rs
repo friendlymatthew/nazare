@@ -55,7 +55,9 @@ impl Worker {
             .map(|row| row.iter().map(ToString::to_string).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         let reply = self.request(&serde_json::to_string(&(q, sql, rows))?)?;
+
         ensure!(reply == "ok", "DuckDB verification failed: {reply}");
+
         Ok(())
     }
 

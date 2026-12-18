@@ -60,10 +60,12 @@ pub struct OrderSchedule {
 impl Pipeline<'_> {
     pub(super) fn output_capacity(&self) -> anyhow::Result<usize> {
         Ok(match &self.output {
+            Output::Order(schedule) => schedule.grid.rows,
             Output::Materialize(_) => {
                 let Input::Scan { row_count, .. } = self.input else {
                     anyhow::bail!("expected scan input")
                 };
+
                 row_count
             }
             Output::Aggregate(plan) => match &plan.schedule {
