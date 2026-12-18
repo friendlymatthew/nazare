@@ -1,0 +1,58 @@
+# order packed keys and break ties with a descending column
+query II
+SELECT id, quantity FROM orders ORDER BY quantity ASC, id DESC;
+----
+5 0
+8 1
+1 5
+10 9
+7 10
+4 10
+2 15
+9 16
+3 20
+6 25
+
+# sort only selected rows by a signed computed alias
+query II
+SELECT id, quantity - 10 AS delta FROM orders WHERE id <= 5 ORDER BY delta DESC;
+----
+3 10
+2 5
+4 0
+1 -5
+5 -10
+
+# order grouped results by a shared average and sum
+query IIR
+SELECT quantity, SUM(id - 6) AS total, AVG(id - 6) AS mean
+FROM orders GROUP BY quantity ORDER BY mean, total DESC;
+----
+5 -5 -5
+15 -4 -4
+20 -3 -3
+0 -1 -1
+10 -1 -0.5
+25 0 0
+1 2 2
+16 3 3
+9 4 4
+
+# sort the count first and use the first output as a tiebreaker
+query II
+SELECT quantity, COUNT(*) AS n FROM orders GROUP BY quantity ORDER BY n DESC, 1;
+----
+10 2
+0 1
+1 1
+5 1
+9 1
+15 1
+16 1
+20 1
+25 1
+
+# an empty selection has no permutations to read back
+query I
+SELECT id FROM orders WHERE id > 10 ORDER BY id;
+----

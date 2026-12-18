@@ -31,17 +31,53 @@ impl PhysicalPlan<'_> {
         match &pipeline.output {
             Output::Aggregate(plan) => plan.validate(*row_count, &sources),
             Output::Materialize(plan) => plan.validate(*row_count, &sources),
+        }?;
+        if let Some(order) = &self.order {
+            order.validate(pipeline)?;
         }
+        Ok(())
     }
 }
 
 impl Grid {
-    fn validate(self, rows: usize) -> Result<()> {
+    pub(super) fn validate(self, rows: usize) -> Result<()> {
         ensure!(
             self.rows == rows && (1..=u32::MAX as usize).contains(&rows),
             "invalid dispatch row count"
         );
         ensure!((1..=256).contains(&self.lanes), "invalid workgroup size");
+        Ok(())
+    }
+}
+
+impl OrderSchedule {
+    fn validate(&self, pipeline: &Pipeline<'_>) -> Result<()> {
+        self.grid.validate(pipeline.output_capacity()?)?;
+        ensure!(!self.passes.is_empty(), "missing order by passes");
+        for pass in &self.passes {
+            ensure!(!pass.keys.is_empty(), "missing order by keys");
+            for key in &pass.keys {
+                let available = match (&pipeline.output, key.source) {
+                    (Output::Materialize(plan), OrderSource::Projection(index)) => {
+                        index < plan.outputs.len()
+                    }
+                    (Output::Aggregate(plan), source) => plan
+                        .outputs
+                        .iter()
+                        .any(|out| OrderSource::from(out.value) == source),
+                    _ => false,
+                };
+                ensure!(available, "invalid order by source");
+            }
+        }
+        ensure!(
+            self.grid.rows > 1 && self.grid.lanes.is_power_of_two() && self.grid.lanes > 1,
+            "invalid order by grid"
+        );
+        ensure!(
+            self.merge_widths == super::order::merge_widths(self.grid),
+            "invalid merge schedule"
+        );
         Ok(())
     }
 }

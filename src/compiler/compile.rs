@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{aggregate, project};
+use super::{aggregate, order, project};
 use crate::{
     DataType,
     gpu::{GpuLimits, RawBuffer},
@@ -32,6 +32,8 @@ pub struct BufferId(pub usize);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resource {
     Existing(RawBuffer),
+    /// Immutable data uploaded once when preparing the query.
+    Data(Vec<u8>),
     Scratch {
         byte_len: u64,
         initialization: Initialization,
@@ -62,12 +64,14 @@ pub enum OutputLayout {
     Projection {
         columns: Vec<OutputColumn>,
         row_count: RowCount,
+        order: Option<BufferId>,
     },
     Aggregate {
         keys: Vec<AggregateKey>,
         states: Vec<AggregateState>,
         outputs: Vec<AggregateOutput>,
         row_count: RowCount,
+        order: Option<BufferId>,
     },
 }
 
@@ -144,6 +148,13 @@ impl BufferLayout {
 }
 
 impl OutputLayout {
+    /// GPU permutation of result rows, shared by all output columns.
+    pub fn order(&self) -> Option<BufferId> {
+        match self {
+            Self::Projection { order, .. } | Self::Aggregate { order, .. } => *order,
+        }
+    }
+
     pub fn row_count(&self) -> RowCount {
         match self {
             Self::Projection { row_count, .. } | Self::Aggregate { row_count, .. } => *row_count,
@@ -162,6 +173,10 @@ impl OutputLayout {
             .map(|c| c.value.layout)
             .chain(keys.iter().map(|key| key.column.value.layout))
             .chain(states.iter().map(|s| s.layout))
+            .chain(
+                self.order()
+                    .map(|values| BufferLayout::Words { values, bits: 32 }),
+            )
     }
 
     pub fn buffers(&self) -> impl Iterator<Item = BufferId> {
@@ -187,7 +202,15 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
         resources: Vec::new(),
         dispatches: Vec::new(),
     };
-    let output = compiler.compile_pipeline(pipeline)?;
+    let mut output = compiler.compile_pipeline(pipeline)?;
+    if let Some(schedule) = &plan.order {
+        let ids = order::compile(&mut compiler, &output, schedule)?;
+        match &mut output {
+            OutputLayout::Projection { order, .. } | OutputLayout::Aggregate { order, .. } => {
+                *order = Some(ids)
+            }
+        }
+    }
 
     for dispatch in &compiler.dispatches {
         let bindings = dispatch.bindings.len() + usize::from(!dispatch.parameters.is_empty());
@@ -241,6 +264,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn capacity(&self, id: BufferId) -> u64 {
         match &self.resources[id.0] {
             Resource::Existing(buffer) => buffer.byte_len(),
+            Resource::Data(bytes) => bytes.len() as u64,
             Resource::Scratch { byte_len, .. } => *byte_len,
         }
     }
@@ -255,6 +279,16 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn scratch(&mut self, bytes: u64) -> BufferId {
         self.allocate(bytes, Initialization::Uninitialized)
+    }
+
+    pub(super) fn data(&mut self, bytes: Vec<u8>) -> Result<BufferId> {
+        ensure!(
+            (bytes.len() as u64).next_multiple_of(4) <= self.limits.max_storage_buffer_bytes,
+            "constant buffer exceeds storage buffer limit"
+        );
+        let id = BufferId(self.resources.len());
+        self.resources.push(Resource::Data(bytes));
+        Ok(id)
     }
 
     pub(super) fn zeroed_scratch(&mut self, bytes: u64) -> BufferId {
@@ -327,6 +361,33 @@ mod tests {
                 .plan(&logical)?,
             gpu.limits(),
         )
+    }
+
+    #[test]
+    fn gpu_order_merges_row_ids_and_preserves_column_storage() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let column = Column::upload_dictionary(&gpu, "label", &["z", "a"].repeat(257))?;
+        catalog.register("items", Table::new([column])?)?;
+        let plan = compile_sql(&gpu, &catalog, "select label from items order by label")?;
+        let (summary, _) = crate::compiler::snapshot::render(&plan);
+        insta::assert_snapshot!(summary, @"
+        b0: input 68 bytes
+        b1: constant 14 bytes
+        b2: scratch 2056 bytes Uninitialized
+        b3: scratch 2056 bytes Uninitialized
+        b4: scratch 2056 bytes Uninitialized
+
+        dispatches: 3
+        0: shader 0 groups=3 bindings=[b0, b1, b2] params=[514]
+        1: shader 1 groups=3 bindings=[b0, b1, b2, b3] params=[514, 256]
+        2: shader 1 groups=3 bindings=[b0, b1, b3, b4] params=[514, 512]
+
+        rows: Known(514)
+        order: b4
+        label Utf8: dictionary Words { values: BufferId(0), bits: 1 }
+        ");
+        Ok(())
     }
 
     #[test]

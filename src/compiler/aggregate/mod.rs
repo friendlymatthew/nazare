@@ -136,6 +136,7 @@ pub(super) fn compile(
         .collect();
 
     Ok(OutputLayout::Aggregate {
+        order: None,
         states,
         outputs,
         keys,

@@ -1,0 +1,278 @@
+use crate::{
+    DataType, IntegerType, ScalarValue,
+    catalog::Catalog,
+    compiler::{self, CompiledPlan, Resource, snapshot},
+    execution::PreparedQuery,
+    gpu::{GpuContext, GpuLimits},
+    query::{binder::Binder, optimizer::optimizer, physical::PhysicalPlanner},
+    storage::{Column, Field, Table},
+};
+use anyhow::Result;
+use sqlparser::{dialect::GenericDialect, parser::Parser};
+
+fn field(name: &str, scale: u8) -> Field {
+    Field {
+        name: name.into(),
+        data_type: DataType::integer(IntegerType::I32, scale),
+    }
+}
+
+fn compile(catalog: &Catalog, sql: &str, bindings: usize) -> Result<CompiledPlan> {
+    let limits = GpuLimits {
+        max_storage_bindings: bindings,
+        ..Default::default()
+    };
+    let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+    let logical = optimizer(Binder::new(catalog).try_bind(&statement)?);
+    let plan = PhysicalPlanner::new(catalog)
+        .with_limits(limits)
+        .plan(&logical)?;
+    compiler::compile(&plan, limits)
+}
+
+fn numbers(gpu: &GpuContext, rows: usize) -> Result<Catalog> {
+    let mut catalog = Catalog::default();
+    let mut columns = Vec::new();
+    for (bit, name) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+        let values: Vec<_> = (0..rows).map(|i| (i >> bit) as i32 & 1).collect();
+        columns.push(Column::upload_fixed(gpu, field(name, 0), &values)?);
+    }
+    catalog.register("t", Table::new(columns)?)?;
+    Ok(catalog)
+}
+
+const ORDER: &str = "select * from t order by a, b desc, c, d desc, e, f desc";
+
+#[test]
+#[ignore = "requires a gpu"]
+fn boolean_order_uses_the_next_key_for_all_true_encodings() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let flag = Field {
+        name: "flag".into(),
+        data_type: DataType::Boolean,
+    };
+    catalog.register(
+        "t",
+        Table::new([
+            Column::upload_fixed(&gpu, flag, &[2u32, 1, 0])?,
+            Column::upload_fixed(&gpu, field("id", 0), &[1i32, 2, 3])?,
+        ])?,
+    )?;
+    for (clause, expected) in [
+        ("order by flag, id", vec![3, 1, 2]),
+        ("order by flag desc, id desc", vec![2, 1, 3]),
+        ("where flag order by flag, id", vec![1, 2]),
+    ] {
+        let sql = format!("select flag, id from t {clause}");
+        let plan = compile(&catalog, &sql, 8)?;
+        let result = PreparedQuery::new(&gpu, plan)?.execute()?;
+        let ids: Vec<_> = result.rows.iter().map(|row| row[1].clone()).collect();
+        assert_eq!(
+            ids,
+            expected
+                .into_iter()
+                .map(ScalarValue::from)
+                .collect::<Vec<_>>(),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn order_by_accounts_for_the_merge_source_and_previous_rank() -> Result<()> {
+    let gpu = GpuContext::noop();
+    for (rows, bindings, dispatches) in [(256, 8, 1), (257, 8, 4), (257, 9, 2), (257, 6, 6)] {
+        let plan = compile(&numbers(&gpu, rows)?, ORDER, bindings)?;
+        assert_eq!(plan.dispatches.len(), dispatches);
+        snapshot::render(&plan);
+    }
+    let err = compile(&numbers(&gpu, 257)?, ORDER, 4).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("insufficient storage bindings for order by")
+    );
+    Ok(())
+}
+
+#[test]
+fn order_by_reuses_aliased_dictionary_and_average_keys() -> Result<()> {
+    let gpu = GpuContext::noop();
+    let mut catalog = Catalog::default();
+    catalog.register(
+        "t",
+        Table::new([
+            Column::upload_dictionary(&gpu, "label", &["b", "a"].repeat(257))?,
+            Column::upload_fixed(&gpu, field("v", 0), &[2i32; 514])?,
+        ])?,
+    )?;
+    let simple = compile(&catalog, "select label from t order by label desc", 8)?;
+    let repeated = compile(
+        &catalog,
+        "select label, label as other from t order by label desc, other, 1, label, label",
+        8,
+    )?;
+    assert_eq!(simple.dispatches, repeated.dispatches);
+    assert_eq!(
+        repeated
+            .resources
+            .iter()
+            .filter(|r| matches!(r, Resource::Data(_)))
+            .count(),
+        1
+    );
+    let plan = compile(
+        &catalog,
+        "select label, avg(v) as a, avg(v) as b from t group by label order by a, b, label",
+        8,
+    )?;
+    snapshot::render(&plan);
+    assert_eq!(
+        plan.dispatches
+            .iter()
+            .filter(|d| d.source.contains("fn average_bits"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn order_by_preserves_ties_across_key_passes_and_merges() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    for rows in [191, 257, 1031] {
+        let catalog = numbers(&gpu, rows)?;
+        let mut expected: Vec<_> = (0..rows as i32).collect();
+        expected.sort_by_key(|i| {
+            let value = |bit: u32| (i >> bit) & 1;
+            (
+                value(0),
+                -value(1),
+                value(2),
+                -value(3),
+                value(4),
+                -value(5),
+            )
+        });
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|i| {
+                (0..6)
+                    .map(|bit| ScalarValue::from((i >> bit) & 1))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for bindings in [6, 8] {
+            let plan = compile(&catalog, ORDER, bindings)?;
+            let mut query = PreparedQuery::new(&gpu, plan)?;
+            assert_eq!(
+                query.execute()?.rows,
+                expected,
+                "{rows} rows, {bindings} bindings"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn order_by_uses_returned_float64_averages_including_rounded_ties() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    // The first pair reverses order after rounding, the second pair becomes equal.
+    let x = 103_000_003i32;
+    let y = x + 1;
+    let mut a = [x - 1; 10];
+    let mut b = [x + 1; 10];
+    a[0] = x;
+    b[0] = x;
+    a[8..].copy_from_slice(&[y, y - 1]);
+    b[8..].copy_from_slice(&[y, y + 1]);
+    let mut catalog = Catalog::default();
+    catalog.register(
+        "t",
+        Table::new([
+            Column::upload_fixed(&gpu, field("k", 0), &[1i32, 2, 2, 2, 2, 2, 2, 2, 3, 4])?,
+            Column::upload_fixed(&gpu, field("a", 1), &a)?,
+            Column::upload_fixed(&gpu, field("b", 1), &b)?,
+        ])?,
+    )?;
+    for (order, expected) in [
+        ("mean, k", [1, 2, 3, 4]),
+        ("mean desc, k desc", [4, 3, 2, 1]),
+    ] {
+        let sql = format!("select k, avg(a*b) as mean from t group by k order by {order}");
+        let mut query = PreparedQuery::new(&gpu, compile(&catalog, &sql, 8)?)?;
+        let result = query.execute()?;
+        let keys: Vec<_> = result.rows.iter().map(|row| row[0].clone()).collect();
+        assert_eq!(keys, expected.map(ScalarValue::from), "{:?}", result.rows);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn average_sort_keys_match_rust_float64_bits() -> Result<()> {
+    use crate::gpu::{self, Kernel, Readback};
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut inputs = Vec::new();
+    let mut expected = Vec::new();
+    for scale in [0, 2, 17, 38, 255] {
+        let divisor = 10f64.powi(scale);
+        let bits = divisor.to_bits();
+        for count in [1, 3, 7, 1 << 31, u32::MAX] {
+            for sum in [
+                0,
+                1,
+                (1 << 32) - 1,
+                (1 << 53) + 1,
+                (1 << 53) + 3,
+                1 << 63,
+                u64::MAX,
+            ] {
+                for signed in [false, true] {
+                    let total = if signed {
+                        sum as i64 as f64
+                    } else {
+                        sum as f64
+                    };
+                    expected.push((total / f64::from(count) / divisor).to_bits());
+                    inputs.push([
+                        sum as u32,
+                        (sum >> 32) as u32,
+                        count,
+                        u32::from(signed),
+                        bits as u32,
+                        (bits >> 32) as u32,
+                    ]);
+                }
+            }
+        }
+    }
+    let input = gpu.upload_buffer(&inputs)?.into_raw();
+    let output = gpu.allocate_buffer::<u64>(inputs.len())?.into_raw();
+    let shader = concat!(
+        include_str!("average.wgsl"),
+        "
+        @group(0) @binding(0) var<storage, read> inputs: array<array<u32, 6>>;
+        @group(0) @binding(1) var<storage, read_write> keys: array<vec2u>;
+        @compute @workgroup_size(1)
+        fn main(@builtin(global_invocation_id) id: vec3u) {
+            let p = inputs[id.x];
+            keys[id.x] = average_bits(vec2u(p[0], p[1]), p[2], p[3] != 0u, vec2u(p[4], p[5]));
+        }"
+    );
+    let kernel = Kernel::new(&gpu, shader.into(), &[&input, &output], inputs.len() as u32)?;
+    let readback = Readback::new(&gpu, &[output], [(0, None)].into_iter())?;
+    let submission = gpu::submit(&gpu, &[kernel], &[], &readback);
+    readback.map(&gpu, submission, |data| {
+        assert_eq!(data.len(), 2 * expected.len());
+        for (i, pair) in data.as_chunks::<2>().0.iter().enumerate() {
+            let actual = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+            assert_eq!(actual, expected[i], "{:?}", inputs[i]);
+        }
+        Ok(())
+    })
+}

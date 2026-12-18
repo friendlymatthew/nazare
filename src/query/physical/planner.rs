@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use super::{
     aggregate::AggregatePlanner,
     expr::{ExprRange, literal_domain, result_range, scan_domain},
+    order::OrderPlanner,
     plan::*,
     projection::ProjectionPlanner,
     scheduler::{ProjectionScheduler, SchedulingContext},
@@ -127,8 +128,14 @@ impl<'a> PhysicalPlanner<'a> {
     where
         'a: 'plan,
     {
+        let (input, keys) = match logical {
+            LogicalPlan::OrderBy { input, keys } => (input.as_ref(), keys.as_slice()),
+            _ => (logical, &[][..]),
+        };
+        let pipeline = self.plan_node(input)?;
         let plan = PhysicalPlan {
-            pipelines: vec![self.plan_node(logical)?],
+            order: OrderPlanner::new(&pipeline, self.limits).plan(keys)?,
+            pipelines: vec![pipeline],
         };
         plan.validate()?;
         Ok(plan)
@@ -167,6 +174,7 @@ impl<'a> PhysicalPlanner<'a> {
             LogicalPlan::Aggregate { .. } => {
                 anyhow::bail!("cannot apply another operator after aggregation")
             }
+            LogicalPlan::OrderBy { .. } => anyhow::bail!("order by must be the final operator"),
         }
     }
 
@@ -278,7 +286,7 @@ impl<'a> PhysicalPlanner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::physical::{ProjectionOp, ProjectionRows};
+    use crate::query::physical::{OrderSource, ProjectionOp, ProjectionRows};
     use crate::{
         DataType, IntegerType,
         gpu::GpuContext,
@@ -311,6 +319,70 @@ mod tests {
     fn optimize(catalog: &Catalog, sql: &str) -> Result<LogicalPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         Ok(optimizer(Binder::new(catalog).try_bind(&statement)?))
+    }
+
+    #[test]
+    fn order_by_resolves_final_outputs_after_projection_folding() -> Result<()> {
+        let catalog = places()?;
+        let planner = PhysicalPlanner::new(&catalog);
+        let logical = optimize(
+            &catalog,
+            "select city as place, population from places order by place, 2 desc",
+        )?;
+        let plan = planner.plan(&logical)?;
+        insta::assert_snapshot!(plan, @"
+        Pipeline 0
+          Scan rows=2
+            #3 = city
+            #4 = population
+          Materialize
+            No dispatch
+            Outputs
+              place = Existing(#3)
+              population = Existing(#4)
+          OrderBy
+            output[0] ASC
+            output[1] DESC
+            BitonicSort rows=2 lanes=2 groups=1
+        ");
+        let global = optimize(&catalog, "select count(*) as n from places order by n")?;
+        assert!(planner.plan(&global)?.order.is_none());
+
+        for sql in [
+            "select city from places order by country",
+            "select city, country as city from places order by city",
+            "select city from places order by 0",
+            "select city from places order by 2",
+            "select population from places order by population + 1",
+        ] {
+            assert!(optimize(&catalog, sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_order_by_capacity_keys_and_merge_passes() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let key = Column::upload_packed(&gpu, group_key(IntegerType::U32), &[1; 513])?;
+        catalog.register("items", Table::new([key])?)?;
+        let logical = optimize(&catalog, "select k from items order by k")?;
+        let planner = PhysicalPlanner::new(&catalog);
+        let mut plan = planner.plan(&logical)?;
+        let order = plan.order.as_mut().unwrap();
+        assert_eq!(order.merge_widths, [256, 512]);
+        order.merge_widths.pop();
+        assert!(plan.validate().is_err());
+        let mut plan = planner.plan(&logical)?;
+        plan.order.as_mut().unwrap().passes[0].keys[0].source = OrderSource::Projection(1);
+        assert!(plan.validate().is_err());
+        let limits = GpuLimits {
+            max_storage_buffer_bytes: 512,
+            ..Default::default()
+        };
+        let error = planner.with_limits(limits).plan(&logical).unwrap_err();
+        assert!(error.to_string().contains("order by"), "{error}");
+        Ok(())
     }
 
     #[test]
@@ -725,21 +797,21 @@ mod tests {
     }
 
     #[test]
-    fn dense_groups_fuse_filters_and_share_states() -> Result<()> {
+    fn dense_groups_fuse_filters_and_share_states_across_sort_keys() -> Result<()> {
         let gpu = GpuContext::noop();
         let key = Column::upload_fixed(&gpu, group_key(IntegerType::I32), &[-3i32, 2, -3, 1])?;
         let catalog = grouped_items(&gpu, key)?;
         let logical = optimize(
             &catalog,
             "select k, sum(v * 2) as total, avg(v * 2) as mean, count(*) as n
-            from items where v > 0 group by k",
+            from items where v > 0 group by k order by mean desc, total, k, n, mean",
         )?;
         let mut limits = GpuLimits {
             max_storage_buffer_bytes: 6 * 3 * 4,
             max_storage_bindings: 5,
             ..Default::default()
         };
-        let plan = PhysicalPlanner::new(&catalog)
+        let mut plan = PhysicalPlanner::new(&catalog)
             .with_group_strategy(GroupStrategy::Dense)
             .with_limits(limits)
             .plan(&logical)?;
@@ -762,7 +834,22 @@ mod tests {
               total = @1
               mean = AVG(@1, @0)
               n = @0
+          OrderBy
+            Pass 0
+            @1 ASC
+            #0 ASC
+            @0 ASC
+            BitonicSort rows=4 lanes=4 groups=1
+            Pass 1
+            AverageKey sum=@1 rows=4 lanes=4 groups=1
+            AVG(@1) DESC
+            BitonicSort rows=4 lanes=4 groups=1
         ");
+
+        // Count is available as a state, but cannot supply the sum for an average.
+        plan.order.as_mut().unwrap().passes[1].keys[0].source =
+            OrderSource::Average(AccumulatorId(0));
+        assert!(plan.validate().is_err());
 
         limits.max_storage_bindings = 4;
         let error = PhysicalPlanner::new(&catalog)

@@ -314,6 +314,7 @@ pub(super) fn compile<'a>(
         ProjectionRows::Empty { .. } => RowCount::Known(0),
     };
     Ok(OutputLayout::Projection {
+        order: None,
         columns: projection.columns,
         row_count,
     })

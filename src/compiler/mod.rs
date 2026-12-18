@@ -3,6 +3,7 @@ mod compact;
 mod compile;
 mod expr;
 mod kernel;
+mod order;
 mod project;
 mod scan;
 

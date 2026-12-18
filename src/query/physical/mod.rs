@@ -1,6 +1,7 @@
 mod aggregate;
 mod expr;
 mod group;
+mod order;
 mod plan;
 mod planner;
 mod projection;

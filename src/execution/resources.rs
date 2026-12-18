@@ -75,6 +75,10 @@ impl<'a> Resources<'a> {
                     buffers[id] = Some(buffer.clone());
                     continue;
                 }
+                Resource::Data(bytes) => {
+                    buffers[id] = Some(gpu.upload_buffer(bytes)?.into_raw());
+                    continue;
+                }
                 Resource::Scratch {
                     byte_len,
                     initialization,
@@ -156,6 +160,7 @@ mod tests {
                 .collect(),
             dispatches: vec![dispatch(&[1, 2, 3, 4]), dispatch(&[4]), dispatch(&[0])],
             output: OutputLayout::Projection {
+                order: None,
                 row_count: RowCount::Computed(BufferId(1)),
                 columns: vec![OutputColumn {
                     field: Field {
@@ -207,6 +212,7 @@ mod tests {
                 .collect(),
             dispatches: vec![dispatch(&[0, 1]), dispatch(&[1, 2]), dispatch(&[3, 4])],
             output: OutputLayout::Projection {
+                order: None,
                 columns: vec![],
                 row_count: RowCount::Computed(BufferId(0)),
             },

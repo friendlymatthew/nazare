@@ -4,7 +4,7 @@ use super::plan::{
     Accumulator, FinalizeExpr, Input, Output, PhysicalPlan, ProjectionSource, ProjectionWrite,
 };
 use super::schedule::{
-    AggregateSchedule, Grid, GroupExecution, Placement, ProjectionOp, ProjectionRows,
+    AggregateSchedule, Grid, GroupExecution, OrderSource, Placement, ProjectionOp, ProjectionRows,
     ProjectionSchedule,
 };
 use crate::{
@@ -160,6 +160,36 @@ impl Display for PhysicalPlan<'_> {
                             FinalizeExpr::State(id) => writeln!(f, "@{}", id.0)?,
                         }
                     }
+                }
+            }
+        }
+        if let Some(order) = &self.order {
+            writeln!(f, "  OrderBy")?;
+            for (i, pass) in order.passes.iter().enumerate() {
+                if order.passes.len() > 1 {
+                    writeln!(f, "    Pass {i}")?;
+                }
+                for key in &pass.keys {
+                    if let OrderSource::Average(sum) = key.source {
+                        stage(f, order.grid, format_args!("AverageKey sum=@{}", sum.0))?;
+                    }
+                }
+                for key in &pass.keys {
+                    let direction = if key.descending { "DESC" } else { "ASC" };
+                    match key.source {
+                        OrderSource::Projection(index) => {
+                            writeln!(f, "    output[{index}] {direction}")?
+                        }
+                        OrderSource::GroupKey(id) => writeln!(f, "    #{} {direction}", id.0)?,
+                        OrderSource::State(id) => writeln!(f, "    @{} {direction}", id.0)?,
+                        OrderSource::Average(sum) => {
+                            writeln!(f, "    AVG(@{}) {direction}", sum.0)?
+                        }
+                    }
+                }
+                stage(f, order.grid, "BitonicSort")?;
+                for width in &order.merge_widths {
+                    stage(f, order.grid, format_args!("Merge width={width}"))?;
                 }
             }
         }

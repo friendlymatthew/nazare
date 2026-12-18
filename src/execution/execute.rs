@@ -167,6 +167,7 @@ mod tests {
                 workgroups: 1,
             }],
             output: OutputLayout::Projection {
+                order: None,
                 columns: vec![OutputColumn {
                     field: field("count", 0).into(),
                     value: MaterializedColumn {
@@ -188,6 +189,87 @@ mod tests {
             assert_eq!(query.execute()?.rows, [[ScalarValue::from(1i32)]]);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn order_by_merges_filtered_text_and_wide_keys_across_blocks() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let ids: Vec<i32> = (0..1031).collect();
+        let labels: Vec<_> = ids
+            .iter()
+            .map(|&i| ["é", "aa", "", "a", "z"][i as usize % 5])
+            .collect();
+        let values: Vec<_> = ids.iter().map(|&i| (i64::from(i % 13) - 6) << 33).collect();
+        let wide = Field {
+            name: "v".into(),
+            data_type: DataType::integer(IntegerType::I64, 0),
+        };
+        catalog.register(
+            "t",
+            Table::new([
+                Column::upload_fixed(&gpu, field("id", 0), &ids)?,
+                Column::upload_fixed(&gpu, wide, &values)?,
+                Column::upload_dictionary(&gpu, "label", &labels)?,
+                Column::upload_utf8(&gpu, "title", &labels)?,
+            ])?,
+        )?;
+        let mut expected: Vec<_> = (0..ids.len()).filter(|i| i % 3 != 0).collect();
+        expected.sort_by_key(|&i| (labels[i], std::cmp::Reverse(values[i])));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|i| {
+                vec![
+                    ScalarValue::from(ids[i]),
+                    ScalarValue::from(labels[i]),
+                    ScalarValue::from(values[i]),
+                ]
+            })
+            .collect();
+        for key in ["label", "title"] {
+            let sql = format!(
+                "select id, {key} as name, v from t where id % 3 <> 0 order by name, v desc"
+            );
+            let mut query = prepare(&gpu, &catalog, &sql)?;
+            for _ in 0..2 {
+                assert_eq!(query.execute()?.rows, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn order_by_preserves_double_precision_and_orders_nan_last() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let score = Field {
+            name: "score".into(),
+            data_type: DataType::Float64,
+        };
+        let values = [
+            f64::NAN,
+            0.0,
+            -1.0,
+            1.0 + f64::EPSILON,
+            1.0,
+            -0.0,
+            f64::INFINITY,
+            -2.0,
+        ];
+        catalog.register(
+            "t",
+            Table::new([
+                Column::upload_fixed(&gpu, field("id", 0), &[0i32, 1, 2, 3, 4, 5, 6, 7])?,
+                Column::upload_fixed(&gpu, score, &values)?,
+            ])?,
+        )?;
+        let result =
+            prepare(&gpu, &catalog, "select id, score from t order by score, id")?.execute()?;
+        let ids: Vec<_> = result.rows.iter().map(|row| row[0].clone()).collect();
+        assert_eq!(ids, [7i32, 2, 1, 5, 4, 3, 6, 0].map(ScalarValue::from));
         Ok(())
     }
 

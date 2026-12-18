@@ -71,8 +71,18 @@ pub enum AggregateValue {
     Function(AggregateFunction),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct OrderKey {
+    pub column: ColumnId,
+    pub descending: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
+    OrderBy {
+        input: Box<LogicalPlan>,
+        keys: Vec<OrderKey>,
+    },
     Scan {
         table: TableId,
         columns: Vec<ScanColumn>,
@@ -99,7 +109,9 @@ impl LogicalPlan {
         visitor: &mut impl FnMut(&'a LogicalField) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         match self {
-            Self::Filter { input, .. } => input.visit_outputs(visitor),
+            Self::Filter { input, .. } | Self::OrderBy { input, .. } => {
+                input.visit_outputs(visitor)
+            }
             Self::Scan { columns, .. } => columns
                 .iter()
                 .try_for_each(|column| visitor(&column.output)),

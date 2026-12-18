@@ -59,14 +59,16 @@ pub(super) fn decode_rows<'a>(
     count: usize,
     words: impl Fn(BufferId) -> &'a [u32],
 ) -> Result<QueryResult> {
+    let order = layout.order().filter(|_| count > 0).map(&words);
+    let indices = (0..count).map(|i| order.map_or(i, |ids| ids[i] as usize));
     match layout {
-        OutputLayout::Projection { columns, .. } => decode_projection(columns, count, words),
+        OutputLayout::Projection { columns, .. } => decode_projection(columns, indices, words),
         OutputLayout::Aggregate {
             keys,
             states,
             outputs,
             ..
-        } => decode_aggregate(keys, states, outputs, count, words),
+        } => decode_aggregate(keys, states, outputs, indices, words),
     }
 }
 
@@ -86,13 +88,13 @@ fn decode_column<'a>(
 
 fn decode_projection<'a>(
     columns: &[OutputColumn],
-    count: usize,
+    indices: impl ExactSizeIterator<Item = usize>,
     words: impl Fn(BufferId) -> &'a [u32],
 ) -> Result<QueryResult> {
     let fields = columns.iter().map(|column| column.field.clone()).collect();
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = Vec::with_capacity(indices.len());
 
-    for row in 0..count {
+    for row in indices {
         let values = columns
             .iter()
             .map(|column| decode_column(column, row, &words))
@@ -107,15 +109,15 @@ fn decode_aggregate<'a>(
     keys: &[AggregateKey],
     states: &[AggregateState],
     outputs: &[AggregateOutput],
-    count: usize,
+    indices: impl ExactSizeIterator<Item = usize>,
     words: impl Fn(BufferId) -> &'a [u32],
 ) -> Result<QueryResult> {
     let fields = outputs.iter().map(|output| output.field.clone()).collect();
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = Vec::with_capacity(indices.len());
     let mut decoded_keys = Vec::with_capacity(keys.len());
     let mut decoded = Vec::with_capacity(states.len());
 
-    for row in 0..count {
+    for row in indices {
         decoded.clear();
         for state in states {
             decoded.push(decode_value(
@@ -310,6 +312,7 @@ mod tests {
             value,
         };
         let layout = OutputLayout::Aggregate {
+            order: None,
             keys: Vec::new(),
             states: vec![state(IntegerType::U64, 0), state(IntegerType::I64, 1)],
             outputs: vec![

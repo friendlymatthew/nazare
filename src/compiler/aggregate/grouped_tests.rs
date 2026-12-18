@@ -164,6 +164,42 @@ fn wide_unsigned_product_preserves_the_top_bit() -> Result<()> {
 
 #[test]
 #[ignore = "requires a gpu"]
+fn order_by_compares_group_labels_and_exact_averages_for_every_strategy() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let labels = ["z", "aa", "a", "aa", "z", "é"];
+    let values = [i32::MAX, i32::MAX, i32::MAX, i32::MAX - 1, i32::MAX, -1];
+    catalog.register(
+        "items",
+        Table::new([
+            Column::upload_dictionary(&gpu, "label", &labels)?,
+            Column::upload_fixed(&gpu, field("v", IntegerType::I32), &values)?,
+        ])?,
+    )?;
+    for strategy in STRATEGIES {
+        for (order, expected) in [
+            ("label", ["a", "aa", "z", "é"]),
+            ("mean desc, label", ["a", "z", "aa", "é"]),
+            ("total, label", ["é", "a", "aa", "z"]),
+        ] {
+            let sql = format!(
+                "select label, avg(v) as mean, sum(v) as total from items group by label order by {order}"
+            );
+            let plan = compile(&gpu, &catalog, strategy, &sql)?;
+            let result = PreparedQuery::new(&gpu, plan)?.execute()?;
+            let labels: Vec<_> = result.rows.iter().map(|r| r[0].clone()).collect();
+            assert_eq!(
+                labels,
+                expected.map(ScalarValue::from),
+                "{strategy:?} {order}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
 fn all_strategies_agree_on_composite_keys_and_signed_carries() -> Result<()> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let catalog = items(&gpu, 100)?;

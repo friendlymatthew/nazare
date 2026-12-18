@@ -16,6 +16,7 @@ pub struct PipelineId(pub usize);
 #[derive(Debug)]
 pub struct PhysicalPlan<'a> {
     pub pipelines: Vec<Pipeline<'a>>,
+    pub order: Option<super::OrderSchedule>,
 }
 
 /// operations that share one input stream without materializing intermediate rows

@@ -3,6 +3,7 @@ use std::{ops::ControlFlow, sync::Arc};
 use super::{
     aggregate,
     expr::{bind_expr, resolve_column},
+    order,
 };
 use crate::{
     DataType,
@@ -39,7 +40,6 @@ impl<'a> Binder<'a> {
 
     fn try_bind_query(&mut self, query: &ast::Query) -> Result<LogicalPlan> {
         ensure!(query.with.is_none(), "with is not supported");
-        ensure!(query.order_by.is_none(), "order by is not supported");
         ensure!(
             query.limit_clause.is_none() && query.fetch.is_none(),
             "limit, offset and fetch are not supported"
@@ -52,10 +52,17 @@ impl<'a> Binder<'a> {
                 && query.pipe_operators.is_empty(),
             "unsupported query modifier"
         );
-        match query.body.as_ref() {
-            ast::SetExpr::Select(select) => self.try_bind_select(select),
-            _ => bail!("expected a simple select query"),
-        }
+        let ast::SetExpr::Select(select) = query.body.as_ref() else {
+            bail!("expected a simple select query")
+        };
+        let input = self.try_bind_select(select)?;
+        let Some(order) = &query.order_by else {
+            return Ok(input);
+        };
+        Ok(LogicalPlan::OrderBy {
+            keys: order::bind_keys(order, &input)?,
+            input: Box::new(input),
+        })
     }
 
     fn try_bind_select(&mut self, select: &ast::Select) -> Result<LogicalPlan> {
@@ -308,7 +315,6 @@ mod tests {
         for sql in [
             "select distinct x from t",
             "select x from t having true",
-            "select x from t order by x",
             "select x from t limit 1",
             "select x from t join u on t.id = u.id",
             "select x from t tablesample bernoulli (10)",

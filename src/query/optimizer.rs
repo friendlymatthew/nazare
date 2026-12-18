@@ -48,7 +48,9 @@ pub fn optimizer(mut plan: LogicalPlan) -> LogicalPlan {
 fn eliminate_projection(plan: &mut LogicalPlan) {
     let (input, assignments) = match plan {
         LogicalPlan::Scan { .. } => return,
-        LogicalPlan::Filter { input, .. } | LogicalPlan::Aggregate { input, .. } => {
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::OrderBy { input, .. }
+        | LogicalPlan::Aggregate { input, .. } => {
             return eliminate_projection(input);
         }
         LogicalPlan::Projection { input, assignments } => (input, assignments),
@@ -116,6 +118,12 @@ fn eliminate_projection(plan: &mut LogicalPlan) {
 // query wide ids let all operators share one growing set of dependencies
 fn prune_columns(plan: &mut LogicalPlan, required: &mut RequiredColumns) {
     match plan {
+        LogicalPlan::OrderBy { input, keys } => {
+            for key in keys {
+                required.insert(key.column);
+            }
+            prune_columns(input, required);
+        }
         LogicalPlan::Scan { columns, .. } => {
             columns.retain(|column| required.contains(column.output.id));
         }

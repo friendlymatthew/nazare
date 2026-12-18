@@ -9,6 +9,9 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
             Resource::Existing(buffer) => {
                 writeln!(summary, "b{i}: input {} bytes", buffer.byte_len()).unwrap();
             }
+            Resource::Data(bytes) => {
+                writeln!(summary, "b{i}: constant {} bytes", bytes.len()).unwrap();
+            }
             Resource::Scratch {
                 byte_len,
                 initialization,
@@ -46,6 +49,9 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
     }
 
     writeln!(summary, "\nrows: {:?}", plan.output.row_count()).unwrap();
+    if let Some(id) = plan.output.order() {
+        writeln!(summary, "order: b{}", id.0).unwrap();
+    }
     match &plan.output {
         OutputLayout::Projection { columns, .. } => {
             for column in columns {

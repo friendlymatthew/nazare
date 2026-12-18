@@ -18,6 +18,65 @@ impl Grid {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderSource {
+    Projection(usize),
+    GroupKey(ColumnId),
+    State(AccumulatorId),
+    /// Materialize the rounded float64 key from this sum and the row count.
+    Average(AccumulatorId),
+}
+
+impl From<FinalizeExpr> for OrderSource {
+    fn from(value: FinalizeExpr) -> Self {
+        match value {
+            FinalizeExpr::Key(id) => Self::GroupKey(id),
+            FinalizeExpr::State(id) => Self::State(id),
+            FinalizeExpr::Average { sum, .. } => Self::Average(sum),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct OrderColumn {
+    pub source: OrderSource,
+    pub descending: bool,
+}
+
+/// A pass compares these keys together, using the previous pass's rank to break ties.
+#[derive(Debug)]
+pub struct OrderPass {
+    pub keys: Vec<OrderColumn>,
+}
+
+/// Sort a block of row ids in shared memory, then merge pairs of sorted runs.
+#[derive(Debug)]
+pub struct OrderSchedule {
+    pub passes: Vec<OrderPass>,
+    pub grid: Grid,
+    pub merge_widths: Vec<u32>,
+}
+
+impl Pipeline<'_> {
+    pub(super) fn output_capacity(&self) -> anyhow::Result<usize> {
+        Ok(match &self.output {
+            Output::Materialize(_) => {
+                let Input::Scan { row_count, .. } = self.input else {
+                    anyhow::bail!("expected scan input")
+                };
+                row_count
+            }
+            Output::Aggregate(plan) => match &plan.schedule {
+                AggregateSchedule::Grouped { execution, .. } => match execution {
+                    GroupExecution::Empty => 0,
+                    GroupExecution::Buckets(groups) => groups.output_capacity(),
+                },
+                _ => 1,
+            },
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct AggregateInput<'a> {
     pub predicates: Vec<&'a Expr>,

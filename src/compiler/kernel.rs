@@ -12,11 +12,12 @@ pub(super) enum Access {
     Atomic,
 }
 
+#[derive(Clone)]
 pub(super) struct KernelBuilder {
     grid: Grid,
     bindings: Vec<(BufferId, Access)>,
     parameters: Vec<u32>,
-    functions: Vec<&'static str>,
+    functions: Vec<String>,
     body: String,
     pub source_row: &'static str,
 }
@@ -87,9 +88,9 @@ impl KernelBuilder {
         writeln!(self.body, "{instructions}").unwrap();
     }
 
-    pub fn include(&mut self, function: &'static str) {
-        if !self.functions.contains(&function) {
-            self.functions.push(function);
+    pub fn include(&mut self, function: &str) {
+        if !self.functions.iter().any(|f| f == function) {
+            self.functions.push(function.to_owned());
         }
     }
 
@@ -118,7 +119,7 @@ impl KernelBuilder {
         )
         .unwrap();
         for function in self.functions {
-            source.push_str(function);
+            source.push_str(&function);
         }
         source.push_str(&entry);
 
