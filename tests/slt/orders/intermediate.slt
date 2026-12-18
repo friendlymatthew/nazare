@@ -1,0 +1,177 @@
+# Direct writes use physical row IDs and share the permutation with aliases.
+query III
+SELECT id, quantity + 1 AS bumped, quantity AS original
+FROM (SELECT id, quantity FROM orders WHERE id <= 4 ORDER BY quantity DESC) t;
+----
+3 21 20
+2 16 15
+4 11 10
+1 6 5
+
+# Read a strided state, compute a new output, then sort the new relation.
+query III
+SELECT quantity, lo, lo * 2 AS doubled
+FROM (SELECT quantity, MIN(id) AS lo FROM orders WHERE id <= 7 GROUP BY quantity) t
+ORDER BY doubled DESC;
+----
+25 6 12
+0 5 10
+10 4 8
+20 3 6
+15 2 4
+5 1 2
+
+# Capacity exceeds both the number of groups and the filtered row count.
+query III
+SELECT COUNT(*), SUM(lo + 1), MAX(lo)
+FROM (SELECT quantity, MIN(id) AS lo FROM orders GROUP BY quantity ORDER BY lo) t
+WHERE lo <= 5;
+----
+5 20 5
+
+query II
+SELECT COUNT(*), SUM(id)
+FROM (SELECT id FROM orders WHERE quantity > 30 ORDER BY id) t;
+----
+0 NULL
+
+query I
+SELECT COUNT(*) FROM (SELECT quantity FROM orders GROUP BY quantity) t;
+----
+9
+
+# Regroup a computed column after a dynamic selection.
+query III
+SELECT bucket, COUNT(*), SUM(id)
+FROM (SELECT id, quantity % 2 AS bucket FROM orders WHERE id < 7 ORDER BY id DESC) t
+GROUP BY bucket ORDER BY bucket;
+----
+0 3 12
+1 3 9
+
+# Counts occupy one physical word, sums occupy two.
+query IIR
+SELECT SUM(n), SUM(total), AVG(total)
+FROM (SELECT quantity, COUNT(*) AS n, SUM(id) AS total FROM orders GROUP BY quantity) t;
+----
+10 55 6.111111111111111
+
+# Filtering a sorted relation preserves its order and addresses sparse rows.
+query III
+SELECT id, quantity, quantity + 1 AS bumped
+FROM (SELECT id, quantity FROM orders WHERE id <= 7 ORDER BY quantity DESC) t
+WHERE id > 4;
+----
+6 25 26
+7 10 11
+5 0 1
+
+# Compose two selections with a sort on a computed column.
+query II
+SELECT id, bumped
+FROM (SELECT id, quantity + 1 AS bumped
+      FROM (SELECT id, quantity FROM orders ORDER BY id DESC) t
+      WHERE id > 2 ORDER BY bumped) u
+WHERE bumped <= 11 ORDER BY id;
+----
+4 11
+5 1
+7 11
+8 2
+10 10
+
+query III
+SELECT quantity, lo, lo + 1 AS bumped
+FROM (SELECT quantity, MIN(id) AS lo FROM orders GROUP BY quantity) t
+WHERE lo > 4 AND lo <= 7 ORDER BY quantity;
+----
+0 5 6
+25 6 7
+
+query II
+SELECT COUNT(*), SUM(bumped)
+FROM (SELECT id + 1 AS bumped FROM (SELECT id FROM orders ORDER BY id) t WHERE id > 7) u;
+----
+3 30
+
+query I
+SELECT id FROM (SELECT id FROM orders ORDER BY id) t WHERE id > 10;
+----
+
+query IR
+SELECT quantity, mean
+FROM (SELECT quantity, AVG(id) AS mean FROM orders GROUP BY quantity) t
+WHERE quantity >= 10 ORDER BY mean;
+----
+15 2
+20 3
+10 5.5
+25 6
+16 9
+
+# Count is one physical word and sum is two, both compare as 64-bit integers.
+query III
+SELECT quantity, n, total FROM
+(SELECT quantity, COUNT(*) AS n, SUM(id) AS total FROM orders GROUP BY quantity) t
+WHERE n > 1 AND total = 11;
+----
+10 2 11
+
+# Fused aliases resolve both the grouping key and the computed argument.
+query III
+SELECT a, b, SUM(v) FROM
+(SELECT quantity AS a, quantity AS b, id + 1 AS v FROM orders ORDER BY v) t
+WHERE v <= 5 GROUP BY a, b ORDER BY a;
+----
+5 5 2
+10 10 5
+15 15 3
+20 20 4
+
+# A projected expression feeds a filter and multiple aggregate states.
+query II
+SELECT SUM(v), MAX(v) FROM
+(SELECT lo + 1 AS v FROM
+ (SELECT quantity, MIN(id) AS lo FROM orders GROUP BY quantity ORDER BY lo) t
+ WHERE lo <= 5) u WHERE v > 3;
+----
+15 6
+
+# An empty global aggregate emits one row, but its MIN and derived values are NULL.
+query I
+SELECT COUNT(x) FROM
+(SELECT m + 1 AS x FROM
+ (SELECT MIN(id) AS m FROM orders WHERE id < 0) t) u;
+----
+0
+
+query IIIII
+SELECT COUNT(*), COUNT(x), COUNT(total), COUNT(mean), COUNT(n)
+FROM (SELECT m + 1 AS x, total, mean, n FROM
+ (SELECT MIN(id) AS m, SUM(id) AS total, AVG(id) AS mean, COUNT(*) AS n
+  FROM orders WHERE id < 0) t) u;
+----
+1 0 0 0 1
+
+# A value of zero still counts as a valid value.
+query IIIII
+SELECT COUNT(*), COUNT(x), COUNT(total), COUNT(mean), COUNT(n)
+FROM (SELECT m - 1 AS x, total, mean, n FROM
+ (SELECT MIN(id) AS m, SUM(id) AS total, AVG(id) AS mean, COUNT(*) AS n
+  FROM orders WHERE id > 0) t) u;
+----
+1 1 1 1 1
+
+query II
+SELECT COUNT(*), COUNT(m) FROM
+(SELECT MIN(id) AS m, COUNT(*) AS n FROM orders WHERE id > 0) t
+WHERE n = 0;
+----
+0 0
+
+# The count remains a non-null 64-bit input to the next reduction.
+query II
+SELECT SUM(c), COUNT(c) FROM (SELECT COUNT(m) AS c FROM
+ (SELECT MIN(id) AS m FROM orders WHERE id < 0) t) u;
+----
+0 1

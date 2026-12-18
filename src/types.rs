@@ -28,6 +28,16 @@ impl DataType {
         Self::Integer { kind, scale }
     }
 
+    pub(crate) fn is_signed_integer(self) -> bool {
+        matches!(
+            self,
+            Self::Integer {
+                kind: IntegerType::I32 | IntegerType::I64,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn sum_type(self) -> Option<Self> {
         let Self::Integer { kind, scale } = self else {
             return None;

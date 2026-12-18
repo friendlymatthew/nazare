@@ -1,8 +1,7 @@
 // stable binary radix passes permute row ids only, leaving column buffers untouched
-use super::load_key;
 use crate::{
     compiler::{
-        BufferId,
+        BufferId, RowCount,
         compile::Compiler,
         kernel::{Access, KernelBuilder},
         scan,
@@ -12,7 +11,7 @@ use crate::{
         physical::{Grid, RadixDigit, SortSchedule},
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 pub(super) struct SortedRows {
     order: Option<BufferId>,
@@ -21,12 +20,7 @@ pub(super) struct SortedRows {
 
 impl SortedRows {
     pub(super) fn bind(&self, kernel: &mut KernelBuilder, stride: usize) -> Result<()> {
-        if let Some(order) = self.order {
-            let order = kernel.bind(order, Access::Read)?;
-            kernel.emit(format_args!("let source = {order}[row];"));
-            kernel.source_row = "source";
-        }
-
+        kernel.map_row(self.order)?;
         let ids = kernel.bind(self.segments, Access::Read)?;
 
         kernel.emit(format_args!("let bucket = {ids}[row] * {stride}u;"));
@@ -39,28 +33,33 @@ pub(super) fn compile(
     compiler: &mut Compiler<'_>,
     keys: &[ColumnId],
     plan: &SortSchedule,
+    grid: Grid,
 ) -> Result<SortedRows> {
-    let grid = plan.scans[0];
-    ensure!(
-        (grid.lanes + 1) * 4 <= compiler.limits.max_workgroup_storage_bytes,
-        "insufficient scan memory"
-    );
-
     let bytes = grid.rows as u64 * 4;
-    let mut order = None;
+    let mut order = compiler.context.input.rows.indices;
+    let rows = compiler.context.input.rows.count;
 
     for digit in &plan.digits {
         let flags = compiler.scratch(bytes);
         let mut mark = KernelBuilder::new(grid)?;
-        let is_zero = zero_bit(compiler, &mut mark, order, digit)?;
         let out = mark.bind(flags, Access::ReadWrite)?;
+        // Prefix scans span the allocation. Padding contributes no zero bits.
+        if let RowCount::Computed(_) = rows {
+            let n = mark.live_count(rows)?;
+            mark.emit(format_args!(
+                "if row >= {n} {{ {out}[row] = 0u; continue; }}"
+            ));
+        }
+        let is_zero = zero_bit(compiler, &mut mark, order, digit)?;
 
         mark.emit(format_args!("{out}[row] = select(0u, 1u, {is_zero});"));
         compiler.dispatches.push(mark.finish()?);
 
-        let total = prefix(compiler, &plan.scans, flags)?;
+        let total = compiler.scratch(4);
+        scan::prefix(compiler, grid, flags, total)?;
         let next = compiler.scratch(bytes);
         let mut scatter = KernelBuilder::new(grid)?;
+        scatter.guard_rows(rows)?;
         let is_zero = zero_bit(compiler, &mut scatter, order, digit)?;
         let offsets = scatter.bind(flags, Access::Read)?;
         let zeros = scatter.bind(total, Access::Read)?;
@@ -87,21 +86,28 @@ pub(super) fn compile(
         None => ("row".into(), "(row + 1u)".into()),
     };
 
-    let mut ends = vec!["row + 1u == params[0]".to_owned()];
+    let n = mark.live_count(rows)?;
+    let mut ends = vec![format!("row + 1u >= {n}")];
     for &key in keys {
-        let a = load_key(compiler, &mut mark, key, &current)?;
-        let b = load_key(compiler, &mut mark, key, &next)?;
+        let a = compiler.load_word(&mut mark, key, &current)?;
+        let b = compiler.load_word(&mut mark, key, &next)?;
         ends.push(format!("{a} != {b}"));
     }
 
     let out = mark.bind(segments, Access::ReadWrite)?;
 
+    if let RowCount::Computed(_) = rows {
+        mark.emit(format_args!(
+            "if row >= {n} {{ {out}[row] = 0u; continue; }}"
+        ));
+    }
     mark.emit(format_args!(
         "{out}[row] = select(0u, 1u, {});",
         ends.join(" || ")
     ));
     compiler.dispatches.push(mark.finish()?);
-    prefix(compiler, &plan.scans, segments)?;
+    let total = compiler.scratch(4);
+    scan::prefix(compiler, grid, segments, total)?;
 
     Ok(SortedRows { order, segments })
 }
@@ -120,34 +126,9 @@ fn zero_bit(
         None => kernel.emit("let item = row;"),
     }
 
-    let value = load_key(compiler, kernel, digit.key, "item")?;
+    let value = compiler.load_word(kernel, digit.key, "item")?;
     let base = kernel.parameter(digit.base);
     let mask = kernel.parameter(1 << digit.bit);
 
     Ok(format!("(({value} - {base}) & {mask}) == 0u"))
-}
-
-fn prefix(compiler: &mut Compiler<'_>, levels: &[Grid], mut data: BufferId) -> Result<BufferId> {
-    let mut offsets = Vec::new();
-    for &grid in levels {
-        let totals = compiler.scratch(grid.blocks() as u64 * 4);
-
-        compiler
-            .dispatches
-            .push(scan::scan(KernelBuilder::new(grid)?, data, totals)?);
-
-        if grid.blocks() > 1 {
-            offsets.push((grid, data, totals));
-        }
-
-        data = totals;
-    }
-
-    for (grid, data, totals) in offsets.into_iter().rev() {
-        compiler
-            .dispatches
-            .push(scan::add_offsets(KernelBuilder::new(grid)?, data, totals)?);
-    }
-
-    Ok(data)
 }

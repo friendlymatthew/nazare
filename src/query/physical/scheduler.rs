@@ -2,97 +2,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 
-use super::{group::GroupPlanner, plan::*, schedule::*};
+use super::{
+    RelationSchema, StorageKind,
+    group::{ColumnInfo, GroupPlanner},
+    plan::*,
+    schedule::*,
+};
 use crate::{
     gpu::{GpuLimits, RawBuffer},
     query::{expr::Expr, logical::ColumnId},
-    storage::{Column, ColumnBuffers},
+    storage::ColumnBuffers,
 };
 
 pub(super) const BLOCK: usize = 256;
 pub(crate) const REDUCE_BLOCK: usize = 128;
-
-pub(super) struct AggregateScheduler<'ctx> {
-    strategy: GroupStrategy,
-    context: SchedulingContext<'ctx>,
-}
-
-impl<'ctx> AggregateScheduler<'ctx> {
-    pub(super) fn new(strategy: GroupStrategy, context: SchedulingContext<'ctx>) -> Self {
-        Self { context, strategy }
-    }
-
-    pub(super) fn plan<'a>(
-        self,
-        keys: &'a [ColumnId],
-        input: AggregateInput<'a>,
-        states: &AccumulatorSet,
-        outputs: &[PhysicalAggregateOutput<'_>],
-    ) -> Result<AggregateSchedule<'a>> {
-        let rows = self.context.rows;
-
-        if !keys.is_empty() {
-            let execution = GroupPlanner::new(self.context, keys, &input, states, outputs)?
-                .plan(self.strategy)?;
-
-            return Ok(AggregateSchedule::Grouped {
-                input,
-                keys,
-                execution,
-            });
-        }
-
-        if rows == 0 || (input.predicates.is_empty() && states.as_slice() == [Accumulator::Count]) {
-            let mut values = vec![None; states.as_slice().len()];
-            values[0] = Some(rows as u64);
-            return Ok(AggregateSchedule::Metadata { input, values });
-        }
-
-        let rows = Grid {
-            rows,
-            lanes: REDUCE_BLOCK,
-        };
-
-        let reads = self.context.aggregate_reads(&input);
-        let limits = self.context.limits;
-
-        // rows bind their inputs, partials bind the previous pass, both write state and read params
-        let bindings = reads.len().max(usize::from(rows.blocks() > 1)) + 2;
-
-        ensure!(
-            bindings <= limits.max_storage_bindings,
-            "insufficient storage bindings for reduction"
-        );
-
-        let width = states.words();
-
-        ensure!(
-            (rows.lanes * width + 1) * 4 <= limits.max_workgroup_storage_bytes,
-            "too many aggregate values for workgroup memory"
-        );
-
-        self.context.check_words(rows.blocks() * width)?;
-
-        let mut len = rows.blocks();
-        let mut partials = Vec::new();
-
-        while len > 1 {
-            let grid = Grid {
-                rows: len,
-                lanes: REDUCE_BLOCK,
-            };
-
-            partials.push(grid);
-            len = grid.blocks();
-        }
-
-        Ok(AggregateSchedule::Reduce {
-            input,
-            rows,
-            partials,
-        })
-    }
-}
 
 // count shared input allocations once, even when two columns alias one buffer
 #[derive(Default)]
@@ -105,14 +28,17 @@ impl<'a> Inputs<'a> {
     }
 }
 
-struct Source<'a> {
-    column: &'a Column,
-    buffers: ColumnBuffers<usize>,
+struct Source {
+    column: ColumnInfo,
+    binding: Option<usize>,
+    scan: Option<ColumnBuffers<usize>>,
 }
 
 pub(super) struct SchedulingContext<'a> {
     pub(super) rows: usize,
-    sources: HashMap<ColumnId, Source<'a>>,
+    sources: HashMap<ColumnId, Source>,
+    pub(super) computed: bool,
+    pub(super) indexed: bool,
     definitions: &'a BTreeMap<ColumnId, &'a Expr>,
     pub(super) limits: GpuLimits,
 }
@@ -136,8 +62,12 @@ impl<'a> SchedulingContext<'a> {
             sources.insert(
                 column.output.id,
                 Source {
-                    column: column.column,
-                    buffers,
+                    column: ColumnInfo::scan(column.column),
+                    binding: match buffers {
+                        ColumnBuffers::Words(id, _) => Some(id),
+                        _ => None,
+                    },
+                    scan: Some(buffers),
                 },
             );
         }
@@ -146,34 +76,106 @@ impl<'a> SchedulingContext<'a> {
 
         Ok(Self {
             rows: *row_count,
+            computed: false,
+            indexed: false,
             sources,
             definitions,
             limits,
         })
     }
 
+    pub(super) fn intermediate(
+        schema: &RelationSchema<'_>,
+        definitions: &'a BTreeMap<ColumnId, &'a Expr>,
+        limits: GpuLimits,
+    ) -> Self {
+        // Reserve binding zero for the packed state record. Aliases share IDs.
+        let mut ids = HashMap::new();
+        let sources = schema
+            .columns
+            .iter()
+            .map(|column| {
+                let next = ids.len() + 1;
+                let binding = if column.storage == StorageKind::Shared {
+                    0
+                } else {
+                    *ids.entry(column.identity).or_insert(next)
+                };
+                (
+                    column.field.id,
+                    Source {
+                        column: column.info,
+                        binding: Some(binding),
+                        scan: None,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            rows: schema.capacity,
+            computed: schema.computed,
+            indexed: schema.indexed,
+            sources,
+            definitions,
+            limits,
+        }
+    }
+
+    pub(super) fn row_bindings(&self) -> usize {
+        usize::from(self.computed) + usize::from(self.indexed)
+    }
+
+    pub(super) fn filter_grid(&self, predicates: &[&Expr]) -> Result<Grid> {
+        let grid = Grid::block(self.rows);
+        if self.rows != 0 {
+            self.check_words(self.rows)?;
+            grid.check_shared(self.limits, 1, "filter")?;
+            let mut reads = HashSet::new();
+            for expr in predicates {
+                self.reads(expr, &mut reads);
+            }
+            // Selection writes the bitmap and block counts. Scatter reads both.
+            let select = reads.len() + self.row_bindings() + 3;
+            let scatter = 4 + usize::from(self.indexed);
+            ensure!(
+                select.max(scatter) <= self.limits.max_storage_bindings,
+                "insufficient storage bindings for filter"
+            );
+        }
+        Ok(grid)
+    }
+
     fn reads(&self, expr: &Expr, inputs: &mut HashSet<usize>) {
         expr.visit_columns(&mut |id| {
             if let Some(definition) = self.definitions.get(&id) {
                 self.reads(definition, inputs);
-            } else if let ColumnBuffers::Words(buffer, _) = self.sources[&id].buffers {
+            } else if let Some(buffer) = self.sources[&id].binding {
                 inputs.insert(buffer);
             }
         });
     }
 
-    pub(super) fn aggregate_reads(&self, input: &AggregateInput<'_>) -> HashSet<usize> {
+    pub(super) fn aggregate_reads(
+        &self,
+        input: &AggregateInput<'_>,
+        states: &AccumulatorSet,
+    ) -> HashSet<usize> {
         let mut reads = HashSet::new();
         for expr in input.predicates.iter().chain(&input.expressions) {
             self.reads(expr, &mut reads);
         }
 
+        for state in states.as_slice() {
+            if let Accumulator::CountValid(id) = state {
+                reads.extend(self.sources[id].binding);
+            }
+        }
         reads
     }
 
-    pub(super) fn group_key(&self, key: ColumnId) -> Result<(&'a Column, usize)> {
+    pub(super) fn group_key(&self, key: ColumnId) -> Result<(ColumnInfo, usize)> {
         let source = self.sources.get(&key).context("unknown grouping key")?;
-        let ColumnBuffers::Words(buffer, _) = source.buffers else {
+        let Some(buffer) = source.binding else {
             anyhow::bail!("grouping requires a stored fixed-width or packed key")
         };
 
@@ -190,39 +192,82 @@ impl<'a> SchedulingContext<'a> {
     }
 }
 
-pub(super) struct ProjectionScheduler<'ctx, 'plan> {
-    context: SchedulingContext<'ctx>,
-    grid: Grid,
-    schedule: ProjectionSchedule<'plan>,
-}
+impl SchedulingContext<'_> {
+    pub(super) fn aggregate<'a>(
+        self,
+        strategy: GroupStrategy,
+        keys: &'a [ColumnId],
+        input: AggregateInput<'a>,
+        states: &AccumulatorSet,
+        outputs: &[PhysicalAggregateOutput<'_>],
+    ) -> Result<AggregateSchedule<'a>> {
+        let rows = self.rows;
 
-impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
-    pub(super) fn new(context: SchedulingContext<'ctx>) -> Self {
-        Self {
-            grid: Grid {
-                rows: context.rows,
-                lanes: BLOCK,
-            },
-            context,
-            schedule: ProjectionSchedule::default(),
+        if !keys.is_empty() {
+            let execution =
+                GroupPlanner::new(self, keys, &input, states, outputs)?.plan(strategy)?;
+
+            return Ok(AggregateSchedule::Grouped {
+                input,
+                keys,
+                execution,
+            });
         }
+
+        if rows == 0
+            || (!self.computed
+                && input.predicates.is_empty()
+                && states.as_slice() == [Accumulator::Count])
+        {
+            let mut values = vec![None; states.as_slice().len()];
+            values[0] = Some(rows as u64);
+            return Ok(AggregateSchedule::Metadata { input, values });
+        }
+
+        let rows = Grid {
+            rows,
+            lanes: REDUCE_BLOCK,
+        };
+
+        let reads = self.aggregate_reads(&input, states);
+        let limits = self.limits;
+
+        // rows bind their inputs, partials bind the previous pass, both write state and read params
+        let bindings = (reads.len() + self.row_bindings()).max(usize::from(rows.blocks() > 1)) + 2;
+
+        ensure!(
+            bindings <= limits.max_storage_bindings,
+            "insufficient storage bindings for reduction"
+        );
+
+        let width = states.words();
+
+        rows.check_shared(limits, width, "reduction")?;
+        self.check_words(rows.blocks() * width)?;
+
+        Ok(AggregateSchedule::Reduce {
+            input,
+            rows,
+            partials: rows.levels().skip(1).collect(),
+        })
     }
 
-    pub(super) fn plan(
-        mut self,
+    pub(super) fn projection<'plan>(
+        self,
         compaction: Option<Compaction>,
         predicates: Vec<&'plan Expr>,
         expressions: &[&Expr],
         writes: &[ProjectionWrite],
     ) -> Result<ProjectionSchedule<'plan>> {
-        let grid = self.grid;
+        let grid = Grid::block(self.rows);
+        let mut schedule = ProjectionSchedule::default();
 
         if grid.rows == 0 {
-            self.schedule.rows = ProjectionRows::Empty { predicates };
-            return Ok(self.schedule);
+            schedule.rows = ProjectionRows::Empty { predicates };
+            return Ok(schedule);
         }
 
-        let limits = self.context.limits;
+        let limits = self.limits;
         let mut computed = Vec::new();
         let mut copies = Vec::new();
         let mut text = Vec::new();
@@ -233,18 +278,20 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
 
             match *write {
                 ProjectionWrite::Compute(expr) => {
-                    self.context.check_words(grid.rows)?;
+                    self.check_words(grid.rows)?;
                     let mut inputs = HashSet::new();
 
-                    self.context.reads(expressions[expr.0], &mut inputs);
+                    self.reads(expressions[expr.0], &mut inputs);
                     computed.push((id, inputs));
                 }
                 ProjectionWrite::Copy(column) => {
-                    let source = self.context.sources[&column].buffers;
+                    let source = self.sources[&column]
+                        .scan
+                        .context("copy requires scan buffers")?;
                     let first = *seen.entry(source).or_insert(id);
 
                     if first != id {
-                        self.schedule.aliases.insert(id, first);
+                        schedule.aliases.insert(id, first);
                         continue;
                     }
 
@@ -262,12 +309,19 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
 
         let mut inputs = HashSet::new();
         for predicate in &predicates {
-            self.context.reads(predicate, &mut inputs);
+            self.reads(predicate, &mut inputs);
         }
 
         // one parameter binding per kernel, plus selection data or an atomic counter
         match compaction {
-            None => self.project(None, computed)?,
+            None => schedule.project(
+                grid,
+                limits
+                    .max_storage_bindings
+                    .saturating_sub(self.row_bindings()),
+                None,
+                computed,
+            )?,
             Some(Compaction::Stable) => {
                 ensure!(
                     inputs.len() + 3 <= limits.max_storage_bindings,
@@ -278,24 +332,19 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
                     "insufficient storage bindings for text scatter"
                 );
 
-                // the scan prefix array and the uniform block count share workgroup storage
-                ensure!(
-                    (BLOCK + 1) * 4 <= limits.max_workgroup_storage_bytes,
-                    "insufficient workgroup memory for scan"
-                );
-
-                self.context.check_words(grid.rows.div_ceil(32))?;
+                grid.check_shared(limits, 1, "scan")?;
+                self.check_words(grid.rows.div_ceil(32))?;
 
                 if !text.is_empty() {
-                    self.context.check_words(grid.rows)?;
+                    self.check_words(grid.rows)?;
                 }
 
-                let selection = self.select(grid, predicates);
+                let selection = schedule.select(grid, predicates);
 
-                self.project(Some(selection), computed)?;
+                schedule.project(grid, limits.max_storage_bindings, Some(selection), computed)?;
 
                 for write in text {
-                    self.text(grid, selection, write);
+                    schedule.text(grid, selection, write);
                 }
             }
             Some(mode) => {
@@ -322,9 +371,9 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
                     "atomic writes must share a single reservation"
                 );
 
-                let count = self.temp(Temp::AtomicCounter);
+                let count = schedule.temp(Temp::AtomicCounter);
 
-                self.schedule.rows = ProjectionRows::Computed(count);
+                schedule.rows = ProjectionRows::Computed(count);
 
                 let placement = Placement::Atomic {
                     count,
@@ -332,39 +381,39 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
                     local: mode == Compaction::WorkgroupAtomic,
                 };
 
-                self.schedule
+                schedule
                     .stages
                     .push((grid, ProjectionOp::Project { placement, writes }));
             }
         }
 
-        Ok(self.schedule)
+        Ok(schedule)
     }
+}
 
+impl<'plan> ProjectionSchedule<'plan> {
     fn project(
         &mut self,
+        grid: Grid,
+        budget: usize,
         selection: Option<Selection>,
         writes: Vec<(WriteId, HashSet<usize>)>,
     ) -> Result<()> {
-        let grid = self.grid;
         let fixed = if selection.is_some() { 3 } else { 1 };
         let mut inputs = HashSet::new();
 
         let mut emit = |writes| {
             let placement = selection.map_or(Placement::Direct, Placement::Selected);
 
-            self.schedule
-                .stages
+            self.stages
                 .push((grid, ProjectionOp::Project { placement, writes }));
         };
 
         let mut batch = Vec::new();
         for (write, reads) in writes {
-            if fixed + inputs.union(&reads).count() + batch.len() + 1
-                > self.context.limits.max_storage_bindings
-            {
+            if fixed + inputs.union(&reads).count() + batch.len() + 1 > budget {
                 ensure!(
-                    fixed + reads.len() < self.context.limits.max_storage_bindings,
+                    fixed + reads.len() < budget,
                     "insufficient storage bindings for a projected column"
                 );
 
@@ -384,35 +433,17 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
     }
 
     fn temp(&mut self, temp: Temp) -> TempId {
-        let id = TempId(self.schedule.temps.len());
-        self.schedule.temps.push(temp);
+        let id = TempId(self.temps.len());
+        self.temps.push(temp);
         id
     }
 
-    fn scan(&mut self, rows: usize, values: TempId, total: TempId) {
-        let grid = Grid { rows, lanes: BLOCK };
-        let blocks = grid.blocks();
-
-        let totals = if blocks == 1 {
-            total
-        } else {
-            self.temp(Temp::Words(blocks))
-        };
-
-        self.schedule
-            .stages
+    fn scan(&mut self, rows: usize, values: TempId, total: Temp) -> TempId {
+        let totals = self.temp(total);
+        let grid = Grid::block(rows);
+        self.stages
             .push((grid, ProjectionOp::Scan { values, totals }));
-
-        if blocks > 1 {
-            self.scan(blocks, totals, total);
-            self.schedule.stages.push((
-                grid,
-                ProjectionOp::AddOffsets {
-                    values,
-                    offsets: totals,
-                },
-            ));
-        }
+        totals
     }
 
     fn select(&mut self, grid: Grid, predicates: Vec<&'plan Expr>) -> Selection {
@@ -422,7 +453,7 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
             offsets: self.temp(Temp::Words(grid.blocks())),
         };
 
-        self.schedule.stages.push((
+        self.stages.push((
             grid,
             ProjectionOp::Select {
                 selection,
@@ -430,19 +461,15 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
             },
         ));
 
-        let count = self.temp(Temp::Words(1));
-
-        self.schedule.rows = ProjectionRows::Computed(count);
-        self.scan(grid.blocks(), selection.offsets, count);
-
+        let count = self.scan(grid.blocks(), selection.offsets, Temp::Words(1));
+        self.rows = ProjectionRows::Computed(count);
         selection
     }
 
     fn text(&mut self, grid: Grid, selection: Selection, write: WriteId) {
         let lengths = self.temp(Temp::Words(grid.rows));
-        let bytes = self.temp(Temp::ByteCount(write));
 
-        self.schedule.stages.push((
+        self.stages.push((
             grid,
             ProjectionOp::TextLengths {
                 write,
@@ -450,8 +477,8 @@ impl<'ctx, 'plan> ProjectionScheduler<'ctx, 'plan> {
                 lengths,
             },
         ));
-        self.scan(grid.rows, lengths, bytes);
-        self.schedule.stages.push((
+        self.scan(grid.rows, lengths, Temp::ByteCount(write));
+        self.stages.push((
             grid,
             ProjectionOp::ScatterText {
                 write,

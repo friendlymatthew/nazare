@@ -2,62 +2,76 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{plan::*, schedule::*};
+use super::{RelationSchema, plan::*, schedule::*};
 use crate::{
     query::logical::ColumnId,
     storage::{Column, ColumnStorage},
 };
 
-impl PhysicalPlan<'_> {
-    /// check the execution contract without allocating buffers or emitting shaders
+impl<'a> PhysicalPlan<'a> {
     pub fn validate(&self) -> Result<()> {
-        let (pipeline, rest) = self
-            .pipelines
-            .split_first()
-            .context("missing scan pipeline")?;
-        let Input::Scan { columns, row_count } = &pipeline.input else {
-            bail!("first pipeline must read a scan");
+        self.schemas().map(|_| ())
+    }
+
+    /// Only already-validated producers may be referenced.
+    pub fn schemas(&self) -> Result<Vec<RelationSchema<'a>>> {
+        ensure!(self.root.0 < self.pipelines.len(), "invalid root pipeline");
+        let mut schemas = Vec::with_capacity(self.pipelines.len());
+        for pipeline in &self.pipelines {
+            schemas.push(pipeline.schema(&schemas)?);
+        }
+        Ok(schemas)
+    }
+}
+
+impl<'a> Pipeline<'a> {
+    pub(super) fn schema(&self, schemas: &[RelationSchema<'a>]) -> Result<RelationSchema<'a>> {
+        let schema = match self.input {
+            Input::Scan { .. } => self.scan_schema()?,
+            Input::Intermediate { pipeline: id } => {
+                let input = schemas.get(id.0).context("invalid pipeline dependency")?;
+                ensure!(
+                    self.definitions.is_empty(),
+                    "unexpected intermediate definitions"
+                );
+                match &self.output {
+                    Output::Filter { grid, predicates } => {
+                        ensure!(*grid == Grid::block(input.capacity), "invalid filter grid");
+                        ensure!(
+                            !predicates.is_empty()
+                                && predicates
+                                    .iter()
+                                    .all(|p| p.data_type() == crate::DataType::Boolean),
+                            "expected filter predicates"
+                        );
+                        input.validate_reads(predicates)?;
+                        RelationSchema {
+                            computed: input.capacity > 0,
+                            indexed: input.capacity > 0,
+                            ..input.clone()
+                        }
+                    }
+                    Output::Order(order) => {
+                        order.validate(input)?;
+                        RelationSchema {
+                            indexed: true,
+                            ..input.clone()
+                        }
+                    }
+                    Output::Materialize(plan) => input.project(plan)?,
+                    Output::Aggregate(plan) => input.aggregate(plan)?,
+                }
+            }
         };
-
-        let mut sources = HashMap::new();
-        for column in columns {
-            ensure!(
-                column.column.row_count() == *row_count,
-                "scan row count mismatch"
-            );
-            ensure!(
-                sources.insert(column.output.id, column.column).is_none(),
-                "duplicate scan column"
-            );
-        }
-
-        match &pipeline.output {
-            Output::Aggregate(plan) => plan.validate(*row_count, &sources),
-            Output::Materialize(plan) => plan.validate(*row_count, &sources),
-            Output::Order(_) => bail!("order by requires an intermediate input"),
-        }?;
-
-        ensure!(rest.len() <= 1, "order by must be terminal");
-
-        if let Some(next) = rest.first() {
-            let Input::Intermediate { pipeline: source } = next.input else {
-                bail!("expected intermediate input");
-            };
-
-            ensure!(source == PipelineId(0), "invalid order by input");
-            let Output::Order(order) = &next.output else {
-                bail!("expected order by after scan pipeline");
-            };
-
-            ensure!(
-                next.definitions.is_empty(),
-                "unexpected definitions in order pipeline"
-            );
-
-            order.validate(pipeline)?;
-        }
-
-        Ok(())
+        let mut ids = BTreeSet::new();
+        ensure!(
+            schema
+                .columns
+                .iter()
+                .all(|column| ids.insert(column.field.id)),
+            "duplicate relation column"
+        );
+        Ok(schema)
     }
 }
 
@@ -74,25 +88,18 @@ impl Grid {
 }
 
 impl OrderSchedule {
-    fn validate(&self, pipeline: &Pipeline<'_>) -> Result<()> {
-        self.grid.validate(pipeline.output_capacity()?)?;
+    fn validate(&self, schema: &RelationSchema<'_>) -> Result<()> {
+        self.grid.validate(schema.capacity)?;
         ensure!(!self.passes.is_empty(), "missing order by passes");
 
         for pass in &self.passes {
             ensure!(!pass.keys.is_empty(), "missing order by keys");
 
             for key in &pass.keys {
-                let available = match (&pipeline.output, key.source) {
-                    (Output::Materialize(plan), OrderSource::Projection(index)) => {
-                        index < plan.outputs.len()
-                    }
-                    (Output::Aggregate(plan), source) => plan
-                        .outputs
-                        .iter()
-                        .any(|out| OrderSource::from(out.value) == source),
-                    _ => false,
-                };
-                ensure!(available, "invalid order by source");
+                ensure!(
+                    schema.column(key.column).is_some(),
+                    "invalid order by source"
+                );
             }
         }
 
@@ -110,7 +117,12 @@ impl OrderSchedule {
 }
 
 impl AggregatePlan<'_> {
-    fn validate(&self, row_count: usize, sources: &HashMap<ColumnId, &Column>) -> Result<()> {
+    pub(super) fn validate(
+        &self,
+        row_count: usize,
+        computed: bool,
+        source: impl Fn(ColumnId) -> Option<super::group::ColumnInfo>,
+    ) -> Result<()> {
         let input = self.schedule.input();
         let states = self.accumulators.as_slice();
 
@@ -119,15 +131,24 @@ impl AggregatePlan<'_> {
             "missing row count state"
         );
 
-        let valid = |id: ExprId| id.0 < input.expressions.len();
+        let valid = |id: ExprId| {
+            input
+                .expressions
+                .get(id.0)
+                .is_some_and(|arg| arg.data_type().fixed_width_bytes() == Some(4))
+        };
 
         for &state in &states[1..] {
             let known = match state {
+                Accumulator::CountValid(id) => source(id).is_some_and(|c| c.nullable),
                 Accumulator::Count => bail!("duplicate row count state"),
                 Accumulator::SumProduct { left, right, .. } => valid(left) && valid(right),
-                Accumulator::Sum(id, _) | Accumulator::Min(id, _) | Accumulator::Max(id, _) => {
+                Accumulator::Sum(id, ty) => {
                     valid(id)
+                        || matches!(input.expressions.get(id.0),
+                    Some(crate::query::expr::Expr::Column { id, data_type }) if *data_type == ty && source(*id).is_some_and(|c| c.total))
                 }
+                Accumulator::Min(id, _) | Accumulator::Max(id, _) => valid(id),
             };
             ensure!(known, "unknown aggregate expression");
         }
@@ -154,7 +175,8 @@ impl AggregatePlan<'_> {
         match &self.schedule {
             AggregateSchedule::Metadata { values, .. } => {
                 ensure!(
-                    row_count == 0 || (input.predicates.is_empty() && states.len() == 1),
+                    row_count == 0
+                        || (!computed && input.predicates.is_empty() && states.len() == 1),
                     "aggregate requires a reduction"
                 );
                 ensure!(
@@ -192,7 +214,8 @@ impl AggregatePlan<'_> {
 
                 let mut columns = Vec::new();
                 for id in *keys {
-                    let column = *sources.get(id).context("unknown grouping key")?;
+                    let column = source(*id).context("unknown grouping key")?;
+                    ensure!(!column.nullable, "nullable grouping keys are unsupported");
                     check_key(column)?;
                     columns.push(column);
                 }
@@ -241,7 +264,7 @@ impl AggregatePlan<'_> {
 }
 
 impl ProjectionPlan<'_> {
-    fn validate(&self, rows: usize, sources: &HashMap<ColumnId, &Column>) -> Result<()> {
+    pub(super) fn validate(&self, rows: usize, sources: &HashMap<ColumnId, &Column>) -> Result<()> {
         let schedule = &self.schedule;
         let mut text = BTreeSet::new();
 
@@ -256,19 +279,6 @@ impl ProjectionPlan<'_> {
                     if matches!(column.storage(), ColumnStorage::VariableWidth { .. }) {
                         text.insert(WriteId(index));
                     }
-                }
-            }
-        }
-
-        for output in &self.outputs {
-            match output.source {
-                ProjectionSource::Existing(id) => ensure!(
-                    sources.contains_key(&id)
-                        && !matches!(schedule.rows, ProjectionRows::Computed(_)),
-                    "invalid passthrough column"
-                ),
-                ProjectionSource::Written(id) => {
-                    ensure!(id.0 < self.writes.len(), "unknown output write")
                 }
             }
         }
@@ -314,7 +324,14 @@ impl ProjectionSchedule<'_> {
         mut pending: BTreeSet<WriteId>,
         text: BTreeSet<WriteId>,
     ) -> Result<()> {
-        let mut temps = TempValidator::new(&self.temps);
+        let mut claimed = BTreeSet::new();
+        let mut claim = |id: TempId, expected| -> Result<()> {
+            ensure!(
+                self.temps.get(id.0) == Some(&expected) && claimed.insert(id),
+                "invalid or reused temporary {id:?}"
+            );
+            Ok(())
+        };
         let mut selection = None;
         let mut count = None;
         let mut lengths = BTreeMap::new();
@@ -330,10 +347,11 @@ impl ProjectionSchedule<'_> {
                         "invalid selection"
                     );
 
-                    temps.claim(s.bitmap, Temp::Words(rows.div_ceil(32)))?;
-                    temps.claim(s.offsets, Temp::Words(grid.blocks()))?;
-                    count =
-                        Some(temps.scan(&mut stages, s.offsets, grid.blocks(), Temp::Words(1))?);
+                    claim(s.bitmap, Temp::Words(rows.div_ceil(32)))?;
+                    claim(s.offsets, Temp::Words(grid.blocks()))?;
+                    let total = scan(&mut stages, s.offsets, grid.blocks())?;
+                    claim(total, Temp::Words(1))?;
+                    count = Some(total);
                     selection = Some(*s);
                 }
                 ProjectionOp::Project { placement, writes } => {
@@ -351,7 +369,7 @@ impl ProjectionSchedule<'_> {
                                 "atomic writes must share a reservation"
                             );
 
-                            temps.claim(*id, Temp::AtomicCounter)?;
+                            claim(*id, Temp::AtomicCounter)?;
                             count = Some(*id);
                         }
                     }
@@ -375,8 +393,8 @@ impl ProjectionSchedule<'_> {
                         "invalid text lengths"
                     );
 
-                    temps.claim(*id, Temp::Words(rows))?;
-                    temps.scan(&mut stages, *id, rows, Temp::ByteCount(*write))?;
+                    claim(*id, Temp::Words(rows))?;
+                    claim(scan(&mut stages, *id, rows)?, Temp::ByteCount(*write))?;
                 }
                 ProjectionOp::ScatterText {
                     write,
@@ -390,7 +408,7 @@ impl ProjectionSchedule<'_> {
                         "invalid text scatter"
                     );
                 }
-                ProjectionOp::Scan { .. } | ProjectionOp::AddOffsets { .. } => {
+                ProjectionOp::Scan { .. } => {
                     bail!("orphan scan stage")
                 }
             }
@@ -400,7 +418,7 @@ impl ProjectionSchedule<'_> {
             pending.is_empty() && lengths.is_empty(),
             "missing projection write"
         );
-        ensure!(temps.claimed.len() == self.temps.len(), "unused temporary");
+        ensure!(claimed.len() == self.temps.len(), "unused temporary");
 
         match self.rows {
             ProjectionRows::Input if count.is_none() => Ok(()),
@@ -410,79 +428,25 @@ impl ProjectionSchedule<'_> {
     }
 }
 
-struct TempValidator<'a> {
-    temps: &'a [Temp],
-    claimed: BTreeSet<TempId>,
-}
-
-impl<'a> TempValidator<'a> {
-    fn new(temps: &'a [Temp]) -> Self {
-        Self {
-            temps,
-            claimed: BTreeSet::new(),
-        }
-    }
-
-    fn claim(&mut self, id: TempId, expected: Temp) -> Result<()> {
-        ensure!(
-            self.temps.get(id.0) == Some(&expected) && self.claimed.insert(id),
-            "invalid or reused temporary {id:?}"
-        );
-
-        Ok(())
-    }
-
-    // each scan consumes block totals until one remains, then applies offsets in reverse order
-    fn scan<'p>(
-        &mut self,
-        stages: &mut std::slice::Iter<'_, (Grid, ProjectionOp<'p>)>,
-        values: TempId,
-        rows: usize,
-        total: Temp,
-    ) -> Result<TempId> {
-        let Some((
-            grid,
-            ProjectionOp::Scan {
-                values: src,
-                totals,
-            },
-        )) = stages.next()
-        else {
-            bail!("missing scan")
-        };
-
-        grid.validate(rows)?;
-
-        ensure!(
-            *src == values && grid.lanes > 1 && grid.lanes.is_power_of_two(),
-            "invalid scan"
-        );
-
-        if grid.blocks() == 1 {
-            self.claim(*totals, total)?;
-            return Ok(*totals);
-        }
-
-        self.claim(*totals, Temp::Words(grid.blocks()))?;
-
-        let result = self.scan(stages, *totals, grid.blocks(), total)?;
-
-        let Some((
-            add,
-            ProjectionOp::AddOffsets {
-                values: dst,
-                offsets,
-            },
-        )) = stages.next()
-        else {
-            bail!("missing scan offsets")
-        };
-
-        ensure!(
-            add == grid && *dst == values && offsets == totals,
-            "invalid scan offsets"
-        );
-
-        Ok(result)
-    }
+fn scan(
+    stages: &mut std::slice::Iter<'_, (Grid, ProjectionOp<'_>)>,
+    values: TempId,
+    rows: usize,
+) -> Result<TempId> {
+    let Some((
+        grid,
+        ProjectionOp::Scan {
+            values: src,
+            totals,
+        },
+    )) = stages.next()
+    else {
+        bail!("missing scan")
+    };
+    grid.validate(rows)?;
+    ensure!(
+        *src == values && grid.lanes > 1 && grid.lanes.is_power_of_two(),
+        "invalid scan"
+    );
+    Ok(*totals)
 }

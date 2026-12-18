@@ -1,15 +1,15 @@
 use super::compare;
 use crate::compiler::{
-    BufferId, OutputLayout, RowCount,
+    BufferId, Relation,
     compile::Compiler,
     kernel::{Access, KernelBuilder},
 };
 use crate::query::physical::{OrderPass, OrderSchedule};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 pub(in crate::compiler) fn compile(
     compiler: &mut Compiler<'_>,
-    output: &OutputLayout,
+    output: &Relation,
     schedule: &OrderSchedule,
 ) -> Result<BufferId> {
     let mut ranks = None;
@@ -26,9 +26,11 @@ pub(in crate::compiler) fn compile(
 
 // Intermediate passes write the inverse permutation directly. Each row's rank
 // then serves as the last comparison key in the next pass.
-fn store(dst: &str, position: &str, inverse: bool) -> String {
+fn store(dst: &str, position: &str, inverse: bool, indices: Option<&str>) -> String {
     if inverse {
         format!("{dst}[item] = {position};")
+    } else if let Some(ids) = indices {
+        format!("{dst}[{position}] = {ids}[item];")
     } else {
         format!("{dst}[{position}] = item;")
     }
@@ -36,35 +38,41 @@ fn store(dst: &str, position: &str, inverse: bool) -> String {
 
 fn sort_pass(
     compiler: &mut Compiler<'_>,
-    output: &OutputLayout,
+    output: &Relation,
     schedule: &OrderSchedule,
     pass: &OrderPass,
     ranks: Option<BufferId>,
     final_pass: bool,
 ) -> Result<BufferId> {
     let grid = schedule.grid;
-    ensure!(
-        (grid.lanes + 1) * 4 <= compiler.limits.max_workgroup_storage_bytes,
-        "insufficient workgroup memory for order by"
-    );
-
+    grid.check_shared(compiler.limits, 1, "order by")?;
     let mut kernel = KernelBuilder::new(grid)?;
 
     compare::emit(compiler, &mut kernel, output, pass, grid, ranks)?;
 
-    let count = match output.row_count() {
-        RowCount::Known(_) => "params[0]".to_owned(),
-        RowCount::Computed(id) => format!("{}[0]", kernel.bind(id, Access::Read)?),
-    };
-
+    let count = kernel.live_count(output.row_count())?;
     kernel.emit(format_args!("let n = {count};"));
 
     let bytes = grid.rows as u64 * 4;
     let mut order = compiler.scratch(bytes);
+    // Comparisons and ranks use logical positions. Compose with the input
+    // permutation only on the final write, after the last merge.
+    let indices = output
+        .rows
+        .indices
+        .map(|id| kernel.bind(id, Access::Read))
+        .transpose()?;
     let mut local = kernel.clone();
     let dst = local.bind(order, Access::ReadWrite)?;
     let lanes = grid.lanes;
-    let write = store(&dst, "row", !final_pass && schedule.merge_widths.is_empty());
+    let write = store(
+        &dst,
+        "row",
+        !final_pass && schedule.merge_widths.is_empty(),
+        indices
+            .as_deref()
+            .filter(|_| final_pass && schedule.merge_widths.is_empty()),
+    );
 
     // Pad the last block with a sentinel that sorts after every live row.
     local.emit(format_args!(
@@ -93,7 +101,14 @@ fn sort_pass(
         let src = merge.bind(order, Access::Read)?;
         let dst = merge.bind(next, Access::ReadWrite)?;
         let inverse = !final_pass && schedule.merge_widths.last() == Some(&width);
-        let write = store(&dst, "position", inverse);
+        let write = store(
+            &dst,
+            "position",
+            inverse,
+            indices
+                .as_deref()
+                .filter(|_| final_pass && schedule.merge_widths.last() == Some(&width)),
+        );
         let width = merge.parameter(width);
 
         // Each row keeps its rank in its own run and finds its rank in the other.

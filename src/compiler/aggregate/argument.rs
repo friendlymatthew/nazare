@@ -1,10 +1,40 @@
 use super::Reduction;
-use crate::{compiler::kernel::KernelBuilder, query::physical::Accumulator};
+use crate::{
+    compiler::{
+        BufferLayout, ColumnValue,
+        compile::Compiler,
+        kernel::{Access, KernelBuilder},
+    },
+    query::physical::Accumulator,
+};
 
 impl Reduction {
-    pub(super) fn input_words(&self, kernel: &mut KernelBuilder) -> (String, String) {
-        match self.op {
+    pub(super) fn input_words(
+        &self,
+        compiler: &Compiler<'_>,
+        kernel: &mut KernelBuilder,
+    ) -> anyhow::Result<(String, String)> {
+        Ok(match self.op {
+            Accumulator::CountValid(id) => {
+                let layout = match &compiler.context.input.column(id)?.value {
+                    ColumnValue::Stored(value) => value.layout,
+                    ColumnValue::Average { count, .. } => count.layout,
+                };
+                let valid = match layout {
+                    BufferLayout::Constant(_) => "0u".to_owned(),
+                    BufferLayout::Aggregate { values, stride, .. } => {
+                        let data = kernel.bind(values, Access::Read)?;
+                        let row = kernel.source_row;
+                        format!("min({data}[{row} * {stride}u], 1u)")
+                    }
+                    _ => anyhow::bail!("expected nullable aggregate state"),
+                };
+                (valid, "0u".into())
+            }
             Accumulator::Count => unreachable!("count is stored separately"),
+            Accumulator::Sum(id, _) if self.wide_input => {
+                (format!("expr{}.x", id.0), format!("expr{}.y", id.0))
+            }
             Accumulator::Sum(id, _) | Accumulator::Min(id, _) | Accumulator::Max(id, _) => {
                 let low = format!("expr{}", id.0);
                 let high = if self.signed {
@@ -26,7 +56,7 @@ impl Reduction {
 
                 (format!("{product}.x"), format!("{product}.y"))
             }
-        }
+        })
     }
 }
 

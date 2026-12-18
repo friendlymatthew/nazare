@@ -8,7 +8,6 @@ use super::{
         PhysicalAggregateOutput,
     },
     planner::Rows,
-    scheduler::AggregateScheduler,
 };
 use crate::{
     DataType,
@@ -49,10 +48,10 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
             .collect::<Result<_>>()?;
 
         let predicates = std::mem::take(&mut self.rows.predicates);
-        let scheduler = AggregateScheduler::new(grouping, self.rows.context(limits)?);
 
         Ok(AggregatePlan {
-            schedule: scheduler.plan(
+            schedule: self.rows.context(limits)?.aggregate(
+                grouping,
                 self.keys,
                 AggregateInput {
                     predicates,
@@ -94,6 +93,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
     ) -> Result<FinalizeExpr> {
         let state = match function {
             AggregateFunction::Count => Accumulator::Count,
+            AggregateFunction::CountValid(arg) => self.rows.count_valid(arg)?,
             AggregateFunction::Min(arg) => Accumulator::Min(self.word(arg)?, ty),
             AggregateFunction::Max(arg) => Accumulator::Max(self.word(arg)?, ty),
             AggregateFunction::Sum(arg) => self.sum(arg, ty)?,
@@ -102,6 +102,9 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
                 let sum_type = arg
                     .data_type()
                     .sum_type()
+                    .or_else(|| {
+                        matches!(arg.data_type(), DataType::Integer { .. }).then(|| arg.data_type())
+                    })
                     .context("invalid average argument")?;
                 let sum = self.sum(arg, sum_type)?;
 

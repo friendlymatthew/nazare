@@ -142,7 +142,7 @@ mod tests {
     use crate::{
         DataType,
         compiler::{
-            BufferId, BufferLayout, Dispatch, MaterializedColumn, OutputColumn, OutputLayout,
+            BufferId, BufferLayout, Dispatch, MaterializedColumn, Relation, RelationColumn,
             RowCount,
         },
         storage::Field,
@@ -165,23 +165,28 @@ mod tests {
                 })
                 .collect(),
             dispatches: vec![dispatch(&[1, 2, 3, 4]), dispatch(&[4]), dispatch(&[0])],
-            output: OutputLayout::Projection {
-                order: None,
-                row_count: RowCount::Computed(BufferId(1)),
-                columns: vec![OutputColumn {
+            output: Relation {
+                rows: crate::compiler::Rows {
+                    capacity: 1,
+                    count: RowCount::Computed(BufferId(1)),
+                    indices: None,
+                    source_count: None,
+                },
+                columns: vec![RelationColumn {
+                    id: crate::query::logical::ColumnId::test(0),
                     field: Field {
                         name: "text".into(),
                         data_type: DataType::Utf8,
                     }
                     .into(),
-                    value: MaterializedColumn {
+                    value: crate::compiler::ColumnValue::Stored(MaterializedColumn {
                         layout: BufferLayout::Utf8 {
                             offsets: BufferId(0),
                             values: BufferId(2),
                             byte_count: Some(BufferId(3)),
                         },
                         dictionary: None,
-                    },
+                    }),
                 }],
             },
         };
@@ -217,10 +222,14 @@ mod tests {
                 })
                 .collect(),
             dispatches: vec![dispatch(&[0, 1]), dispatch(&[1, 2]), dispatch(&[3, 4])],
-            output: OutputLayout::Projection {
-                order: None,
+            output: Relation {
                 columns: vec![],
-                row_count: RowCount::Computed(BufferId(0)),
+                rows: crate::compiler::Rows {
+                    capacity: 1,
+                    count: RowCount::Computed(BufferId(0)),
+                    indices: None,
+                    source_count: None,
+                },
             },
         };
 

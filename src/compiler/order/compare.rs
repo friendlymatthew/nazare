@@ -1,20 +1,20 @@
 use crate::{
-    DataType, IntegerType,
+    DataType,
     compiler::{
-        AggregateState, BufferId, BufferLayout, OutputColumn, OutputLayout,
+        BufferId, BufferLayout, OutputColumn, Relation,
         compile::Compiler,
         kernel::{Access, KernelBuilder},
     },
-    query::physical::{Grid, OrderPass, OrderSource},
+    query::physical::{Grid, OrderPass},
     storage::Dictionary,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use std::fmt::Write;
 
 pub(super) fn emit(
     compiler: &mut Compiler<'_>,
     kernel: &mut KernelBuilder,
-    output: &OutputLayout,
+    output: &Relation,
     pass: &OrderPass,
     grid: Grid,
     ranks: Option<BufferId>,
@@ -32,34 +32,14 @@ fn precedes(x: u32, y: u32) -> bool {
             ("x", "y")
         };
 
-        writeln!(code, "    {{ let a = {a}; let b = {b};")?;
-
-        match (key.source, output) {
-            (OrderSource::Projection(index), OutputLayout::Projection { columns, .. }) => {
-                column(compiler, kernel, &mut code, &columns[index])?;
-            }
-            (OrderSource::GroupKey(id), OutputLayout::Aggregate { keys, .. }) => {
-                let key = keys
-                    .iter()
-                    .find(|key| key.id == id)
-                    .context("missing group key")?;
-
-                column(compiler, kernel, &mut code, &key.column)?;
-            }
-            (OrderSource::State(id), OutputLayout::Aggregate { states, .. }) => {
-                state(kernel, &mut code, &states[id.0])?;
-            }
-            (
-                OrderSource::Average(sum),
-                OutputLayout::Aggregate {
-                    states, row_count, ..
-                },
-            ) => {
-                let values = super::average::prepare(compiler, grid, *row_count, &states[sum.0])?;
-                wide(kernel, &mut code, values, DataType::Float64)?;
-            }
-            _ => bail!("order by source does not match output layout"),
+        if let Some(indices) = output.rows.indices {
+            let ids = kernel.bind(indices, Access::Read)?;
+            writeln!(code, "    {{ let a = {ids}[{a}]; let b = {ids}[{b}];")?;
+        } else {
+            writeln!(code, "    {{ let a = {a}; let b = {b};")?;
         }
+        let prepared = compiler.prepare_column(output.column(key.column)?, output.rows, grid)?;
+        column(compiler, kernel, &mut code, &prepared)?;
 
         code.push_str("    }\n");
     }
@@ -86,106 +66,30 @@ fn column(
 ) -> Result<()> {
     let ty = column.field.data_type;
 
-    match column.value.layout {
-        BufferLayout::Words { values, bits: 64 } => wide(kernel, code, values, ty),
-        BufferLayout::Words { values, bits } => {
-            let a = kernel.load_at(values, bits, "a")?;
-            let b = kernel.load_at(values, bits, "b")?;
-
-            if ty == DataType::Boolean {
-                // Like predicates and readback, treat every nonzero word as true.
-                return compare(
-                    code,
-                    format!("u32({a} != 0u)"),
-                    format!("u32({b} != 0u)"),
-                    1,
-                    false,
-                );
-            }
-
-            if let Some(dictionary) = &column.value.dictionary {
-                let labels = compiler.data(label_table(dictionary)?)?;
-                return text(kernel, code, labels, labels, &a, &b);
-            }
-
-            compare(
-                code,
-                a,
-                b,
-                1,
-                signed(ty) && ty.fixed_width_bytes() == Some(4),
-            )
-        }
-        BufferLayout::Utf8 {
-            offsets, values, ..
-        } => text(kernel, code, offsets, values, "a", "b"),
-        _ => bail!("expected a materialized order by column"),
+    let layout = column.value.layout;
+    if let BufferLayout::Utf8 {
+        offsets, values, ..
+    } = layout
+    {
+        return text(kernel, code, offsets, values, "a", "b");
     }
-}
 
-fn wide(
-    kernel: &mut KernelBuilder,
-    code: &mut String,
-    values: BufferId,
-    ty: DataType,
-) -> Result<()> {
-    let data = kernel.bind(values, Access::Read)?;
-    let word = |row| format!("vec2u({data}[2u * {row}], {data}[2u * {row} + 1u])");
-
+    let (a, words) = kernel.load_fixed(layout, ty, "a")?;
+    let (b, _) = kernel.load_fixed(layout, ty, "b")?;
+    if let Some(dictionary) = &column.value.dictionary {
+        let labels = compiler.data(label_table(dictionary)?)?;
+        return text(kernel, code, labels, labels, &a, &b);
+    }
     if ty == DataType::Float64 {
         kernel.include(FLOAT_KEY);
-
-        return compare(
-            code,
-            format!("float_key({})", word("a")),
-            format!("float_key({})", word("b")),
-            2,
-            false,
-        );
     }
-
-    compare(code, word("a"), word("b"), 2, signed(ty))
-}
-
-fn state(kernel: &mut KernelBuilder, code: &mut String, state: &AggregateState) -> Result<()> {
-    let BufferLayout::Aggregate {
-        values,
-        offset,
-        stride,
-    } = state.layout
-    else {
-        bail!("expected a grouped aggregate state")
+    let key = |word: String| match ty {
+        DataType::Float64 => format!("float_key({word})"),
+        DataType::Boolean => format!("u32({word} != 0u)"),
+        _ => word,
     };
-
-    let data = kernel.bind(values, Access::Read)?;
-    let signed = signed(state.data_type);
-    let value = |row| format!("{data}[{row} * {stride}u + {offset}u]");
-
-    if offset == 0 || state.data_type.fixed_width_bytes() == Some(4) {
-        return compare(code, value("a"), value("b"), 1, signed);
-    }
-
-    let pair = |row| {
-        format!(
-            "vec2u({}, {data}[{row} * {stride}u + {}u])",
-            value(row),
-            offset + 1
-        )
-    };
-
-    compare(code, pair("a"), pair("b"), 2, signed)
-}
-
-fn signed(ty: DataType) -> bool {
-    matches!(
-        ty,
-        DataType::Date
-            | DataType::Timestamp
-            | DataType::Integer {
-                kind: IntegerType::I32 | IntegerType::I64,
-                ..
-            }
-    )
+    let signed = ty.is_signed_integer() || matches!(ty, DataType::Date | DataType::Timestamp);
+    compare(code, key(a), key(b), words, signed)
 }
 
 // Compare high words first. Only the most significant word carries the sign.

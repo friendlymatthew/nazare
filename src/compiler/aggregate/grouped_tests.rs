@@ -6,6 +6,7 @@ use crate::{
     gpu::GpuContext,
     query::{
         binder::Binder,
+        logical::LogicalPlan,
         optimizer::optimizer,
         physical::{GroupStrategy, PhysicalPlanner},
     },
@@ -55,8 +56,18 @@ fn compile(
     strategy: GroupStrategy,
     sql: &str,
 ) -> Result<CompiledPlan> {
+    compile_with(gpu, catalog, strategy, sql, optimizer)
+}
+
+fn compile_with(
+    gpu: &GpuContext,
+    catalog: &Catalog,
+    strategy: GroupStrategy,
+    sql: &str,
+    rewrite: fn(LogicalPlan) -> LogicalPlan,
+) -> Result<CompiledPlan> {
     let stmt = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
-    let logical = optimizer(Binder::new(catalog).try_bind(&stmt)?);
+    let logical = rewrite(Binder::new(catalog).try_bind(&stmt)?);
     let physical = PhysicalPlanner::new(catalog)
         .with_group_strategy(strategy)
         .with_limits(gpu.limits())
@@ -74,12 +85,12 @@ fn validate_group_shaders_without_gpu() -> Result<()> {
         let compiled = compile(&gpu, &catalog, strategy, QUERY)?;
         snapshot::render(&compiled);
 
-        let compiler::OutputLayout::Aggregate { keys, states, .. } = &compiled.output else {
-            unreachable!()
-        };
-
-        assert_eq!(keys.len(), 2);
-        assert_eq!(states.len(), 4);
+        assert_eq!(compiled.output.columns.len(), 8);
+        assert_eq!(compiled.output.layouts().count(), 6);
+        assert!(matches!(
+            compiled.output.columns[4].value,
+            compiler::ColumnValue::Average { .. }
+        ));
 
         let hidden = compile(
             &gpu,
@@ -92,6 +103,49 @@ fn validate_group_shaders_without_gpu() -> Result<()> {
         assert_eq!(hidden.output.layouts().count(), 1);
     }
 
+    Ok(())
+}
+
+#[test]
+fn intermediate_groups_compile_with_computed_keys_and_empty_inputs() -> Result<()> {
+    let gpu = GpuContext::noop();
+    let populated = items(&gpu, 100)?;
+    let empty = items(&gpu, 0)?;
+    let filtered = compile(
+        &gpu,
+        &empty,
+        GroupStrategy::Auto,
+        "select k from (select k, count(*) as n from items group by k) t where n > 1",
+    )?;
+    assert!(filtered.dispatches.is_empty());
+    assert_eq!(filtered.output.row_count(), compiler::RowCount::Known(0));
+    for strategy in STRATEGIES {
+        let plan = compile(
+            &gpu,
+            &populated,
+            strategy,
+            "select bucket, count(*), sum(low) from
+             (select k + 2 as bucket, lo as low from
+              (select k, min(v) as lo from items group by k) t) derived group by bucket",
+        )?;
+        snapshot::render(&plan);
+
+        let plan = compile(&gpu, &empty, strategy,
+            "select sum(total), sum(n), sum(bumped), count(*) from
+             (select total, n, lo + 1 as bumped from
+              (select k, sum(v) as total, count(*) as n, min(k) as lo from items group by k) t) derived")?;
+        assert!(plan.dispatches.is_empty());
+        assert!(matches!(
+            plan.output.row_count(),
+            compiler::RowCount::Known(1)
+        ));
+        for (column, expected) in plan.output.columns.iter().zip([None, None, None, Some(0)]) {
+            assert_eq!(
+                column.value.stored().unwrap().layout,
+                compiler::BufferLayout::Constant(expected)
+            );
+        }
+    }
     Ok(())
 }
 
@@ -368,5 +422,117 @@ fn grouped_revenue_reuses_a_filtered_product_across_strategies() -> Result<()> {
         ]));
     }
 
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn intermediate_groups_preserve_live_rows_dictionaries_and_wide_totals() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let catalog = items(&gpu, 100)?;
+    let sql = "select label, sum(n), sum(total), sum(lo + 1)
+        from (select label, k, count(*) as n, sum(v) as total, min(k) as lo
+              from items where k <> 0 group by label, k order by k desc) t
+        group by label order by label";
+    let expected = vec![
+        vec![
+            ScalarValue::from("a"),
+            ScalarValue::from(400u64),
+            ScalarValue::from((i32::MAX as i64 - 2) * 100),
+            ScalarValue::from(1i64),
+        ],
+        vec![
+            ScalarValue::from("b"),
+            ScalarValue::from(100u64),
+            ScalarValue::from(0i64),
+            ScalarValue::from(-1i64),
+        ],
+    ];
+    for strategy in STRATEGIES {
+        let plan = compile(&gpu, &catalog, strategy, sql)?;
+        let mut prepared = PreparedQuery::new(&gpu, plan)?;
+        for _ in 0..2 {
+            assert_eq!(prepared.execute()?.rows, expected, "{strategy:?}");
+        }
+        let empty = sql.replace("k <> 0", "k > 100");
+        let plan = compile(&gpu, &catalog, strategy, &empty)?;
+        assert!(PreparedQuery::new(&gpu, plan)?.execute()?.rows.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn ordered_dynamic_input_spans_reduction_and_radix_blocks() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let catalog = items(&gpu, 100)?;
+    let sql = "select k, count(*), sum(k + 1) from
+        (select k from items where k <> 0 order by k desc) t group by k order by k";
+    for strategy in STRATEGIES {
+        let plan = compile_with(&gpu, &catalog, strategy, sql, std::convert::identity)?;
+        let rows = PreparedQuery::new(&gpu, plan)?.execute()?.rows;
+        assert_eq!(
+            rows,
+            [
+                [
+                    ScalarValue::from(-2i32),
+                    ScalarValue::from(300u64),
+                    ScalarValue::from(-300i64)
+                ],
+                [
+                    ScalarValue::from(1i32),
+                    ScalarValue::from(200u64),
+                    ScalarValue::from(400i64)
+                ],
+            ],
+            "{strategy:?}"
+        );
+    }
+    let plan = compile_with(
+        &gpu,
+        &catalog,
+        GroupStrategy::Auto,
+        "select count(*), sum(k) from (select k from items where k <> 0 order by k) t",
+        std::convert::identity,
+    )?;
+    assert_eq!(
+        PreparedQuery::new(&gpu, plan)?.execute()?.rows,
+        [[ScalarValue::from(500u64), ScalarValue::from(-400i64)]]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn sparse_row_ids_survive_multiple_blocks_and_regrouping() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let catalog = items(&gpu, 100)?;
+    let sql = "select k, count(*), sum(bumped) from
+        (select k, k + 1 as bumped from
+            (select k from items where k <> 0 order by k desc) ordered_rows
+         where k < 0) selected_rows group by k";
+    for strategy in STRATEGIES {
+        let plan = compile_with(&gpu, &catalog, strategy, sql, std::convert::identity)?;
+        let mut query = PreparedQuery::new(&gpu, plan)?;
+        for _ in 0..2 {
+            assert_eq!(
+                query.execute()?.rows,
+                [[
+                    ScalarValue::from(-2i32),
+                    ScalarValue::from(300u64),
+                    ScalarValue::from(-300i64)
+                ]],
+                "{strategy:?}"
+            );
+        }
+    }
+    let sql = "select k from
+        (select k, sum(v) as total, count(*) as n from items group by k) grouped
+        where n >= 200 and total < -4294967296";
+    let plan = compile(&gpu, &catalog, GroupStrategy::Auto, sql)?;
+    assert_eq!(
+        PreparedQuery::new(&gpu, plan)?.execute()?.rows,
+        [[ScalarValue::from(-2i32)]]
+    );
     Ok(())
 }

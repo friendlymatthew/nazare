@@ -4,32 +4,30 @@ mod group;
 mod grouped_tests;
 mod sort;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::{
-    AggregateOutput, AggregateState, BufferId, BufferLayout, OutputLayout, RowCount,
+    AggregateState, BufferId, BufferLayout, ColumnValue, MaterializedColumn, Relation,
+    RelationColumn, RowCount, Rows,
     compile::Compiler,
     expr,
     kernel::{Access, KernelBuilder},
 };
-use crate::{
-    DataType, IntegerType,
-    query::{
-        logical::ColumnId,
-        physical::{Accumulator, AggregateInput, AggregatePlan, AggregateSchedule, Grid},
-    },
+use crate::query::physical::{
+    Accumulator, AggregateInput, AggregatePlan, AggregateSchedule, FinalizeExpr, Grid,
 };
 
 // word zero counts contributing rows and each sum occupies two words
 struct AccumulatorLayout {
     width: usize,
-    states: Vec<(DataType, usize)>,
+    states: Vec<(Accumulator, usize)>,
     reductions: Vec<Reduction>,
 }
 
 struct Reduction {
     op: Accumulator,
     signed: bool,
+    wide_input: bool,
     offset: usize,
 }
 
@@ -41,20 +39,13 @@ impl AccumulatorLayout {
 
         for &accumulator in plan.accumulators.as_slice() {
             let ty = accumulator.data_type();
-            states.push((ty, offset));
+            states.push((accumulator, offset));
 
             if accumulator != Accumulator::Count {
-                let signed = matches!(
-                    ty,
-                    DataType::Integer {
-                        kind: IntegerType::I32 | IntegerType::I64,
-                        ..
-                    }
-                );
-
                 reductions.push(Reduction {
                     op: accumulator,
-                    signed,
+                    signed: ty.is_signed_integer(),
+                    wide_input: matches!(accumulator, Accumulator::Sum(id, _) if plan.schedule.input().expressions[id.0].data_type().fixed_width_bytes() == Some(8)),
                     offset,
                 });
             }
@@ -76,12 +67,13 @@ impl AccumulatorLayout {
     fn bind(&self, values: BufferId) -> Vec<AggregateState> {
         self.states
             .iter()
-            .map(|&(data_type, offset)| AggregateState {
-                data_type,
+            .map(|&(op, offset)| AggregateState {
+                data_type: op.data_type(),
                 layout: BufferLayout::Aggregate {
                     values,
                     offset,
                     stride: self.width,
+                    is_count: op.is_count(),
                 },
             })
             .collect()
@@ -91,19 +83,19 @@ impl AccumulatorLayout {
 pub(super) fn compile(
     compiler: &mut Compiler<'_>,
     plan: &AggregatePlan<'_>,
-) -> Result<OutputLayout> {
+    capacity: usize,
+) -> Result<Relation> {
     let layout = AccumulatorLayout::new(plan);
     let (states, keys, row_count) = match &plan.schedule {
         AggregateSchedule::Metadata { input, values } => {
-            expr::validate(compiler, &input.predicates)?;
-            expr::validate(compiler, &input.expressions)?;
+            validate_input(compiler, input)?;
 
             let states = layout
                 .states
                 .iter()
                 .zip(values)
-                .map(|(&(data_type, _), &value)| AggregateState {
-                    data_type,
+                .map(|(&(op, _), &value)| AggregateState {
+                    data_type: op.data_type(),
                     layout: BufferLayout::Constant(value),
                 })
                 .collect();
@@ -132,21 +124,46 @@ pub(super) fn compile(
         }
     };
 
-    let outputs = plan
-        .outputs
-        .iter()
-        .map(|output| AggregateOutput {
+    let mut columns = Vec::with_capacity(plan.outputs.len());
+    for output in &plan.outputs {
+        let value = if capacity == 0 {
+            ColumnValue::Stored(MaterializedColumn {
+                layout: BufferLayout::Constant(None),
+                dictionary: None,
+            })
+        } else {
+            match output.value {
+                FinalizeExpr::Key(id) => {
+                    let key = keys
+                        .iter()
+                        .find(|key| key.id == id)
+                        .context("missing group key")?;
+                    ColumnValue::Stored(key.column.value.clone())
+                }
+                FinalizeExpr::State(id) => ColumnValue::Stored(MaterializedColumn {
+                    layout: states[id.0].layout,
+                    dictionary: None,
+                }),
+                FinalizeExpr::Average { sum, count } => ColumnValue::Average {
+                    sum: states[sum.0],
+                    count: states[count.0],
+                },
+            }
+        };
+        columns.push(RelationColumn {
+            id: output.field.id,
             field: output.field.field_ref.clone(),
-            value: output.value,
-        })
-        .collect();
-
-    Ok(OutputLayout::Aggregate {
-        order: None,
-        states,
-        outputs,
-        keys,
-        row_count,
+            value,
+        });
+    }
+    Ok(Relation {
+        columns,
+        rows: Rows {
+            capacity,
+            count: row_count,
+            indices: None,
+            source_count: None,
+        },
     })
 }
 
@@ -162,15 +179,7 @@ fn pass(
     input: ReductionInput<'_>,
 ) -> Result<BufferId> {
     let width = layout.width;
-    ensure!(
-        grid.lanes * width * 4 + 4 <= compiler.limits.max_workgroup_storage_bytes,
-        "too many aggregate values for workgroup memory"
-    );
-    ensure!(
-        grid.lanes.is_power_of_two(),
-        "reduction requires a power-of-two workgroup size"
-    );
-
+    grid.check_shared(compiler.limits, width, "reduction")?;
     let blocks = grid.blocks();
     let bytes = layout.bytes(blocks);
 
@@ -210,17 +219,10 @@ fn pass(
     Ok(output)
 }
 
-fn load_key(
-    compiler: &Compiler<'_>,
-    kernel: &mut KernelBuilder,
-    id: ColumnId,
-    row: &str,
-) -> Result<String> {
-    let BufferLayout::Words { values, bits } = compiler.column(id)?.layout else {
-        anyhow::bail!("expected a word-encoded group key")
-    };
-
-    kernel.load_at(values, bits, row)
+fn validate_input(compiler: &Compiler<'_>, input: &AggregateInput<'_>) -> Result<()> {
+    expr::validate(compiler, &input.predicates)?;
+    let mut kernel = KernelBuilder::new(Grid { rows: 0, lanes: 1 })?;
+    emit_expressions(compiler, &mut kernel, input)
 }
 
 fn emit_expressions(
@@ -229,7 +231,11 @@ fn emit_expressions(
     input: &AggregateInput<'_>,
 ) -> Result<()> {
     for (id, arg) in input.expressions.iter().enumerate() {
-        let word = expr::lower_word(arg, compiler, kernel)?;
+        let word = if arg.data_type().fixed_width_bytes() == Some(8) {
+            expr::wide_integer(arg, compiler, kernel)?
+        } else {
+            expr::lower_word(arg, compiler, kernel)?
+        };
         kernel.emit(format_args!("let expr{id} = {word};"));
     }
 
@@ -242,24 +248,19 @@ fn load_rows(
     input: &AggregateInput<'_>,
     layout: &AccumulatorLayout,
 ) -> Result<()> {
-    let mut condition = String::from("row < params[0]");
-
+    let count = kernel.live_count(compiler.context.input.rows.count)?;
+    kernel.emit(format_args!("state[lane][0] = 0u; if row < {count} {{"));
+    kernel.map_row(compiler.context.input.rows.indices)?;
     if !input.predicates.is_empty() {
         let filter = expr::condition(compiler, &input.predicates, kernel)?;
-        condition.push_str(&format!(" && ({filter})"));
+        kernel.emit(format_args!("if {filter} {{"));
     }
-
-    kernel.emit(format_args!(
-        "state[lane][0] = 0u;
-        if {condition} {{
-            state[lane][0] = 1u;"
-    ));
-
+    kernel.emit("state[lane][0] = 1u;");
     emit_expressions(compiler, kernel, input)?;
 
     for reduction in &layout.reductions {
         let offset = reduction.offset;
-        let (low, high) = reduction.input_words(kernel);
+        let (low, high) = reduction.input_words(compiler, kernel)?;
 
         kernel.emit(format_args!("state[lane][{offset}] = {low};"));
 
@@ -268,6 +269,9 @@ fn load_rows(
         }
     }
 
+    if !input.predicates.is_empty() {
+        kernel.emit("}");
+    }
     kernel.emit("}");
 
     Ok(())
@@ -298,7 +302,9 @@ fn reduce(
     for reduction in reductions {
         let i = reduction.offset;
 
-        if reduction.op.is_sum() {
+        if reduction.op.is_count() {
+            kernel.emit(format_args!("state[lane][{i}] += state[other][{i}];"));
+        } else if reduction.op.is_sum() {
             let hi = i + 1;
 
             kernel.emit(format_args!(
@@ -343,7 +349,7 @@ mod tests {
     use super::*;
     use crate::query::physical::REDUCE_BLOCK as BLOCK;
     use crate::{
-        ScalarValue,
+        DataType, IntegerType, ScalarValue,
         catalog::Catalog,
         compiler::{self, CompiledPlan, snapshot},
         execution::PreparedQuery,
@@ -416,6 +422,51 @@ mod tests {
     }
 
     #[test]
+    fn nullable_count_survives_projection_fusion() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let sql = "select count(*), count(v) from
+            (select m + 1 as v from (select min(x) as m from numbers where x < 0) t) u";
+        let compiled = plan(&gpu, &[1, 2], sql)?;
+        snapshot::render(&compiled);
+        assert_eq!(compiled.dispatches.len(), 2);
+        let layouts: Vec<_> = compiled.output.layouts().collect();
+        assert!(matches!(
+            layouts.as_slice(),
+            [
+                BufferLayout::Aggregate {
+                    is_count: true,
+                    offset: 0,
+                    ..
+                },
+                BufferLayout::Aggregate {
+                    is_count: true,
+                    offset: 1,
+                    ..
+                },
+            ]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn counts_over_empty_aggregate_constants() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let compiled = plan(
+            &gpu,
+            &[],
+            "select count(*), count(m), count(a), count(n) from
+            (select min(x) as m, avg(x) as a, count(*) as n from numbers) t",
+        )?;
+        let mut query = PreparedQuery::new(&gpu, compiled)?;
+        assert_eq!(
+            query.execute()?.rows,
+            [[1u64, 0, 0, 1].map(ScalarValue::from)]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn count_uses_metadata_and_filtered_aggregates_share_a_reduction() -> Result<()> {
         let gpu = GpuContext::noop();
         let input = [2; BLOCK + 1];
@@ -423,15 +474,12 @@ mod tests {
         let count = plan(&gpu, &input, "select count(*) as n from numbers")?;
         assert!(count.dispatches.is_empty() && count.resources.is_empty());
 
-        let OutputLayout::Aggregate {
-            states, outputs, ..
-        } = &count.output
-        else {
-            panic!("expected aggregate")
-        };
-
-        assert_eq!(outputs[0].field.name, "n");
-        assert_eq!(states[0].layout, BufferLayout::Constant(Some(129)));
+        let n = &count.output.columns[0];
+        assert_eq!(n.field.name, "n");
+        assert_eq!(
+            n.value.stored().unwrap().layout,
+            BufferLayout::Constant(Some(129))
+        );
 
         let fused = plan(
             &gpu,
@@ -451,14 +499,10 @@ mod tests {
         1: shader 1 groups=1 bindings=[b1, b2] params=[2]
 
         rows: Known(1)
-        @0 Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(2), offset: 0, stride: 5 }
-        @1 Integer { kind: I64, scale: 0 }: Aggregate { values: BufferId(2), offset: 1, stride: 5 }
-        @2 Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 3, stride: 5 }
-        @3 Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 4, stride: 5 }
-        count(*) Integer { kind: U64, scale: 0 }: State(AccumulatorId(0))
-        sum(x * 2) Integer { kind: I64, scale: 0 }: State(AccumulatorId(1))
-        min(x) Integer { kind: I32, scale: 0 }: State(AccumulatorId(2))
-        max(x) Integer { kind: I32, scale: 0 }: State(AccumulatorId(3))
+        count(*) Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(2), offset: 0, stride: 5, is_count: true }
+        sum(x * 2) Integer { kind: I64, scale: 0 }: Aggregate { values: BufferId(2), offset: 1, stride: 5, is_count: false }
+        min(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 3, stride: 5, is_count: false }
+        max(x) Integer { kind: I32, scale: 0 }: Aggregate { values: BufferId(2), offset: 4, stride: 5, is_count: false }
         ");
 
         Ok(())
@@ -511,19 +555,12 @@ mod tests {
             "select sum(x + 1) as a, min(x), sum(x + 1) as b, max(x), sum(x) from numbers",
         )?;
 
-        let OutputLayout::Aggregate {
-            states, outputs, ..
-        } = &compiled.output
-        else {
-            panic!("expected aggregate")
-        };
-
+        let outputs = &compiled.output.columns;
         assert_eq!(outputs[0].field.name, "a");
         assert_eq!(outputs[2].field.name, "b");
-        assert_eq!(outputs[0].value, outputs[2].value);
-        assert_eq!(states.len(), 5);
-
-        for (state, expected) in states.iter().zip([0, 1, 3, 4, 5]) {
+        assert_eq!(compiled.output.layouts().count(), 4);
+        for (out, expected) in outputs.iter().zip([1, 3, 1, 4, 5]) {
+            let state = out.value.stored().unwrap();
             let BufferLayout::Aggregate { offset, .. } = state.layout else {
                 panic!("expected aggregate state")
             };
@@ -592,11 +629,9 @@ mod tests {
         1: shader 1 groups=1 bindings=[b1, b2, b3, b4] params=[4, 4294967294]
 
         rows: Computed(BufferId(2))
-        key ColumnId(0) Integer { kind: I32, scale: 0 }: Words { values: BufferId(3), bits: 32 }
-        @0 Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(4), offset: 0, stride: 1 }
-        x Integer { kind: I32, scale: 0 }: Key(ColumnId(0))
-        n Integer { kind: U64, scale: 0 }: State(AccumulatorId(0))
-        again Integer { kind: U64, scale: 0 }: State(AccumulatorId(0))
+        x Integer { kind: I32, scale: 0 }: Words { values: BufferId(3), bits: 32 }
+        n Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(4), offset: 0, stride: 1, is_count: true }
+        again Integer { kind: U64, scale: 0 }: Aggregate { values: BufferId(4), offset: 0, stride: 1, is_count: true }
         ");
         insta::assert_snapshot!(wgsl, @"
         // shader 0

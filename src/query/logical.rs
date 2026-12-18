@@ -7,6 +7,13 @@ use crate::{catalog::TableId, storage::FieldRef};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ColumnId(pub(super) u32);
 
+#[cfg(test)]
+impl ColumnId {
+    pub(crate) fn test(id: u32) -> Self {
+        Self(id)
+    }
+}
+
 /// a logical field associates a query-specific column identity with its field
 ///
 /// we can't use field because that same stored field can appear multiple times in a query
@@ -44,6 +51,7 @@ pub struct Assignment {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AggregateFunction {
     Count,
+    CountValid(Expr),
     Sum(Expr),
     Avg(Expr),
     Min(Expr),
@@ -54,7 +62,11 @@ impl AggregateFunction {
     pub fn argument(&self) -> Option<&Expr> {
         match self {
             Self::Count => None,
-            Self::Sum(arg) | Self::Avg(arg) | Self::Min(arg) | Self::Max(arg) => Some(arg),
+            Self::CountValid(arg)
+            | Self::Sum(arg)
+            | Self::Avg(arg)
+            | Self::Min(arg)
+            | Self::Max(arg) => Some(arg),
         }
     }
 }

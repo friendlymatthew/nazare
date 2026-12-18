@@ -1,7 +1,7 @@
 use super::resources::Resources;
 use super::result::{QueryResult, byte_counts, decode_rows, output_ranges};
 use crate::{
-    compiler::{CompiledPlan, OutputLayout, RowCount},
+    compiler::{CompiledPlan, Relation, RowCount},
     gpu::{self, GpuContext, Kernel, Readback},
 };
 use anyhow::{Context, Result};
@@ -10,7 +10,7 @@ pub struct PreparedQuery<'a> {
     gpu: &'a GpuContext,
     kernels: Vec<Kernel>,
     resources: Resources<'a>,
-    output: OutputLayout,
+    output: Relation,
     // known results read data immediately, filtered results read counts first
     first_read: Option<Readback>,
     cached: Option<CachedReadback>,
@@ -49,7 +49,13 @@ impl<'a> PreparedQuery<'a> {
                 Some(Readback::new(gpu, buffers, ranges)?)
             }
             RowCount::Computed(id) => {
-                let sizes = std::iter::once(id.0).chain(byte_counts(&plan.output));
+                let source = match plan.output.rows.source_count {
+                    Some(RowCount::Computed(source)) => Some(source.0),
+                    _ => None,
+                };
+                let sizes = std::iter::once(id.0)
+                    .chain(source)
+                    .chain(byte_counts(&plan.output));
                 Some(Readback::new(gpu, buffers, sizes.map(|id| (id, Some(4))))?)
             }
         };
@@ -141,7 +147,7 @@ mod tests {
     #[ignore = "requires a gpu"]
     fn clears_only_scratch_that_requires_initialization() -> Result<()> {
         use crate::compiler::{
-            BufferId, BufferLayout, Dispatch, Initialization, MaterializedColumn, OutputColumn,
+            BufferId, BufferLayout, Dispatch, Initialization, MaterializedColumn, RelationColumn,
             Resource,
         };
 
@@ -173,19 +179,24 @@ mod tests {
                 parameters: vec![],
                 workgroups: 1,
             }],
-            output: OutputLayout::Projection {
-                order: None,
-                columns: vec![OutputColumn {
+            output: Relation {
+                columns: vec![RelationColumn {
+                    id: crate::query::logical::ColumnId::test(0),
                     field: field("count", 0).into(),
-                    value: MaterializedColumn {
+                    value: crate::compiler::ColumnValue::Stored(MaterializedColumn {
                         layout: BufferLayout::Words {
                             values: BufferId(1),
                             bits: 32,
                         },
                         dictionary: None,
-                    },
+                    }),
                 }],
-                row_count: RowCount::Known(1),
+                rows: crate::compiler::Rows {
+                    capacity: 1,
+                    count: RowCount::Known(1),
+                    indices: None,
+                    source_count: None,
+                },
             },
         };
 

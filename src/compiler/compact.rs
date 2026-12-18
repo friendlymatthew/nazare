@@ -1,9 +1,65 @@
 use super::{
-    BufferId, Dispatch,
+    BufferId, Dispatch, Relation, RowCount, Rows,
+    compile::Compiler,
+    expr,
     kernel::{Access, KernelBuilder},
-    project,
+    project, scan,
 };
 use anyhow::{Result, ensure};
+
+/// Stable selection composes the incoming row map without moving column data.
+pub(super) fn filter(
+    compiler: &mut Compiler<'_>,
+    grid: crate::query::physical::Grid,
+    predicates: &[&crate::query::expr::Expr],
+) -> Result<Relation> {
+    let input = compiler.context.input;
+    if grid.rows == 0 {
+        expr::validate(compiler, predicates)?;
+        return Ok(input.clone());
+    }
+
+    let bitmap = compiler.scratch(grid.rows.div_ceil(32) as u64 * 4);
+    let offsets = compiler.scratch(grid.blocks() as u64 * 4);
+    let count = compiler.scratch(4);
+    let mut mark = KernelBuilder::new(grid)?;
+    let n = mark.live_count(input.rows.count)?;
+    mark.emit(format_args!("var matched = false; if row < {n} {{"));
+    mark.map_row(input.rows.indices)?;
+    let condition = expr::condition(compiler, predicates, &mut mark)?;
+    mark.emit(format_args!("matched = {condition}; }}"));
+    compiler
+        .dispatches
+        .push(select(mark, "matched", bitmap, offsets)?);
+    scan::prefix(
+        compiler,
+        crate::query::physical::Grid {
+            rows: grid.blocks(),
+            ..grid
+        },
+        offsets,
+        count,
+    )?;
+
+    let indices = compiler.scratch(grid.rows as u64 * 4);
+    let mut scatter = KernelBuilder::new(grid)?;
+    selected(&mut scatter, grid.lanes, bitmap, offsets)?;
+    scatter.map_row(input.rows.indices)?;
+    let source = scatter.source_row;
+    let ids = scatter.bind(indices, Access::ReadWrite)?;
+    scatter.emit(format_args!("{ids}[dst] = {source};"));
+    compiler.dispatches.push(scatter.finish()?);
+
+    Ok(Relation {
+        columns: input.columns.clone(),
+        rows: Rows {
+            capacity: grid.rows,
+            count: RowCount::Computed(count),
+            indices: Some(indices),
+            source_count: Some(input.rows.physical_count()),
+        },
+    })
+}
 
 // all projected columns use the same reservation so their rows stay aligned
 pub(super) fn reserve(

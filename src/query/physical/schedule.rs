@@ -9,8 +9,39 @@ pub struct Grid {
 }
 
 impl Grid {
+    pub(super) fn block(rows: usize) -> Self {
+        Self {
+            rows,
+            lanes: super::scheduler::BLOCK,
+        }
+    }
+
+    /// Block kernels reserve one additional word for the uniform block count.
+    pub(crate) fn check_shared(
+        self,
+        limits: crate::gpu::GpuLimits,
+        words_per_lane: usize,
+        operation: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (self.lanes * words_per_lane + 1) * 4 <= limits.max_workgroup_storage_bytes,
+            "insufficient workgroup memory for {operation}"
+        );
+        Ok(())
+    }
+
     pub fn blocks(self) -> usize {
         self.rows.div_ceil(self.lanes)
+    }
+
+    /// Each successive level consumes one total per block of the previous level.
+    pub(crate) fn levels(self) -> impl Iterator<Item = Grid> {
+        std::iter::successors(Some(self), |grid| {
+            (grid.lanes > 1 && grid.blocks() > 1).then(|| Grid {
+                rows: grid.blocks(),
+                ..*grid
+            })
+        })
     }
 
     pub fn workgroups(self) -> u32 {
@@ -18,30 +49,7 @@ impl Grid {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OrderSource {
-    Projection(usize),
-    GroupKey(ColumnId),
-    State(AccumulatorId),
-    /// Materialize the rounded float64 key from this sum and the row count.
-    Average(AccumulatorId),
-}
-
-impl From<FinalizeExpr> for OrderSource {
-    fn from(value: FinalizeExpr) -> Self {
-        match value {
-            FinalizeExpr::Key(id) => Self::GroupKey(id),
-            FinalizeExpr::State(id) => Self::State(id),
-            FinalizeExpr::Average { sum, .. } => Self::Average(sum),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct OrderColumn {
-    pub source: OrderSource,
-    pub descending: bool,
-}
+pub use crate::query::logical::OrderKey as OrderColumn;
 
 /// A pass compares these keys together, using the previous pass's rank to break ties.
 #[derive(Debug)]
@@ -55,28 +63,6 @@ pub struct OrderSchedule {
     pub passes: Vec<OrderPass>,
     pub grid: Grid,
     pub merge_widths: Vec<u32>,
-}
-
-impl Pipeline<'_> {
-    pub(super) fn output_capacity(&self) -> anyhow::Result<usize> {
-        Ok(match &self.output {
-            Output::Order(schedule) => schedule.grid.rows,
-            Output::Materialize(_) => {
-                let Input::Scan { row_count, .. } = self.input else {
-                    anyhow::bail!("expected scan input")
-                };
-
-                row_count
-            }
-            Output::Aggregate(plan) => match &plan.schedule {
-                AggregateSchedule::Grouped { execution, .. } => match execution {
-                    GroupExecution::Empty => 0,
-                    GroupExecution::Buckets(groups) => groups.output_capacity(),
-                },
-                _ => 1,
-            },
-        })
-    }
 }
 
 #[derive(Debug)]
@@ -133,7 +119,6 @@ pub struct RadixDigit {
 pub struct SortSchedule {
     // least significant digit first, skip radix passes for ordered inputs
     pub digits: Vec<RadixDigit>,
-    pub scans: Vec<Grid>,
 }
 
 #[derive(Debug)]
@@ -216,10 +201,6 @@ pub enum ProjectionOp<'a> {
     Scan {
         values: TempId,
         totals: TempId,
-    },
-    AddOffsets {
-        values: TempId,
-        offsets: TempId,
     },
     Project {
         placement: Placement<'a>,

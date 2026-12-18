@@ -5,14 +5,41 @@ use super::{
 
 use anyhow::{Result, ensure};
 
-pub(super) fn scan(
-    mut scan: KernelBuilder,
-    values: BufferId,
-    totals: BufferId,
-) -> Result<Dispatch> {
+/// Both row selection and radix grouping scan block totals, then propagate
+/// offsets back down. Intermediate totals are private to this operation.
+pub(super) fn prefix(
+    compiler: &mut super::compile::Compiler<'_>,
+    grid: crate::query::physical::Grid,
+    mut values: BufferId,
+    total: BufferId,
+) -> Result<()> {
+    grid.check_shared(compiler.limits, 1, "scan")?;
+    let mut offsets = Vec::new();
+    for level in grid.levels() {
+        let totals = if level.blocks() == 1 {
+            total
+        } else {
+            let buffer = compiler.scratch(level.blocks() as u64 * 4);
+            offsets.push((level, values, buffer));
+            buffer
+        };
+        compiler
+            .dispatches
+            .push(scan(KernelBuilder::new(level)?, values, totals)?);
+        values = totals;
+    }
+    for (level, values, totals) in offsets.into_iter().rev() {
+        compiler
+            .dispatches
+            .push(add_offsets(KernelBuilder::new(level)?, values, totals)?);
+    }
+    Ok(())
+}
+
+fn scan(mut scan: KernelBuilder, values: BufferId, totals: BufferId) -> Result<Dispatch> {
     let lanes = scan.lanes();
     ensure!(
-        lanes.is_power_of_two(),
+        lanes > 1 && lanes.is_power_of_two(),
         "scan requires a power-of-two workgroup size"
     );
 
@@ -50,11 +77,7 @@ pub(super) fn scan(
     scan.finish_blocks(&format!("var<workgroup> prefix: array<u32, {lanes}>;"))
 }
 
-pub(super) fn add_offsets(
-    mut add: KernelBuilder,
-    values: BufferId,
-    totals: BufferId,
-) -> Result<Dispatch> {
+fn add_offsets(mut add: KernelBuilder, values: BufferId, totals: BufferId) -> Result<Dispatch> {
     let lanes = add.lanes();
     let data = add.bind(values, Access::ReadWrite)?;
 

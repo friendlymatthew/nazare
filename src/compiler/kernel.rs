@@ -3,7 +3,7 @@ use std::fmt::{Display, Write};
 
 use anyhow::{Result, ensure};
 
-use super::{BufferId, Dispatch};
+use super::{BufferId, BufferLayout, Dispatch, RowCount};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
@@ -40,6 +40,33 @@ impl KernelBuilder {
         })
     }
 
+    pub fn live_count(&mut self, rows: RowCount) -> Result<String> {
+        Ok(match rows {
+            RowCount::Known(_) => "params[0]".into(),
+            RowCount::Computed(id) => format!("{}[0]", self.bind(id, Access::Read)?),
+        })
+    }
+
+    /// For independent rows only. Workgroup reductions must keep inactive lanes
+    /// participating in barriers and mask their input instead.
+    pub fn guard_rows(&mut self, rows: RowCount) -> Result<()> {
+        if let RowCount::Computed(_) = rows {
+            let count = self.live_count(rows)?;
+            self.emit(format_args!("if row >= {count} {{ continue; }}"));
+        }
+        Ok(())
+    }
+
+    /// Resolve the logical lane once for all column reads and aligned writes.
+    pub fn map_row(&mut self, indices: Option<BufferId>) -> Result<()> {
+        if let Some(indices) = indices {
+            let ids = self.bind(indices, Access::Read)?;
+            self.emit(format_args!("let source = {ids}[row];"));
+            self.source_row = "source";
+        }
+        Ok(())
+    }
+
     pub fn lanes(&self) -> usize {
         self.grid.lanes
     }
@@ -62,6 +89,41 @@ impl KernelBuilder {
         Ok(format!("buf{index}"))
     }
 
+    /// Read a scalar or a low/high word pair at a physical row. The count
+    /// at offset zero occupies one word even though SQL exposes it as u64.
+    pub fn load_fixed(
+        &mut self,
+        layout: BufferLayout,
+        ty: crate::DataType,
+        row: &str,
+    ) -> Result<(String, usize)> {
+        match layout {
+            BufferLayout::Words { values, bits } => {
+                Ok((self.load_at(values, bits, row)?, bits.div_ceil(32) as usize))
+            }
+            BufferLayout::Aggregate {
+                values,
+                offset,
+                stride,
+                is_count,
+            } => {
+                let data = self.bind(values, Access::Read)?;
+                let word = |i| format!("{data}[{row} * {stride}u + {i}u]");
+                if !is_count && ty.fixed_width_bytes() == Some(8) {
+                    Ok((format!("vec2u({}, {})", word(offset), word(offset + 1)), 2))
+                } else {
+                    Ok((word(offset), 1))
+                }
+            }
+            BufferLayout::Constant(Some(value)) if ty.fixed_width_bytes() == Some(8) => {
+                let low = self.parameter(value as u32);
+                let high = self.parameter((value >> 32) as u32);
+                Ok((format!("vec2u({low}, {high})"), 2))
+            }
+            _ => anyhow::bail!("expected a fixed-width buffer"),
+        }
+    }
+
     pub fn load(&mut self, id: BufferId, width: u32) -> Result<String> {
         self.load_at(id, width, self.source_row)
     }
@@ -69,6 +131,11 @@ impl KernelBuilder {
     pub fn load_at(&mut self, id: BufferId, width: u32, row: &str) -> Result<String> {
         let name = self.bind(id, Access::Read)?;
 
+        if width == 64 {
+            return Ok(format!(
+                "vec2u({name}[2u * {row}], {name}[2u * {row} + 1u])"
+            ));
+        }
         if width == 32 {
             return Ok(format!("{name}[{row}]"));
         }

@@ -293,7 +293,7 @@ fn average_sort_keys_match_rust_float64_bits() -> Result<()> {
     let output = gpu.allocate_buffer::<u64>(inputs.len())?.into_raw();
 
     let shader = concat!(
-        include_str!("average.wgsl"),
+        include_str!("../average.wgsl"),
         "
         @group(0) @binding(0) var<storage, read> inputs: array<array<u32, 6>>;
         @group(0) @binding(1) var<storage, read_write> keys: array<vec2u>;
@@ -318,4 +318,141 @@ fn average_sort_keys_match_rust_float64_bits() -> Result<()> {
 
         Ok(())
     })
+}
+
+#[test]
+fn intermediate_projection_retains_deferred_columns_and_shares_preparation() -> Result<()> {
+    use crate::query::logical::{Assignment, ColumnId, LogicalField, LogicalPlan, OrderKey};
+    let gpu = GpuContext::noop();
+    let catalog = numbers(&gpu, 257)?;
+    let stmt = Parser::parse_sql(
+        &GenericDialect,
+        "select a, avg(b) as mean from t group by a order by mean",
+    )?
+    .remove(0);
+    let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
+    let LogicalPlan::OrderBy { input, .. } = &logical else {
+        unreachable!()
+    };
+    let LogicalPlan::Aggregate { outputs, .. } = input.as_ref() else {
+        unreachable!()
+    };
+    let mean = &outputs[1].field;
+    let alias = LogicalField {
+        id: ColumnId::test(99),
+        field_ref: Field {
+            name: "alias".into(),
+            data_type: DataType::Float64,
+        }
+        .into(),
+    };
+    let assignment = Assignment {
+        output: alias.clone(),
+        expr: mean.into(),
+    };
+    let projected = LogicalPlan::Projection {
+        input: Box::new(logical),
+        assignments: vec![assignment],
+    };
+    let ordered = LogicalPlan::OrderBy {
+        input: Box::new(projected),
+        keys: vec![OrderKey {
+            column: alias.id,
+            descending: true,
+        }],
+    };
+    let mut physical = PhysicalPlanner::new(&catalog).plan(&ordered)?;
+    let schemas = physical.schemas()?;
+    assert_eq!(schemas.len(), 4);
+    assert!(schemas[2].indexed && schemas[2].computed);
+    let compiled = compiler::compile(&physical, gpu.limits())?;
+    snapshot::render(&compiled);
+    assert_eq!(compiled.output.columns.len(), 1);
+    assert_eq!(compiled.output.columns[0].field.name, "alias");
+    assert!(matches!(
+        compiled.output.column(alias.id)?.value,
+        compiler::ColumnValue::Average { .. }
+    ));
+    assert_eq!(
+        compiled
+            .dispatches
+            .iter()
+            .filter(|d| d.source.contains("fn average_bits"))
+            .count(),
+        1
+    );
+    physical.root = crate::query::physical::PipelineId(0);
+    let original = compiler::compile(&physical, gpu.limits())?;
+    assert!(original.output.rows.indices.is_none());
+    assert_eq!(original.output.columns.len(), 2);
+    assert!(
+        !original
+            .dispatches
+            .iter()
+            .any(|d| d.source.contains("fn average_bits"))
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn chained_order_composes_permutations_and_preserves_logical_ties() -> Result<()> {
+    use crate::query::logical::LogicalPlan;
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    for rows in [31, 517] {
+        let catalog = numbers(&gpu, rows)?;
+        let stmt = Parser::parse_sql(&GenericDialect, ORDER)?.remove(0);
+        let LogicalPlan::OrderBy { input, mut keys } =
+            optimizer(Binder::new(&catalog).try_bind(&stmt)?)
+        else {
+            unreachable!()
+        };
+        let inner = LogicalPlan::OrderBy {
+            input,
+            keys: keys.split_off(5),
+        };
+        let logical = LogicalPlan::OrderBy {
+            input: Box::new(inner),
+            keys,
+        };
+        let limits = GpuLimits {
+            max_storage_bindings: 6,
+            ..gpu.limits()
+        };
+        let physical = PhysicalPlanner::new(&catalog)
+            .with_limits(limits)
+            .plan(&logical)?;
+        let plan = compiler::compile(&physical, limits)?;
+        let actual = PreparedQuery::new(&gpu, plan)?.execute()?;
+        let baseline = compile(&catalog, ORDER, 6)?;
+        let expected = PreparedQuery::new(&gpu, baseline)?.execute()?;
+        assert_eq!(actual.rows, expected.rows);
+    }
+    Ok(())
+}
+
+#[test]
+fn non_adjacent_dependency_skips_an_unrelated_scan() -> Result<()> {
+    use crate::query::physical::PipelineId;
+    let gpu = GpuContext::noop();
+    let catalog = numbers(&gpu, 16)?;
+    let planner = PhysicalPlanner::new(&catalog);
+    let bind = |sql: &str| -> Result<_> {
+        let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+        Ok(optimizer(Binder::new(&catalog).try_bind(&statement)?))
+    };
+    let ordered = bind("select a from t order by a")?;
+    let other = bind("select sum(b) from t")?;
+    let mut plan = planner.plan(&ordered)?;
+    let baseline = compiler::compile(&plan, gpu.limits())?;
+    plan.pipelines
+        .insert(1, planner.plan(&other)?.pipelines.remove(0));
+    plan.root = PipelineId(2);
+    let compiled = compiler::compile(&plan, gpu.limits())?;
+    assert_eq!(compiled.resources, baseline.resources);
+    assert_eq!(compiled.dispatches, baseline.dispatches);
+    assert_eq!(compiled.output.columns[0].field.name, "a");
+    plan.root = PipelineId(3);
+    assert!(plan.validate().is_err());
+    Ok(())
 }

@@ -75,6 +75,22 @@ impl Expr {
         }
     }
 
+    /// Whether a null operand always makes the result null.
+    pub(super) fn is_strict(&self) -> bool {
+        match self {
+            Self::Column { .. } | Self::Literal(_) => true,
+            Self::Unary { op, expr, .. } => {
+                matches!(op, UnaryOp::Not | UnaryOp::Negate) && expr.is_strict()
+            }
+            Self::Cast { expr, .. } => expr.is_strict(),
+            Self::Binary {
+                left, op, right, ..
+            } => {
+                !matches!(op, BinaryOp::And | BinaryOp::Or) && left.is_strict() && right.is_strict()
+            }
+        }
+    }
+
     pub fn visit_columns(&self, visitor: &mut impl FnMut(ColumnId)) {
         match self {
             Self::Column { id, .. } => visitor(*id),

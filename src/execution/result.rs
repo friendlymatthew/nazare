@@ -1,13 +1,6 @@
 use crate::{
     DataType, IntegerType, ScalarValue,
-    compiler::{
-        AggregateKey, AggregateOutput, AggregateState, BufferId, BufferLayout, OutputColumn,
-        OutputLayout,
-    },
-    query::{
-        logical::ColumnId,
-        physical::{AccumulatorId, FinalizeExpr},
-    },
+    compiler::{AggregateState, BufferId, BufferLayout, ColumnValue, Relation},
     storage::{Dictionary, FieldRef},
 };
 use anyhow::{Context, Result, bail};
@@ -18,7 +11,7 @@ pub struct QueryResult {
     pub rows: Vec<Vec<ScalarValue>>,
 }
 
-pub(super) fn byte_counts(output: &OutputLayout) -> impl Iterator<Item = usize> {
+pub(super) fn byte_counts(output: &Relation) -> impl Iterator<Item = usize> {
     output.layouts().filter_map(|layout| match layout {
         BufferLayout::Utf8 { byte_count, .. } => byte_count.map(|id| id.0),
         _ => None,
@@ -26,13 +19,23 @@ pub(super) fn byte_counts(output: &OutputLayout) -> impl Iterator<Item = usize> 
 }
 
 pub(super) fn output_ranges(
-    output: &OutputLayout,
+    output: &Relation,
     rows: usize,
     bytes: impl Fn(usize) -> Option<u64>,
 ) -> impl Iterator<Item = (usize, Option<u64>)> {
-    let rows = rows as u64;
+    let logical = rows as u64;
+    // Selected IDs may reference any row in the original physical prefix.
+    let physical = match output.rows.source_count {
+        None => logical,
+        Some(crate::compiler::RowCount::Known(n)) => n as u64,
+        Some(crate::compiler::RowCount::Computed(id)) => bytes(id.0).expect("missing source count"),
+    };
 
     output.layouts().flat_map(move |layout| {
+        let rows = match layout {
+            BufferLayout::Words { values, .. } if Some(values) == output.rows.indices => logical,
+            _ => physical,
+        };
         let (first, second) = match layout {
             BufferLayout::Constant(_) => (None, None),
             BufferLayout::Aggregate { values, stride, .. } => {
@@ -57,151 +60,74 @@ pub(super) fn output_ranges(
 }
 
 pub(super) fn decode_rows<'a>(
-    layout: &OutputLayout,
+    layout: &Relation,
     count: usize,
     words: impl Fn(BufferId) -> &'a [u32],
 ) -> Result<QueryResult> {
     let order = layout.order().filter(|_| count > 0).map(&words);
     let indices = (0..count).map(|i| order.map_or(i, |ids| ids[i] as usize));
 
-    match layout {
-        OutputLayout::Projection { columns, .. } => decode_projection(columns, indices, words),
-        OutputLayout::Aggregate {
-            keys,
-            states,
-            outputs,
-            ..
-        } => decode_aggregate(keys, states, outputs, indices, words),
-    }
-}
-
-fn decode_column<'a>(
-    column: &OutputColumn,
-    row: usize,
-    words: &impl Fn(BufferId) -> &'a [u32],
-) -> Result<ScalarValue> {
-    decode_value(
-        column.value.layout,
-        column.field.data_type,
-        column.value.dictionary.as_deref(),
-        row,
-        words,
-    )
-}
-
-fn decode_projection<'a>(
-    columns: &[OutputColumn],
-    indices: impl ExactSizeIterator<Item = usize>,
-    words: impl Fn(BufferId) -> &'a [u32],
-) -> Result<QueryResult> {
-    let fields = columns.iter().map(|column| column.field.clone()).collect();
-    let mut rows = Vec::with_capacity(indices.len());
-
+    let fields = layout.columns.iter().map(|c| c.field.clone()).collect();
+    let mut rows = Vec::with_capacity(count);
+    let mut cache = Vec::<(AggregateState, ScalarValue)>::new();
     for row in indices {
-        let values = columns
+        cache.clear();
+        let mut state = |state: AggregateState| -> Result<ScalarValue> {
+            if let Some((_, v)) = cache.iter().find(|(s, _)| *s == state) {
+                return Ok(v.clone());
+            }
+            let value = decode_value(state.layout, state.data_type, None, row, &words)?;
+            cache.push((state, value.clone()));
+            Ok(value)
+        };
+        let values = layout
+            .columns
             .iter()
-            .map(|column| decode_column(column, row, &words))
+            .map(|column| {
+                let ty = column.field.data_type;
+                match &column.value {
+                    ColumnValue::Stored(value)
+                        if matches!(value.layout, BufferLayout::Aggregate { .. }) =>
+                    {
+                        state(AggregateState {
+                            data_type: ty,
+                            layout: value.layout,
+                        })
+                    }
+                    ColumnValue::Stored(value) => {
+                        decode_value(value.layout, ty, value.dictionary.as_deref(), row, &words)
+                    }
+                    ColumnValue::Average { sum, count } => average(state(*sum)?, state(*count)?),
+                }
+            })
             .collect::<Result<_>>()?;
-
         rows.push(values);
     }
-
     Ok(QueryResult { fields, rows })
 }
 
-fn decode_aggregate<'a>(
-    keys: &[AggregateKey],
-    states: &[AggregateState],
-    outputs: &[AggregateOutput],
-    indices: impl ExactSizeIterator<Item = usize>,
-    words: impl Fn(BufferId) -> &'a [u32],
-) -> Result<QueryResult> {
-    let fields = outputs.iter().map(|output| output.field.clone()).collect();
-    let mut rows = Vec::with_capacity(indices.len());
-    let mut decoded_keys = Vec::with_capacity(keys.len());
-    let mut decoded = Vec::with_capacity(states.len());
+fn average(sum: ScalarValue, count: ScalarValue) -> Result<ScalarValue> {
+    let ScalarValue::U64 {
+        units: count,
+        scale: 0,
+    } = count
+    else {
+        bail!("expected an unsigned row count")
+    };
 
-    for row in indices {
-        decoded.clear();
-
-        for state in states {
-            decoded.push(decode_value(
-                state.layout,
-                state.data_type,
-                None,
-                row,
-                &words,
-            )?);
-        }
-
-        decoded_keys.clear();
-
-        for key in keys {
-            decoded_keys.push((key.id, decode_column(&key.column, row, &words)?));
-        }
-
-        let finalizer = Finalizer {
-            keys: &decoded_keys,
-            states: &decoded,
-        };
-
-        rows.push(
-            outputs
-                .iter()
-                .map(|output| finalizer.evaluate(output.value))
-                .collect::<Result<_>>()?,
-        );
+    if count == 0 {
+        return Ok(ScalarValue::Null(DataType::Float64));
     }
 
-    Ok(QueryResult { fields, rows })
-}
+    let (total, scale) = match sum {
+        ScalarValue::I64 { units, scale } => (units as f64, scale),
+        ScalarValue::U64 { units, scale } => (units as f64, scale),
+        _ => bail!("expected an integer sum"),
+    };
 
-struct Finalizer<'a> {
-    keys: &'a [(ColumnId, ScalarValue)],
-    states: &'a [ScalarValue],
-}
-
-impl Finalizer<'_> {
-    fn state(&self, id: AccumulatorId) -> Result<&ScalarValue> {
-        self.states.get(id.0).context("unknown aggregate state")
-    }
-
-    fn evaluate(&self, expr: FinalizeExpr) -> Result<ScalarValue> {
-        match expr {
-            FinalizeExpr::State(id) => Ok(self.state(id)?.clone()),
-            FinalizeExpr::Average { sum, count } => self.average(sum, count),
-            FinalizeExpr::Key(id) => self
-                .keys
-                .iter()
-                .find(|(key, _)| *key == id)
-                .map(|(_, value)| value.clone())
-                .context("missing group key"),
-        }
-    }
-
-    fn average(&self, sum: AccumulatorId, count: AccumulatorId) -> Result<ScalarValue> {
-        let ScalarValue::U64 {
-            units: count,
-            scale: 0,
-        } = *self.state(count)?
-        else {
-            bail!("expected an unsigned row count")
-        };
-
-        if count == 0 {
-            return Ok(ScalarValue::Null(DataType::Float64));
-        }
-
-        let (total, scale) = match *self.state(sum)? {
-            ScalarValue::I64 { units, scale } => (units as f64, scale),
-            ScalarValue::U64 { units, scale } => (units as f64, scale),
-            _ => bail!("expected an integer sum"),
-        };
-
-        Ok(ScalarValue::F64(
-            total / count as f64 / 10f64.powi(i32::from(scale)),
-        ))
-    }
+    Ok(ScalarValue::F64(
+        total / count as f64 / 10f64.powi(i32::from(scale)),
+    ))
 }
 
 fn decode_value<'a>(
@@ -218,11 +144,12 @@ fn decode_value<'a>(
             values,
             offset,
             stride,
+            is_count,
         } => {
             let data = &words(values)[row * stride..];
 
-            if offset == 0 {
-                ScalarValue::from(u64::from(data[0]))
+            if is_count {
+                ScalarValue::from(u64::from(data[offset]))
             } else if data[0] == 0 {
                 ScalarValue::Null(ty)
             } else {
@@ -306,20 +233,23 @@ mod tests {
 
     #[test]
     fn shared_states_are_decoded_once_per_row() -> Result<()> {
-        let count = AccumulatorId(0);
-        let sum = AccumulatorId(1);
-        let average = FinalizeExpr::Average { sum, count };
-
+        use crate::compiler::{MaterializedColumn, RelationColumn, Rows};
+        use crate::query::logical::ColumnId;
         let state = |kind, offset| AggregateState {
             data_type: DataType::integer(kind, 0),
             layout: BufferLayout::Aggregate {
                 values: BufferId(0),
                 offset,
                 stride: 3,
+                is_count: offset == 0,
             },
         };
 
-        let output = |name: &str, data_type, value| AggregateOutput {
+        let count = state(IntegerType::U64, 0);
+        let sum = state(IntegerType::I64, 1);
+        let average = ColumnValue::Average { sum, count };
+        let output = |id, name: &str, data_type, value| RelationColumn {
+            id: ColumnId::test(id),
             field: Field {
                 name: name.into(),
                 data_type,
@@ -327,26 +257,25 @@ mod tests {
             .into(),
             value,
         };
-
-        let layout = OutputLayout::Aggregate {
-            order: None,
-            keys: Vec::new(),
-            states: vec![state(IntegerType::U64, 0), state(IntegerType::I64, 1)],
-            outputs: vec![
-                output("mean", DataType::Float64, average),
-                output(
-                    "total",
-                    DataType::integer(IntegerType::I64, 0),
-                    FinalizeExpr::State(sum),
-                ),
-                output("again", DataType::Float64, average),
-                output(
-                    "n",
-                    DataType::integer(IntegerType::U64, 0),
-                    FinalizeExpr::State(count),
-                ),
+        let stored = |state: AggregateState| {
+            ColumnValue::Stored(MaterializedColumn {
+                layout: state.layout,
+                dictionary: None,
+            })
+        };
+        let layout = Relation {
+            rows: Rows {
+                indices: None,
+                source_count: None,
+                capacity: 2,
+                count: RowCount::Known(2),
+            },
+            columns: vec![
+                output(0, "mean", DataType::Float64, average.clone()),
+                output(1, "total", sum.data_type, stored(sum)),
+                output(2, "again", DataType::Float64, average),
+                output(3, "n", count.data_type, stored(count)),
             ],
-            row_count: RowCount::Known(2),
         };
 
         let reads = Cell::new(0);

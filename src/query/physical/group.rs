@@ -12,13 +12,46 @@ use super::{
 use crate::{
     DataType, IntegerType,
     query::logical::ColumnId,
-    storage::{Column, ColumnStorage},
+    storage::{Column, ColumnDomain, ColumnStorage},
 };
+
+/// Physical properties needed for key selection, independent of the producer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColumnInfo {
+    pub ty: DataType,
+    pub domain: Option<ColumnDomain>,
+    pub ordered: bool,
+    pub dictionary: bool,
+    pub nullable: bool,
+    pub total: bool,
+}
+
+impl ColumnInfo {
+    pub fn new(ty: DataType) -> Self {
+        Self {
+            ty,
+            domain: None,
+            ordered: false,
+            dictionary: false,
+            nullable: false,
+            total: false,
+        }
+    }
+
+    pub fn scan(column: &Column) -> Self {
+        Self {
+            domain: column.domain(),
+            ordered: column.ordered(),
+            dictionary: matches!(column.storage(), ColumnStorage::Dictionary { .. }),
+            ..Self::new(column.field().data_type)
+        }
+    }
+}
 
 pub(super) struct GroupPlanner<'a> {
     context: SchedulingContext<'a>,
     keys: &'a [ColumnId],
-    columns: Vec<&'a Column>,
+    columns: Vec<ColumnInfo>,
     state_words: usize,
     input_bindings: usize,
     projected_bindings: usize,
@@ -34,7 +67,7 @@ impl<'a> GroupPlanner<'a> {
         states: &AccumulatorSet,
         outputs: &[PhysicalAggregateOutput<'_>],
     ) -> Result<Self> {
-        let mut reads = context.aggregate_reads(input);
+        let mut reads = context.aggregate_reads(input, states);
         let mut columns = Vec::with_capacity(keys.len());
         let (output, projected) = projection(keys, outputs)?;
         let mut key_reads = HashSet::new();
@@ -84,7 +117,7 @@ impl<'a> GroupPlanner<'a> {
             return dense;
         }
 
-        let [first, second] = if self.columns.iter().all(|c| c.ordered()) {
+        let [first, second] = if self.columns.iter().all(|c| c.ordered) {
             [GroupStrategy::Sort, GroupStrategy::Hash]
         } else {
             [GroupStrategy::Hash, GroupStrategy::Sort]
@@ -98,11 +131,7 @@ impl<'a> GroupPlanner<'a> {
     }
 
     fn candidate(&self, strategy: GroupStrategy) -> Result<GroupSchedule> {
-        let aggregate = Grid {
-            rows: self.context.rows,
-            lanes: BLOCK,
-        };
-
+        let aggregate = Grid::block(self.context.rows);
         let (method, buckets) = schedule_method(strategy, self.keys, &self.columns, aggregate)?;
         let words = buckets
             .checked_mul(self.state_words + method.header_words())
@@ -123,10 +152,7 @@ impl<'a> GroupPlanner<'a> {
         Ok(GroupSchedule {
             method,
             aggregate,
-            compact: Grid {
-                rows: buckets,
-                lanes: BLOCK,
-            },
+            compact: Grid::block(buckets),
             output: self.output,
             projected: self.projected.clone(),
         })
@@ -136,19 +162,16 @@ impl<'a> GroupPlanner<'a> {
         let limits = self.context.limits;
 
         // accumulation binds the table and parameters alongside the input buffers
-        let mut bindings = self.input_bindings + 2;
+        let mut bindings = self.input_bindings + 2 + self.context.row_bindings();
 
         if let GroupMethod::Sort(sort) = method {
-            ensure!(
-                (BLOCK + 1) * 4 <= limits.max_workgroup_storage_bytes,
-                "insufficient scan memory"
-            );
-
+            Grid::block(self.context.rows).check_shared(limits, 1, "scan")?;
             bindings += 1; // segment ids
 
             if !sort.digits.is_empty() {
-                // permutation input and a separate six-binding radix scatter
-                bindings = (bindings + 1).max(6);
+                // Radix passes replace the input row map with a sorted one.
+                bindings += usize::from(!self.context.indexed);
+                bindings = bindings.max(6 + usize::from(self.context.computed));
             }
         }
 
@@ -186,15 +209,15 @@ impl GroupStrategy {
     }
 }
 
-pub(super) fn check_key(column: &Column) -> Result<()> {
+pub(super) fn check_key(column: ColumnInfo) -> Result<()> {
     ensure!(
         matches!(
-            column.field().data_type,
+            column.ty,
             DataType::Integer {
                 kind: IntegerType::I32 | IntegerType::U32,
                 ..
             }
-        ) || matches!(column.storage(), ColumnStorage::Dictionary { .. }),
+        ) || column.dictionary,
         "grouping requires a 32-bit integer key or dictionary codes"
     );
 
@@ -237,7 +260,7 @@ pub(super) fn projection(
 pub(super) fn schedule_method(
     strategy: GroupStrategy,
     keys: &[ColumnId],
-    columns: &[&Column],
+    columns: &[ColumnInfo],
     grid: Grid,
 ) -> Result<(GroupMethod, usize)> {
     match strategy {
@@ -247,7 +270,7 @@ pub(super) fn schedule_method(
 
             for column in columns {
                 let domain = column
-                    .domain()
+                    .domain
                     .context("dense grouping requires known key bounds")?;
                 let radix = domain.bucket_count().context("invalid grouping domain")?;
 
@@ -276,10 +299,10 @@ pub(super) fn schedule_method(
         GroupStrategy::Sort => {
             let mut digits = Vec::new();
 
-            if !columns.iter().all(|c| c.ordered()) {
+            if !columns.iter().all(|c| c.ordered) {
                 for (&id, column) in keys.iter().zip(columns).rev() {
                     let (base, span) = column
-                        .domain()
+                        .domain
                         .map_or((0, u32::MAX), |d| (d.min as u32, (d.max - d.min) as u32));
 
                     for bit in 0..(32 - span.leading_zeros()) {
@@ -288,15 +311,7 @@ pub(super) fn schedule_method(
                 }
             }
 
-            let mut scans = vec![grid];
-            let mut level = grid;
-
-            while level.blocks() > 1 {
-                level.rows = level.blocks();
-                scans.push(level);
-            }
-
-            Ok((GroupMethod::Sort(SortSchedule { digits, scans }), grid.rows))
+            Ok((GroupMethod::Sort(SortSchedule { digits }), grid.rows))
         }
         GroupStrategy::Auto => anyhow::bail!("expected a concrete grouping strategy"),
     }

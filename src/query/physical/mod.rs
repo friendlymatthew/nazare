@@ -7,6 +7,7 @@ mod planner;
 mod projection;
 mod schedule;
 mod scheduler;
+mod schema;
 mod validate;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ mod snapshot;
 pub use plan::*;
 pub use planner::PhysicalPlanner;
 pub use schedule::*;
+pub use schema::*;
 
 #[cfg(test)]
 pub(crate) use scheduler::REDUCE_BLOCK;

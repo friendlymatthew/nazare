@@ -83,6 +83,43 @@ fn aggregate_call(item: &ast::SelectItem) -> Option<(&ast::Function, Option<&ast
     }
 }
 
+// Follow direct aliases across derived tables. A grouped SUM or COUNT can
+// be reduced again without introducing a wider input domain.
+fn aggregate_source(input: &LogicalPlan, id: ColumnId) -> Option<&AggregateFunction> {
+    match input {
+        LogicalPlan::OrderBy { input, .. } | LogicalPlan::Filter { input, .. } => {
+            aggregate_source(input, id)
+        }
+        LogicalPlan::Projection { input, assignments } => {
+            let assignment = assignments.iter().find(|a| a.output.id == id)?;
+            let crate::query::expr::Expr::Column { id, .. } = assignment.expr else {
+                return None;
+            };
+            aggregate_source(input, id)
+        }
+        LogicalPlan::Aggregate { outputs, .. } => {
+            let out = outputs.iter().find(|o| o.field.id == id)?;
+            match &out.value {
+                AggregateValue::Function(f) => Some(f),
+                _ => None,
+            }
+        }
+        LogicalPlan::Scan { .. } => None,
+    }
+}
+
+// Only a global aggregate can introduce nulls. Keep COUNT's operand
+// across intervening projections until the planner can inspect its inputs.
+fn has_global_input(input: &LogicalPlan) -> bool {
+    match input {
+        LogicalPlan::Scan { .. } => false,
+        LogicalPlan::Aggregate { keys, .. } => keys.is_empty(),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::OrderBy { input, .. }
+        | LogicalPlan::Projection { input, .. } => has_global_input(input),
+    }
+}
+
 fn bind_aggregate(
     call: &ast::Function,
     input: &LogicalPlan,
@@ -114,19 +151,20 @@ fn bind_aggregate(
     let name = call.name.to_string().to_ascii_lowercase();
 
     if name == "count" {
-        // stored columns are non-nullable, so counting a column needs no data binding
-        match arg {
-            Arg::Wildcard => {}
+        let count = match arg {
+            Arg::Wildcard => AggregateFunction::Count,
             Arg::Expr(ast::Expr::Identifier(id)) => {
-                resolve_column(input, &id.value)?;
+                let field = resolve_column(input, &id.value)?;
+                if has_global_input(input) {
+                    AggregateFunction::CountValid(field.into())
+                } else {
+                    AggregateFunction::Count
+                }
             }
             _ => bail!("count requires * or a column"),
-        }
+        };
 
-        return Ok((
-            AggregateFunction::Count,
-            DataType::integer(IntegerType::U64, 0),
-        ));
+        return Ok((count, DataType::integer(IntegerType::U64, 0)));
     }
 
     let Arg::Expr(arg) = arg else {
@@ -135,8 +173,11 @@ fn bind_aggregate(
 
     let expr = bind_expr(arg, input)?;
     let ty = expr.data_type();
+    let prior_total = matches!(expr, crate::query::expr::Expr::Column { id, .. }
+        if matches!(aggregate_source(input, id), Some(AggregateFunction::Count | AggregateFunction::CountValid(_) | AggregateFunction::Sum(_))));
     let sum_type = ty
         .sum_type()
+        .or_else(|| (prior_total && matches!(name.as_str(), "sum" | "avg")).then_some(ty))
         .context("aggregates require 32-bit integer inputs")?;
 
     Ok(match name.as_str() {

@@ -157,6 +157,20 @@ impl<'a> Binder<'a> {
 
         ensure!(from.joins.is_empty(), "joins are not supported");
 
+        if let ast::TableFactor::Derived {
+            lateral: false,
+            subquery,
+            alias,
+            sample: None,
+        } = &from.relation
+        {
+            ensure!(
+                alias.as_ref().is_none_or(|a| a.columns.is_empty()),
+                "derived column lists are unsupported"
+            );
+            return self.try_bind_query(subquery);
+        }
+
         let ast::TableFactor::Table {
             name,
             alias: None,

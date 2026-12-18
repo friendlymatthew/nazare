@@ -1,4 +1,4 @@
-use super::{CompiledPlan, OutputLayout, Resource, kernel};
+use super::{ColumnValue, CompiledPlan, Resource, kernel};
 use std::fmt::Write;
 
 /// Keep device handles out of snapshots and show each distinct shader only once.
@@ -59,18 +59,15 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
         writeln!(summary, "order: b{}", id.0).unwrap();
     }
 
-    match &plan.output {
-        OutputLayout::Projection { columns, .. } => {
-            for column in columns {
-                let field = &column.field;
-                let value = &column.value;
-
+    for column in &plan.output.columns {
+        let field = &column.field;
+        match &column.value {
+            ColumnValue::Stored(value) => {
                 let encoding = if value.dictionary.is_some() {
                     "dictionary "
                 } else {
                     ""
                 };
-
                 writeln!(
                     summary,
                     "{} {:?}: {encoding}{:?}",
@@ -78,31 +75,11 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
                 )
                 .unwrap();
             }
-        }
-        OutputLayout::Aggregate {
-            keys,
-            states,
-            outputs,
-            ..
-        } => {
-            for key in keys {
+            ColumnValue::Average { sum, count } => {
                 writeln!(
                     summary,
-                    "key {:?} {:?}: {:?}",
-                    key.id, key.column.field.data_type, key.column.value.layout
-                )
-                .unwrap();
-            }
-
-            for (id, state) in states.iter().enumerate() {
-                writeln!(summary, "@{id} {:?}: {:?}", state.data_type, state.layout).unwrap();
-            }
-
-            for output in outputs {
-                writeln!(
-                    summary,
-                    "{} {:?}: {:?}",
-                    output.field.name, output.field.data_type, output.value
+                    "{} {:?}: AVG({:?}, {:?})",
+                    field.name, field.data_type, sum.layout, count.layout
                 )
                 .unwrap();
             }

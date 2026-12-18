@@ -4,7 +4,7 @@ use super::plan::{
     Accumulator, FinalizeExpr, Input, Output, PhysicalPlan, ProjectionSource, ProjectionWrite,
 };
 use super::schedule::{
-    AggregateSchedule, Grid, GroupExecution, OrderSource, Placement, ProjectionOp, ProjectionRows,
+    AggregateSchedule, Grid, GroupExecution, Placement, ProjectionOp, ProjectionRows,
     ProjectionSchedule,
 };
 use crate::{
@@ -39,6 +39,11 @@ impl Display for PhysicalPlan<'_> {
             }
 
             match &pipeline.output {
+                Output::Filter { predicates, .. } => {
+                    for predicate in predicates {
+                        writeln!(f, "  Filter {}", expression(predicate))?;
+                    }
+                }
                 Output::Materialize(plan) => {
                     writeln!(f, "  Materialize")?;
                     projection_schedule(f, &plan.schedule)?;
@@ -113,7 +118,7 @@ impl Display for PhysicalPlan<'_> {
                                         f,
                                         "    Sort radix_passes={} scan_levels={}",
                                         sort.digits.len(),
-                                        sort.scans.len()
+                                        groups.aggregate.levels().count()
                                     )?,
                                 }
 
@@ -159,6 +164,7 @@ impl Display for PhysicalPlan<'_> {
                         write!(f, "      @{id} = ")?;
 
                         match accumulator {
+                            Accumulator::CountValid(id) => writeln!(f, "COUNT(#{})", id.0)?,
                             Accumulator::Count => writeln!(f, "COUNT(*)")?,
                             Accumulator::Sum(id, _) => writeln!(f, "SUM(${})", id.0)?,
                             Accumulator::SumProduct { left, right, .. } => {
@@ -192,26 +198,8 @@ impl Display for PhysicalPlan<'_> {
                         }
 
                         for key in &pass.keys {
-                            if let OrderSource::Average(sum) = key.source {
-                                stage(f, order.grid, format_args!("AverageKey sum=@{}", sum.0))?;
-                            }
-                        }
-
-                        for key in &pass.keys {
                             let direction = if key.descending { "DESC" } else { "ASC" };
-
-                            match key.source {
-                                OrderSource::Projection(index) => {
-                                    writeln!(f, "    output[{index}] {direction}")?
-                                }
-                                OrderSource::GroupKey(id) => {
-                                    writeln!(f, "    #{} {direction}", id.0)?
-                                }
-                                OrderSource::State(id) => writeln!(f, "    @{} {direction}", id.0)?,
-                                OrderSource::Average(sum) => {
-                                    writeln!(f, "    AVG(@{}) {direction}", sum.0)?
-                                }
-                            }
+                            writeln!(f, "    #{} {direction}", key.column.0)?;
                         }
 
                         stage(f, order.grid, "BitonicSort")?;
@@ -274,9 +262,6 @@ fn projection_schedule(f: &mut Formatter<'_>, schedule: &ProjectionSchedule) -> 
             ),
             ProjectionOp::Scan { values, totals } => {
                 format!("Scan t{} totals=t{}", values.0, totals.0)
-            }
-            ProjectionOp::AddOffsets { values, offsets } => {
-                format!("AddOffsets t{} offsets=t{}", values.0, offsets.0)
             }
             ProjectionOp::Project { placement, writes } => {
                 let op = match placement {

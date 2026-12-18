@@ -21,12 +21,18 @@ impl<'a> ProjectionPlanner<'a> {
 
     pub(super) fn plan(
         mut self,
-        fields: impl Iterator<Item = (&'a LogicalField, Option<&'a Expr>)>,
-        scheduler: super::scheduler::ProjectionScheduler<'_, 'a>,
+        fields: impl Iterator<
+            Item = (
+                &'a LogicalField,
+                Option<&'a Expr>,
+                Option<crate::storage::ColumnDomain>,
+            ),
+        >,
+        context: super::scheduler::SchedulingContext<'_>,
         predicates: Vec<&'a Expr>,
     ) -> anyhow::Result<ProjectionPlan<'a>> {
         let outputs = fields
-            .map(|(field, expr)| {
+            .map(|(field, expr, domain)| {
                 let source = match expr {
                     None => self.plan_column(field.id),
                     Some(Expr::Column { id, .. }) => self.plan_column(*id),
@@ -36,12 +42,17 @@ impl<'a> ProjectionPlanner<'a> {
                     }
                 };
 
-                ProjectionOutput { field, source }
+                ProjectionOutput {
+                    field,
+                    source,
+                    domain,
+                }
             })
             .collect();
 
         let expressions = self.expressions.finish();
-        let schedule = scheduler.plan(self.compaction, predicates, &expressions, &self.writes)?;
+        let schedule =
+            context.projection(self.compaction, predicates, &expressions, &self.writes)?;
 
         Ok(ProjectionPlan {
             schedule,

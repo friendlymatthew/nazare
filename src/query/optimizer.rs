@@ -1,8 +1,15 @@
-use std::{collections::HashMap, mem, ops::ControlFlow};
+use std::{
+    collections::{HashMap, HashSet},
+    mem,
+    ops::ControlFlow,
+};
 
 use super::{
     expr::Expr,
-    logical::{AggregateFunction, AggregateValue, ColumnId, LogicalPlan, ScanColumn},
+    logical::{
+        AggregateFunction, AggregateOutput, AggregateValue, Assignment, ColumnId, LogicalPlan,
+        ScanColumn,
+    },
 };
 
 #[derive(Default)]
@@ -41,7 +48,7 @@ pub fn optimizer(mut plan: LogicalPlan) -> LogicalPlan {
         ControlFlow::<()>::Continue(())
     });
 
-    prune_columns(&mut plan, &mut required);
+    plan = prune_columns(plan, &mut required, true);
     eliminate_projection(&mut plan);
 
     plan
@@ -118,49 +125,170 @@ fn eliminate_projection(plan: &mut LogicalPlan) {
     };
 }
 
-// query wide ids let all operators share one growing set of dependencies
-fn prune_columns(plan: &mut LogicalPlan, required: &mut RequiredColumns) {
+// Query-wide IDs let all operators share one growing set of dependencies.
+// All supported aggregates ignore input order. Discard sorts before collecting
+// their keys so columns used only for ordering can also disappear.
+fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: bool) -> LogicalPlan {
+    use LogicalPlan::*;
     match plan {
-        LogicalPlan::OrderBy { input, keys } => {
-            for key in keys {
+        OrderBy { input, keys } => {
+            if !ordered {
+                return prune_columns(*input, required, false);
+            }
+            for key in &keys {
                 required.insert(key.column);
             }
-
-            prune_columns(input, required);
-        }
-        LogicalPlan::Scan { columns, .. } => {
-            columns.retain(|column| required.contains(column.output.id));
-        }
-        LogicalPlan::Aggregate {
-            input,
-            keys,
-            outputs,
-        } => {
-            for key in keys {
-                required.insert(*key);
+            OrderBy {
+                input: Box::new(prune_columns(*input, required, true)),
+                keys,
             }
-
-            for output in outputs {
+        }
+        Scan { table, mut columns } => {
+            columns.retain(|column| required.contains(column.output.id));
+            Scan { table, columns }
+        }
+        Aggregate {
+            input,
+            mut keys,
+            mut outputs,
+        } => {
+            for &key in &keys {
+                required.insert(key);
+            }
+            for output in &outputs {
                 if let AggregateValue::Function(function) = &output.value {
                     required.aggregate(function);
                 }
             }
-
-            prune_columns(input, required);
+            let input = prune_columns(*input, required, false);
+            let input = fuse_aggregate_input(input, &mut keys, &mut outputs);
+            Aggregate {
+                input: Box::new(input),
+                keys,
+                outputs,
+            }
         }
-        LogicalPlan::Filter { input, predicate } => {
+        Filter { input, predicate } => {
             predicate.visit_columns(&mut |id| required.insert(id));
-
-            prune_columns(input, required);
+            Filter {
+                input: Box::new(prune_columns(*input, required, ordered)),
+                predicate,
+            }
         }
-        LogicalPlan::Projection { input, assignments } => {
+        Projection {
+            input,
+            mut assignments,
+        } => {
             assignments.retain(|a| required.contains(a.output.id));
-
-            for assignment in assignments {
+            for assignment in &assignments {
                 assignment.expr.visit_columns(&mut |id| required.insert(id));
             }
+            Projection {
+                input: Box::new(prune_columns(*input, required, ordered)),
+                assignments,
+            }
+        }
+    }
+}
 
-            prune_columns(input, required);
+// Peel projections into aggregate arguments and intervening filters. Group keys
+// still need stored columns, so stop at a projection that computes a key.
+fn fuse_aggregate_input(
+    mut input: LogicalPlan,
+    keys: &mut Vec<ColumnId>,
+    outputs: &mut [AggregateOutput],
+) -> LogicalPlan {
+    let mut predicates: Vec<Expr> = Vec::new();
+    loop {
+        match input {
+            LogicalPlan::Filter {
+                input: child,
+                predicate,
+            } => {
+                predicates.push(predicate);
+                input = *child;
+            }
+            LogicalPlan::Projection {
+                ref assignments,
+                input: child,
+            } if inline_projection(assignments, keys, outputs, &mut predicates) => {
+                input = *child;
+            }
+            _ => break,
+        }
+    }
+    for predicate in predicates.into_iter().rev() {
+        input = LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        };
+    }
+    input
+}
+
+fn inline_projection(
+    assignments: &[Assignment],
+    keys: &mut Vec<ColumnId>,
+    outputs: &mut [AggregateOutput],
+    predicates: &mut [Expr],
+) -> bool {
+    use AggregateFunction::*;
+    let bindings: HashMap<_, _> = assignments.iter().map(|a| (a.output.id, &a.expr)).collect();
+    let source = |key: ColumnId| match bindings.get(&key) {
+        Some(Expr::Column { id, .. }) => Some(*id),
+        _ => None,
+    };
+    if keys.iter().any(|&key| source(key).is_none()) {
+        return false;
+    }
+    // Do not expand a shared computation into an exponentially
+    // growing expression tree across nested projections.
+    let mut used = HashSet::new();
+    let arguments = outputs.iter().filter_map(|o| match &o.value {
+        AggregateValue::Function(f) => f.argument(),
+        _ => None,
+    });
+    for expr in arguments.chain(predicates.iter()) {
+        used.clear();
+        let mut shared = false;
+        expr.visit_columns(&mut |id| {
+            if !matches!(bindings[&id], Expr::Column { .. }) && !used.insert(id) {
+                shared = true;
+            }
+        });
+        if shared {
+            return false;
+        }
+    }
+    for key in keys.iter_mut() {
+        *key = source(*key).unwrap();
+    }
+    // Different aliases may collapse onto the same key.
+    let mut seen = HashSet::new();
+    keys.retain(|id| seen.insert(*id));
+    for output in outputs.iter_mut() {
+        match &mut output.value {
+            AggregateValue::Key(key) => *key = source(*key).unwrap(),
+            AggregateValue::Function(Count) => (),
+            AggregateValue::Function(
+                CountValid(arg) | Sum(arg) | Avg(arg) | Min(arg) | Max(arg),
+            ) => inline(arg, &bindings),
+        }
+    }
+    for predicate in predicates {
+        inline(predicate, &bindings);
+    }
+    true
+}
+
+fn inline(expr: &mut Expr, bindings: &HashMap<ColumnId, &Expr>) {
+    match expr {
+        Expr::Column { id, .. } => *expr = bindings[id].clone(),
+        Expr::Literal(_) => (),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => inline(expr, bindings),
+        Expr::Binary { left, right, .. } => {
+            inline(left, bindings);
+            inline(right, bindings);
         }
     }
 }

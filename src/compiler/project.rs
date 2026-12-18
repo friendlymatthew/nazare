@@ -1,5 +1,6 @@
 use super::{
-    BufferId, BufferLayout, MaterializedColumn, OutputColumn, OutputLayout, RowCount, compact,
+    BufferId, BufferLayout, ColumnValue, MaterializedColumn, Relation, RelationColumn, RowCount,
+    Rows, compact,
     compile::Compiler,
     expr,
     kernel::{Access, KernelBuilder},
@@ -15,7 +16,7 @@ use crate::query::{
 use anyhow::{Context, Result};
 
 struct Projection<'a> {
-    pub columns: Vec<OutputColumn>,
+    pub columns: Vec<RelationColumn>,
     pub writes: Vec<Write<'a>>,
 }
 
@@ -68,7 +69,7 @@ fn destination(
 ) -> (BufferLayout, Write<'static>) {
     match source {
         BufferLayout::Constant(_) | BufferLayout::Aggregate { .. } => {
-            unreachable!("aggregate outputs are terminal")
+            unreachable!("only scan inputs can require projection writes")
         }
         BufferLayout::Words { values: src, bits } => {
             let bytes = compiler.capacity(src);
@@ -132,6 +133,13 @@ fn prepare<'a>(
 
                 value
             }
+            ProjectionWrite::Compute(_) if rows == 0 => {
+                writes.push(Write::Alias);
+                MaterializedColumn {
+                    layout: BufferLayout::Constant(None),
+                    dictionary: None,
+                }
+            }
             ProjectionWrite::Compute(id) => {
                 let expression = *plan
                     .expressions
@@ -157,14 +165,17 @@ fn prepare<'a>(
     let mut columns = Vec::with_capacity(plan.outputs.len());
     for output in &plan.outputs {
         let value = match output.source {
-            ProjectionSource::Existing(id) => compiler.column(id)?.clone(),
-            ProjectionSource::Written(id) => destinations
-                .get(id.0)
-                .context("unknown projection write")?
-                .clone(),
+            ProjectionSource::Existing(id) => compiler.context.input.column(id)?.value.clone(),
+            ProjectionSource::Written(id) => ColumnValue::Stored(
+                destinations
+                    .get(id.0)
+                    .context("unknown projection write")?
+                    .clone(),
+            ),
         };
 
-        columns.push(OutputColumn {
+        columns.push(RelationColumn {
+            id: output.field.id,
             field: output.field.field_ref.clone(),
             value,
         });
@@ -189,23 +200,17 @@ fn emit(
         Write::Copy { src, bits, dst } => {
             let out = kernel.bind(dst, word_access(bits))?;
 
-            if bits == 64 {
-                let src = kernel.bind(src, Access::Read)?;
-
-                kernel.emit(format_args!(
-                    "{out}[2u*{index}] = {src}[2u*row]; {out}[2u*{index}+1u] = {src}[2u*row+1u];"
-                ));
-            } else {
-                let value = kernel.load(src, bits)?;
-
-                if bits == 32 {
-                    kernel.emit(format_args!("{out}[{index}] = {value};"));
-                } else {
+            let value = kernel.load(src, bits)?;
+            match bits {
+                64 => kernel.emit(format_args!(
+                    "{{ let pair = {value}; {out}[2u*{index}] = pair.x; {out}[2u*{index}+1u] = pair.y; }}"
+                )),
+                32 => kernel.emit(format_args!("{out}[{index}] = {value};")),
+                _ => {
                     let lanes = 32 / bits;
-
                     kernel.emit(format_args!(
-                    "atomicOr(&{out}[{index} / {lanes}u], {value} << (({index} % {lanes}u) * {bits}u));"
-                ));
+                        "atomicOr(&{out}[{index} / {lanes}u], {value} << (({index} % {lanes}u) * {bits}u));"
+                    ));
                 }
             }
         }
@@ -218,7 +223,7 @@ pub(super) fn compile<'a>(
     compiler: &mut Compiler<'a>,
     rows: usize,
     plan: &ProjectionPlan<'a>,
-) -> Result<OutputLayout> {
+) -> Result<Relation> {
     let projection = prepare(compiler, rows, plan)?;
     let schedule = &plan.schedule;
 
@@ -239,12 +244,12 @@ pub(super) fn compile<'a>(
     let buffer = |id: TempId| temps[id.0];
 
     for (grid, op) in &schedule.stages {
-        let mut kernel = KernelBuilder::new(*grid)?;
         let dispatch = match *op {
             ProjectionOp::Select {
                 selection,
                 ref predicates,
             } => {
+                let mut kernel = KernelBuilder::new(*grid)?;
                 let predicate = expr::condition(compiler, predicates, &mut kernel)?;
 
                 compact::select(
@@ -255,17 +260,21 @@ pub(super) fn compile<'a>(
                 )?
             }
             ProjectionOp::Scan { values, totals } => {
-                scan::scan(kernel, buffer(values), buffer(totals))?
-            }
-            ProjectionOp::AddOffsets { values, offsets } => {
-                scan::add_offsets(kernel, buffer(values), buffer(offsets))?
+                scan::prefix(compiler, *grid, buffer(values), buffer(totals))?;
+                continue;
             }
             ProjectionOp::Project {
                 ref placement,
                 ref writes,
             } => {
+                let mut kernel = KernelBuilder::new(*grid)?;
+                // Direct writes stay in physical order and inherit the input permutation.
+                kernel.guard_rows(compiler.context.input.rows.count)?;
                 let index = match placement {
-                    Placement::Direct => "row",
+                    Placement::Direct => {
+                        kernel.map_row(compiler.context.input.rows.indices)?;
+                        kernel.source_row
+                    }
                     Placement::Selected(selection) => {
                         compact::selected(
                             &mut kernel,
@@ -291,16 +300,13 @@ pub(super) fn compile<'a>(
                     emit(compiler, &mut kernel, &projection.writes[id.0], index)?;
                 }
 
-                if let Placement::Atomic { local, .. } = placement {
+                if matches!(placement, Placement::Atomic { .. }) {
                     kernel.emit("}");
-
-                    if *local {
-                        kernel.finish_blocks(
-                            "var<workgroup> matches: atomic<u32>; var<workgroup> base: u32;",
-                        )?
-                    } else {
-                        kernel.finish()?
-                    }
+                }
+                if matches!(placement, Placement::Atomic { local: true, .. }) {
+                    kernel.finish_blocks(
+                        "var<workgroup> matches: atomic<u32>; var<workgroup> base: u32;",
+                    )?
                 } else {
                     kernel.finish()?
                 }
@@ -311,13 +317,19 @@ pub(super) fn compile<'a>(
                 lengths,
             } => {
                 let output = projection.text(write)?;
-                compact::text_lengths(kernel, buffer(bitmap), output.src_offsets, buffer(lengths))?
+                compact::text_lengths(
+                    KernelBuilder::new(*grid)?,
+                    buffer(bitmap),
+                    output.src_offsets,
+                    buffer(lengths),
+                )?
             }
             ProjectionOp::ScatterText {
                 write,
                 selection,
                 lengths,
             } => {
+                let mut kernel = KernelBuilder::new(*grid)?;
                 compact::selected(
                     &mut kernel,
                     selection.lanes,
@@ -332,15 +344,24 @@ pub(super) fn compile<'a>(
         compiler.dispatches.push(dispatch);
     }
 
-    let row_count = match schedule.rows {
-        ProjectionRows::Computed(count) => RowCount::Computed(buffer(count)),
-        ProjectionRows::Input => RowCount::Known(rows),
-        ProjectionRows::Empty { .. } => RowCount::Known(0),
+    let input = compiler.context.input.rows;
+    let rows = match schedule.rows {
+        ProjectionRows::Input => input,
+        ProjectionRows::Computed(count) => Rows {
+            capacity: rows,
+            count: RowCount::Computed(buffer(count)),
+            indices: None,
+            source_count: None,
+        },
+        ProjectionRows::Empty { .. } => Rows {
+            capacity: 0,
+            count: RowCount::Known(0),
+            indices: None,
+            source_count: None,
+        },
     };
-
-    Ok(OutputLayout::Projection {
-        order: None,
+    Ok(Relation {
         columns: projection.columns,
-        row_count,
+        rows,
     })
 }

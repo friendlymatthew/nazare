@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 
-use super::{AccumulatorLayout, Reduction, emit_expressions, load_key, sort};
+use super::{AccumulatorLayout, Reduction, emit_expressions, sort};
 use crate::compiler::{
     AggregateKey, AggregateState, BufferId, BufferLayout, RowCount,
     compile::Compiler,
@@ -28,8 +28,7 @@ pub(super) fn compile(
     layout: &AccumulatorLayout,
 ) -> Result<GroupResult> {
     let GroupExecution::Buckets(schedule) = execution else {
-        expr::validate(compiler, &input.predicates)?;
-        expr::validate(compiler, &input.expressions)?;
+        super::validate_input(compiler, input)?;
 
         return Ok(GroupResult {
             keys: Vec::new(),
@@ -71,10 +70,13 @@ struct BucketTable<'a> {
 impl BucketTable<'_> {
     fn accumulate(&self, compiler: &mut Compiler<'_>, input: &AggregateInput<'_>) -> Result<()> {
         let mut kernel = KernelBuilder::new(self.schedule.aggregate)?;
+        kernel.guard_rows(compiler.context.input.rows.count)?;
 
         if let GroupMethod::Sort(plan) = &self.schedule.method {
-            let sorted = sort::compile(compiler, self.keys, plan)?;
+            let sorted = sort::compile(compiler, self.keys, plan, self.schedule.aggregate)?;
             sorted.bind(&mut kernel, self.stride)?;
+        } else {
+            kernel.map_row(compiler.context.input.rows.indices)?;
         }
 
         if !input.predicates.is_empty() {
@@ -92,7 +94,8 @@ impl BucketTable<'_> {
                 kernel.emit("var slot = 0u;");
 
                 for (i, (&id, dim)) in self.keys.iter().zip(dimensions).enumerate() {
-                    let value = load_key(compiler, &mut kernel, id, "row")?;
+                    let source = kernel.source_row;
+                    let value = compiler.load_word(&mut kernel, id, source)?;
                     let base = kernel.parameter(dim.base as u32);
 
                     if i == 0 {
@@ -119,7 +122,7 @@ impl BucketTable<'_> {
         kernel.emit(format_args!("atomicAdd(&{table}[start], 1u);"));
 
         for reduction in &self.layout.reductions {
-            reduction.update_bucket(&mut kernel, &table);
+            reduction.update_bucket(compiler, &mut kernel, &table)?;
         }
 
         compiler.dispatches.push(kernel.finish()?);
@@ -141,8 +144,8 @@ impl BucketTable<'_> {
         kernel.emit("var hash = 2166136261u;");
 
         for (i, &id) in self.keys.iter().enumerate() {
-            let value = load_key(compiler, kernel, id, "row")?;
-            let other = load_key(compiler, kernel, id, "other")?;
+            let value = compiler.load_word(kernel, id, kernel.source_row)?;
+            let other = compiler.load_word(kernel, id, "other")?;
 
             kernel.emit(format_args!(
                 "let key{i} = {value}; hash = (hash ^ key{i}) * 16777619u;"
@@ -150,13 +153,14 @@ impl BucketTable<'_> {
             comparisons.push(format!("key{i} == {other}"));
         }
 
+        let source = kernel.source_row;
         let equal = comparisons.join(" && ");
 
         kernel.emit(format_args!(
             "hash ^= hash >> 16u;
             var slot = hash % {capacity};
             loop {{
-                let claim = atomicCompareExchangeWeak(&{table}[slot * {stride}u], 0u, row + 1u);
+                let claim = atomicCompareExchangeWeak(&{table}[slot * {stride}u], 0u, {source} + 1u);
                 if claim.exchanged {{ break; }}
                 if claim.old_value == 0u {{ continue; }}
                 let other = claim.old_value - 1u;
@@ -215,12 +219,7 @@ impl BucketTable<'_> {
 
                     format!("{digit} + {base}")
                 }
-                _ => load_key(
-                    compiler,
-                    &mut kernel,
-                    id,
-                    &format!("({table}[bucket] - 1u)"),
-                )?,
+                _ => compiler.load_word(&mut kernel, id, &format!("({table}[bucket] - 1u)"))?,
             };
 
             let values = compiler.scratch(capacity as u64 * 4);
@@ -228,7 +227,7 @@ impl BucketTable<'_> {
 
             kernel.emit(format_args!("{out}[dst] = {value};"));
 
-            let mut column = compiler.input_column(id)?.clone();
+            let mut column = compiler.input_column(id)?;
 
             column.value.layout = BufferLayout::Words { values, bits: 32 };
             keys.push(AggregateKey { id, column });
@@ -292,11 +291,18 @@ impl Reduction {
         }
     }
 
-    fn update_bucket(&self, kernel: &mut KernelBuilder, table: &str) {
+    fn update_bucket(
+        &self,
+        compiler: &Compiler<'_>,
+        kernel: &mut KernelBuilder,
+        table: &str,
+    ) -> Result<()> {
         let i = self.offset;
-        let (value, high) = self.input_words(kernel);
+        let (value, high) = self.input_words(compiler, kernel)?;
 
-        if self.op.is_sum() {
+        if self.op.is_count() {
+            kernel.emit(format_args!("atomicAdd(&{table}[start + {i}u], {value});"));
+        } else if self.op.is_sum() {
             // each atomic add observes its own predecessor, so each carry is counted once
             let hi = i + 1;
 
@@ -312,5 +318,6 @@ impl Reduction {
                 "atomicMax(&{table}[start + {i}u], {value} ^ {mask}u);"
             ));
         }
+        Ok(())
     }
 }

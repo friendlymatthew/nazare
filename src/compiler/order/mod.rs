@@ -1,4 +1,3 @@
-mod average;
 mod compare;
 mod sort;
 

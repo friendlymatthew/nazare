@@ -3,12 +3,12 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result, ensure};
 
 use super::{
+    RelationSchema,
     aggregate::AggregatePlanner,
     expr::{ExprRange, literal_domain, result_range, scan_domain},
-    order::OrderPlanner,
     plan::*,
     projection::ProjectionPlanner,
-    scheduler::{ProjectionScheduler, SchedulingContext},
+    scheduler::SchedulingContext,
 };
 use crate::{
     catalog::{Catalog, TableId},
@@ -28,6 +28,7 @@ struct Binding<'a> {
 // defer output planning until the pipeline's consumer is known
 pub(super) struct Rows<'a> {
     input: Input<'a>,
+    intermediate: Option<RelationSchema<'a>>,
     pub(super) predicates: Vec<&'a Expr>,
     fields: Vec<&'a LogicalField>,
     columns: HashMap<ColumnId, Binding<'a>>,
@@ -35,16 +36,75 @@ pub(super) struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
+    fn intermediate(id: PipelineId, schema: &RelationSchema<'a>) -> Self {
+        let columns = schema
+            .columns
+            .iter()
+            .map(|c| {
+                (
+                    c.field.id,
+                    Binding {
+                        definition: None,
+                        domain: c
+                            .info
+                            .domain
+                            .or_else(|| super::expr::integer_bounds(c.field.field_ref.data_type)),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            input: Input::Intermediate { pipeline: id },
+            intermediate: Some(schema.clone()),
+            predicates: Vec::new(),
+            fields: schema.columns.iter().map(|c| c.field).collect(),
+            columns,
+            definitions: BTreeMap::new(),
+        }
+    }
+
     pub(super) fn context(&self, limits: GpuLimits) -> Result<SchedulingContext<'_>> {
+        if let Some(schema) = &self.intermediate {
+            return Ok(SchedulingContext::intermediate(
+                schema,
+                &self.definitions,
+                limits,
+            ));
+        }
         SchedulingContext::new(&self.input, &self.definitions, limits)
     }
 
     pub(super) fn row_count(&self) -> Result<usize> {
+        if let Some(schema) = &self.intermediate {
+            return Ok(schema.capacity);
+        }
         let Input::Scan { row_count, .. } = self.input else {
             anyhow::bail!("unknown input row count")
         };
 
         Ok(row_count)
+    }
+
+    pub(super) fn count_valid(&self, expr: &Expr) -> Result<Accumulator> {
+        // All nullable fields of one global reduction share its contributing count.
+        // Strict expressions are valid exactly when their nullable inputs are.
+        let mut count = Accumulator::Count;
+        let mut valid = true;
+        expr.visit_columns(
+            &mut |id| match self.intermediate.as_ref().and_then(|s| s.column(id)) {
+                Some(column) if column.info.nullable => count = Accumulator::CountValid(id),
+                Some(_) => (),
+                None => valid = false,
+            },
+        );
+        ensure!(valid, "unknown COUNT operand");
+        if count != Accumulator::Count {
+            ensure!(
+                expr.is_strict(),
+                "COUNT over nullable boolean logic is unsupported"
+            );
+        }
+        Ok(count)
     }
 
     pub(super) fn resolve(&mut self, expr: &Expr) -> Result<Option<ColumnDomain>> {
@@ -133,30 +193,96 @@ impl<'a> PhysicalPlanner<'a> {
     where
         'a: 'plan,
     {
-        let (input, keys) = match logical {
-            LogicalPlan::OrderBy { input, keys } => (input.as_ref(), keys.as_slice()),
-            _ => (logical, &[][..]),
-        };
-
-        let pipeline = self.plan_node(input)?;
-        let order = OrderPlanner::new(&pipeline, self.limits).plan(keys)?;
-        let mut pipelines = vec![pipeline];
-
-        if let Some(schedule) = order {
-            pipelines.push(Pipeline {
-                input: Input::Intermediate {
-                    pipeline: PipelineId(0),
-                },
-                definitions: BTreeMap::new(),
-                output: Output::Order(schedule),
-            });
+        // Fuse scan-side projections and filters up to the first blocking operator.
+        let mut stages = Vec::new();
+        let mut node = logical;
+        while let LogicalPlan::OrderBy { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Projection { input, .. } = node
+        {
+            stages.push(node);
+            node = input;
         }
-
-        let plan = PhysicalPlan { pipelines };
-
-        plan.validate()?;
-
-        Ok(plan)
+        let end = stages
+            .iter()
+            .rposition(|op| {
+                matches!(
+                    op,
+                    LogicalPlan::OrderBy { .. } | LogicalPlan::Aggregate { .. }
+                )
+            })
+            .map_or(0, |i| match stages[i] {
+                // Grouping by a derived key requires its materialized value.
+                LogicalPlan::Aggregate { keys, .. }
+                    if keys.is_empty()
+                        || !stages[i + 1..]
+                            .iter()
+                            .any(|op| matches!(op, LogicalPlan::Projection { .. })) =>
+                {
+                    i
+                }
+                _ => i + 1,
+            });
+        let base = stages.get(end).copied().unwrap_or(node);
+        let pipeline = self.plan_node(base)?;
+        stages.truncate(end);
+        let mut schemas = vec![pipeline.schema(&[])?];
+        let mut pipelines = vec![pipeline];
+        let mut filters = Vec::new();
+        let mut stages = stages.into_iter().rev().peekable();
+        while let Some(stage) = stages.next() {
+            let id = PipelineId(pipelines.len() - 1);
+            let schema = &schemas[id.0];
+            if let LogicalPlan::Filter { predicate, .. } = stage {
+                filters.push(predicate);
+                if matches!(
+                    stages.peek(),
+                    Some(LogicalPlan::Filter { .. } | LogicalPlan::Aggregate { .. })
+                ) {
+                    continue;
+                }
+            }
+            let mut rows = Rows::intermediate(id, schema);
+            for predicate in filters.drain(..) {
+                rows.resolve(predicate)?;
+                rows.predicates.push(predicate);
+            }
+            let output = match stage {
+                LogicalPlan::Filter { .. } => {
+                    let grid = rows.context(self.limits)?.filter_grid(&rows.predicates)?;
+                    Output::Filter {
+                        grid,
+                        predicates: std::mem::take(&mut rows.predicates),
+                    }
+                }
+                LogicalPlan::OrderBy { keys, .. } => {
+                    let Some(schedule) = schema.schedule_order(keys, self.limits)? else {
+                        continue;
+                    };
+                    Output::Order(schedule)
+                }
+                LogicalPlan::Projection { assignments, .. } => {
+                    self.bind_projection(&mut rows, assignments)?;
+                    self.materialize(&mut rows)?
+                }
+                LogicalPlan::Aggregate { keys, outputs, .. } => {
+                    Output::Aggregate(AggregatePlanner::new(keys, &mut rows).plan(
+                        outputs,
+                        self.grouping,
+                        self.limits,
+                    )?)
+                }
+                _ => unreachable!(),
+            };
+            let pipeline = rows.finish(output);
+            schemas.push(pipeline.schema(&schemas)?);
+            pipelines.push(pipeline);
+        }
+        Ok(PhysicalPlan {
+            root: PipelineId(pipelines.len() - 1),
+            pipelines,
+        })
     }
 
     fn plan_node(&self, node: &'a LogicalPlan) -> Result<Pipeline<'a>> {
@@ -168,21 +294,25 @@ impl<'a> PhysicalPlanner<'a> {
             } => self.plan_aggregate(input, keys, outputs),
             _ => {
                 let mut rows = self.plan_rows(node)?;
-                let predicates = std::mem::take(&mut rows.predicates);
-                let compaction = (!predicates.is_empty()).then_some(self.compaction);
-
-                let fields = rows
-                    .fields
-                    .iter()
-                    .map(|&field| (field, rows.columns[&field.id].definition));
-
-                let scheduler = ProjectionScheduler::new(rows.context(self.limits)?);
-                let projection =
-                    ProjectionPlanner::new(compaction).plan(fields, scheduler, predicates)?;
-
-                Ok(rows.finish(Output::Materialize(projection)))
+                let output = self.materialize(&mut rows)?;
+                Ok(rows.finish(output))
             }
         }
+    }
+
+    fn materialize(&self, rows: &mut Rows<'a>) -> Result<Output<'a>> {
+        let predicates = std::mem::take(&mut rows.predicates);
+        let compaction = (!predicates.is_empty()).then_some(self.compaction);
+        let fields = rows.fields.iter().map(|&field| {
+            let binding = &rows.columns[&field.id];
+            (field, binding.definition, binding.domain)
+        });
+        let projection = ProjectionPlanner::new(compaction).plan(
+            fields,
+            rows.context(self.limits)?,
+            predicates,
+        )?;
+        Ok(Output::Materialize(projection))
     }
 
     fn plan_rows(&self, node: &'a LogicalPlan) -> Result<Rows<'a>> {
@@ -190,12 +320,14 @@ impl<'a> PhysicalPlanner<'a> {
             LogicalPlan::Scan { table, columns } => self.plan_scan(*table, columns),
             LogicalPlan::Filter { input, predicate } => self.plan_filter(input, predicate),
             LogicalPlan::Projection { input, assignments } => {
-                self.plan_projection(input, assignments)
+                let mut rows = self.plan_rows(input)?;
+                self.bind_projection(&mut rows, assignments)?;
+                Ok(rows)
             }
             LogicalPlan::Aggregate { .. } => {
-                anyhow::bail!("cannot apply another operator after aggregation")
+                anyhow::bail!("cannot fuse aggregation into a scan")
             }
-            LogicalPlan::OrderBy { .. } => anyhow::bail!("order by must be the final operator"),
+            LogicalPlan::OrderBy { .. } => anyhow::bail!("cannot fuse order by into a scan"),
         }
     }
 
@@ -220,12 +352,7 @@ impl<'a> PhysicalPlanner<'a> {
         Ok(rows)
     }
 
-    fn plan_projection(
-        &self,
-        input: &'a LogicalPlan,
-        assignments: &'a [Assignment],
-    ) -> Result<Rows<'a>> {
-        let mut rows = self.plan_rows(input)?;
+    fn bind_projection(&self, rows: &mut Rows<'a>, assignments: &'a [Assignment]) -> Result<()> {
         rows.fields.clear();
 
         for assignment in assignments {
@@ -258,7 +385,7 @@ impl<'a> PhysicalPlanner<'a> {
             rows.fields.push(field);
         }
 
-        Ok(rows)
+        Ok(())
     }
 
     fn plan_scan(&self, table_id: TableId, columns: &'a [ScanColumn]) -> Result<Rows<'a>> {
@@ -297,6 +424,7 @@ impl<'a> PhysicalPlanner<'a> {
         }
 
         Ok(Rows {
+            intermediate: None,
             input: Input::Scan {
                 columns: physical_columns,
                 row_count: table.row_count(),
@@ -312,7 +440,7 @@ impl<'a> PhysicalPlanner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::physical::{OrderSource, ProjectionOp, ProjectionRows};
+    use crate::query::physical::{ProjectionOp, ProjectionRows};
     use crate::{
         DataType, IntegerType,
         gpu::GpuContext,
@@ -348,6 +476,82 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_fuses_nested_projections_predicates_and_ignores_input_order() -> Result<()> {
+        let catalog = places()?;
+        let planner = PhysicalPlanner::new(&catalog);
+        for sql in [
+            "select sum(v + 1) from (select population as v from
+             (select population from places group by population) t where population > 1) u",
+            "select sum(v) from (select population + 1 as v from
+             (select population from places group by population) t where population > 1 order by v) u",
+            "select sum(v) from (select x + 1 as v from
+             (select population as x from places group by population) t) u where v > 1",
+        ] {
+            let logical = optimize(&catalog, sql)?;
+            let plan = planner.plan(&logical)?;
+            assert_eq!(plan.pipelines.len(), 2, "{sql}");
+            let Output::Aggregate(aggregate) = &plan.pipelines[1].output else { panic!("{sql}") };
+            assert_eq!(aggregate.schedule.input().predicates.len(), 1);
+            assert_eq!(aggregate.schedule.input().expressions.len(), 1);
+            plan.validate()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouping_keeps_computed_keys_and_final_order_only() -> Result<()> {
+        let catalog = places()?;
+        let planner = PhysicalPlanner::new(&catalog);
+        let logical = optimize(
+            &catalog,
+            "select bucket, count(*) from
+            (select population % 3 as bucket, city from places order by city) t
+            group by bucket order by bucket",
+        )?;
+        let plan = planner.plan(&logical)?;
+        assert_eq!(plan.pipelines.len(), 3);
+        assert!(matches!(plan.pipelines[0].output, Output::Materialize(_)));
+        assert!(matches!(plan.pipelines[1].output, Output::Aggregate(_)));
+        assert!(matches!(plan.pipelines[2].output, Output::Order(_)));
+        let Input::Scan { columns, .. } = &plan.pipelines[0].input else {
+            panic!()
+        };
+        assert_eq!(columns.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_filter_preserves_storage_and_validates_its_grid() -> Result<()> {
+        let catalog = places()?;
+        let logical = optimize(
+            &catalog,
+            "select city from
+            (select city, population from places order by city) t where population > 3000000",
+        )?;
+        let mut plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        let schemas = plan.schemas()?;
+        let filter = plan
+            .pipelines
+            .iter()
+            .position(|p| matches!(p.output, Output::Filter { .. }))
+            .unwrap();
+        let schema = &schemas[filter];
+        assert!(schema.indexed && schema.computed);
+        assert_eq!(schema.capacity, 2);
+        assert_eq!(schema.columns.len(), schemas[filter - 1].columns.len());
+        for (a, b) in schema.columns.iter().zip(&schemas[filter - 1].columns) {
+            assert_eq!(a.identity, b.identity);
+            assert_eq!(a.storage, b.storage);
+        }
+        let Output::Filter { grid, .. } = &mut plan.pipelines[filter].output else {
+            unreachable!()
+        };
+        grid.rows -= 1;
+        assert!(plan.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn order_by_resolves_final_outputs_after_projection_folding() -> Result<()> {
         let catalog = places()?;
         let planner = PhysicalPlanner::new(&catalog);
@@ -370,8 +574,8 @@ mod tests {
         Pipeline 1
           Read pipeline 0
           OrderBy
-            output[0] ASC
-            output[1] DESC
+            #3 ASC
+            #4 DESC
             BitonicSort rows=2 lanes=2 groups=1
         ");
 
@@ -439,7 +643,7 @@ mod tests {
             panic!("expected order pipeline")
         };
 
-        order.passes[0].keys[0].source = OrderSource::Projection(1);
+        order.passes[0].keys[0].column = ColumnId(u32::MAX);
         assert!(plan.validate().is_err());
 
         let limits = GpuLimits {
@@ -950,22 +1154,20 @@ mod tests {
           Read pipeline 0
           OrderBy
             Pass 0
-            @1 ASC
-            #0 ASC
-            @0 ASC
+            #3 ASC
+            #2 ASC
+            #5 ASC
             BitonicSort rows=4 lanes=4 groups=1
             Pass 1
-            AverageKey sum=@1 rows=4 lanes=4 groups=1
-            AVG(@1) DESC
+            #4 DESC
             BitonicSort rows=4 lanes=4 groups=1
         ");
 
-        // Count is available as a state, but cannot supply the sum for an average.
         let Output::Order(order) = &mut plan.pipelines[1].output else {
             panic!("expected order pipeline")
         };
 
-        order.passes[1].keys[0].source = OrderSource::Average(AccumulatorId(0));
+        order.passes[1].keys[0].column = ColumnId(u32::MAX);
         assert!(plan.validate().is_err());
 
         limits.max_storage_bindings = 4;

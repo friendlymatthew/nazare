@@ -16,6 +16,8 @@ pub struct PipelineId(pub usize);
 #[derive(Debug)]
 pub struct PhysicalPlan<'a> {
     pub pipelines: Vec<Pipeline<'a>>,
+    /// The pipeline whose relation is returned to the caller.
+    pub root: PipelineId,
 }
 
 /// operations that share one input stream without materializing intermediate rows
@@ -33,9 +35,8 @@ pub enum Input<'a> {
         columns: Vec<PhysicalColumn<'a>>,
         row_count: usize,
     },
-    Intermediate {
-        pipeline: PipelineId,
-    },
+    /// The producer must precede this pipeline in the plan.
+    Intermediate { pipeline: PipelineId },
 }
 
 #[derive(Debug)]
@@ -48,6 +49,11 @@ pub struct PhysicalColumn<'a> {
 pub enum Output<'a> {
     Aggregate(AggregatePlan<'a>),
     Materialize(ProjectionPlan<'a>),
+    /// Preserve column storage and compact matching physical row IDs in logical order.
+    Filter {
+        grid: super::Grid,
+        predicates: Vec<&'a Expr>,
+    },
     /// Preserve the input buffers and produce a permutation of their row IDs.
     Order(super::OrderSchedule),
 }
@@ -73,6 +79,7 @@ pub enum ProjectionWrite {
 pub struct ProjectionOutput<'a> {
     pub field: &'a LogicalField,
     pub source: ProjectionSource,
+    pub(super) domain: Option<crate::storage::ColumnDomain>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +100,7 @@ pub struct AggregatePlan<'a> {
 pub struct ExprId(pub usize);
 
 /// identifies a computation independently of its eventual buffer offset
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AccumulatorId(pub usize);
 
 /// unique states in accumulator id order with the contributing row count first
@@ -133,6 +140,7 @@ impl AccumulatorSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accumulator {
     Count,
+    CountValid(ColumnId),
     Sum(ExprId, DataType),
     /// Multiply two words directly into the sum, without a temporary column.
     SumProduct {
@@ -147,12 +155,16 @@ pub enum Accumulator {
 impl Accumulator {
     pub fn data_type(self) -> DataType {
         match self {
-            Self::Count => DataType::integer(IntegerType::U64, 0),
+            Self::Count | Self::CountValid(_) => DataType::integer(IntegerType::U64, 0),
             Self::Sum(_, ty)
             | Self::SumProduct { data_type: ty, .. }
             | Self::Min(_, ty)
             | Self::Max(_, ty) => ty,
         }
+    }
+
+    pub(crate) fn is_count(self) -> bool {
+        matches!(self, Self::Count | Self::CountValid(_))
     }
 
     pub(crate) fn is_sum(self) -> bool {
@@ -170,7 +182,7 @@ pub struct PhysicalAggregateOutput<'a> {
     pub value: FinalizeExpr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FinalizeExpr {
     Key(ColumnId),
     State(AccumulatorId),

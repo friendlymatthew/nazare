@@ -57,7 +57,7 @@ pub(super) fn literal_domain(value: &ScalarValue) -> Option<ColumnDomain> {
     })
 }
 
-fn integer_bounds(ty: DataType) -> Option<ColumnDomain> {
+pub(super) fn integer_bounds(ty: DataType) -> Option<ColumnDomain> {
     let DataType::Integer { kind, .. } = ty else {
         return None;
     };

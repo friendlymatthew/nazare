@@ -1,24 +1,10 @@
 use anyhow::{Result, bail, ensure};
 
-use super::{BufferId, BufferLayout, MaterializedColumn, compile::Compiler, kernel::KernelBuilder};
+use super::{compile::Compiler, kernel::KernelBuilder};
 use crate::{
-    DataType, IntegerType, ScalarValue,
+    DataType, ScalarValue,
     query::expr::{BinaryOp, Expr, UnaryOp},
 };
-
-fn column(compiler: &Compiler<'_>, id: crate::query::logical::ColumnId) -> Result<(BufferId, u32)> {
-    let MaterializedColumn {
-        layout: BufferLayout::Words { values, bits },
-        dictionary: None,
-    } = compiler.column(id)?
-    else {
-        bail!("text predicates are not supported yet")
-    };
-
-    ensure!(*bits <= 32, "unsupported filter width: {bits}");
-
-    Ok((*values, *bits))
-}
 
 fn literal(value: &ScalarValue) -> Result<u32> {
     Ok(match value {
@@ -31,53 +17,12 @@ fn literal(value: &ScalarValue) -> Result<u32> {
 
 // a plan without dispatches must still reject unsupported scalar expressions
 pub(super) fn validate(compiler: &Compiler<'_>, expressions: &[&Expr]) -> Result<()> {
-    for &expr in expressions {
-        match expr {
-            Expr::Column { id, .. } => {
-                if let Some(definition) = compiler.definitions.get(id) {
-                    validate(compiler, &[definition])?;
-                } else {
-                    column(compiler, *id)?;
-                }
-            }
-            Expr::Literal(value) => {
-                literal(value)?;
-            }
-            Expr::Unary {
-                op: UnaryOp::Not,
-                expr,
-                ..
-            } => validate(compiler, &[expr])?,
-            Expr::Binary { left, right, .. } => validate(compiler, &[left, right])?,
-            _ => bail!("unsupported filter expression: {expr:?}"),
-        }
-
-        word_type(expr.data_type())?;
+    // Run the same lowering checks as a populated input without dispatching.
+    let mut kernel = KernelBuilder::new(crate::query::physical::Grid { rows: 0, lanes: 1 })?;
+    for expr in expressions {
+        lower(expr, compiler, &mut kernel)?;
     }
-
     Ok(())
-}
-
-enum WordType {
-    Signed,
-    Unsigned,
-    Boolean,
-}
-
-fn word_type(ty: DataType) -> Result<WordType> {
-    Ok(match ty {
-        DataType::Integer {
-            kind: IntegerType::I32,
-            ..
-        }
-        | DataType::Date => WordType::Signed,
-        DataType::Integer {
-            kind: IntegerType::U32,
-            ..
-        } => WordType::Unsigned,
-        DataType::Boolean => WordType::Boolean,
-        _ => bail!("unsupported scalar type: {ty:?}"),
-    })
 }
 
 pub(super) fn condition(
@@ -98,19 +43,61 @@ pub(super) fn lower_word(
     kernel: &mut KernelBuilder,
 ) -> Result<String> {
     let value = lower(expr, compiler, kernel)?;
-    encode_word(&value, expr.data_type())
+    Ok(match expr.data_type() {
+        DataType::Boolean => format!("select(0u, 1u, {value})"),
+        ty if ty.is_signed_integer() || ty == DataType::Date => format!("bitcast<u32>({value})"),
+        _ => value,
+    })
+}
+
+/// Counts are stored as one unsigned word, other 64-bit integers as a pair.
+pub(super) fn wide_integer(
+    expr: &Expr,
+    compiler: &Compiler<'_>,
+    kernel: &mut KernelBuilder,
+) -> Result<String> {
+    let bits = match expr {
+        Expr::Literal(ScalarValue::I64 { units, .. }) => *units as u64,
+        Expr::Literal(ScalarValue::U64 { units, .. }) => *units,
+        Expr::Column { id, data_type } => {
+            if let Some(definition) = compiler.context.definitions.get(id) {
+                return wide_integer(definition, compiler, kernel);
+            }
+            let layout = compiler.column(*id)?.layout;
+            if compiler.context.input.rows.capacity == 0 {
+                return Ok("vec2u(0u)".into());
+            }
+            let (value, width) = kernel.load_fixed(layout, *data_type, kernel.source_row)?;
+            return Ok(if width == 1 {
+                format!("vec2u({value}, 0u)")
+            } else {
+                value
+            });
+        }
+        _ => bail!("expected a stored 64-bit integer or literal"),
+    };
+    let low = kernel.parameter(bits as u32);
+    let high = kernel.parameter((bits >> 32) as u32);
+    Ok(format!("vec2u({low}, {high})"))
 }
 
 fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Result<String> {
+    let ty = expr.data_type();
+    ensure!(
+        ty != DataType::Utf8,
+        "text predicates are not supported yet"
+    );
+    ensure!(
+        ty.fixed_width_bytes() == Some(4),
+        "unsupported scalar type: {ty:?}"
+    );
     let word = match expr {
         Expr::Column { id, .. } => {
-            if let Some(definition) = compiler.definitions.get(id) {
+            if let Some(definition) = compiler.context.definitions.get(id) {
                 return lower(definition, compiler, kernel);
             }
 
-            let (values, bits) = column(compiler, *id)?;
-
-            kernel.load(values, bits)?
+            compiler.load_word(kernel, *id, kernel.source_row)?
         }
         Expr::Literal(value) => kernel.parameter(literal(value)?),
         Expr::Unary {
@@ -140,6 +127,25 @@ fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Re
                 BinaryOp::Or => "||",
             };
 
+            let operand = left.data_type();
+            if matches!(operand, DataType::Integer { .. }) && operand.fixed_width_bytes() == Some(8)
+            {
+                let lhs = wide_integer(left, compiler, kernel)?;
+                let rhs = wide_integer(right, compiler, kernel)?;
+                let signed = operand.is_signed_integer();
+                kernel.include(
+                    "
+fn compare_integer(a: vec2u, b: vec2u, is_signed: bool) -> i32 {
+    let mask = select(0u, 0x80000000u, is_signed);
+    if a.y != b.y { return select(1, -1, (a.y ^ mask) < (b.y ^ mask)); }
+    return i32(a.x > b.x) - i32(a.x < b.x);
+}",
+                );
+                return Ok(format!(
+                    "(compare_integer({lhs}, {rhs}, {signed}) {token} 0)"
+                ));
+            }
+
             let lhs = lower(left, compiler, kernel)?;
             let rhs = lower(right, compiler, kernel)?;
 
@@ -148,17 +154,9 @@ fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Re
         _ => bail!("unsupported filter expression: {expr:?}"),
     };
 
-    Ok(match word_type(expr.data_type())? {
-        WordType::Signed => format!("i32({word})"),
-        WordType::Unsigned => word,
-        WordType::Boolean => format!("({word} != 0u)"),
-    })
-}
-
-fn encode_word(value: &str, ty: DataType) -> Result<String> {
-    Ok(match word_type(ty)? {
-        WordType::Boolean => format!("select(0u, 1u, {value})"),
-        WordType::Signed => format!("bitcast<u32>({value})"),
-        WordType::Unsigned => value.to_owned(),
+    Ok(match ty {
+        DataType::Boolean => format!("({word} != 0u)"),
+        ty if ty.is_signed_integer() || ty == DataType::Date => format!("i32({word})"),
+        _ => word,
     })
 }

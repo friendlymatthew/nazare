@@ -3,16 +3,16 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
-use super::{aggregate, order, project};
+use super::{ColumnValue, Relation, RelationColumn, Rows, aggregate, order, project};
 use crate::{
     DataType,
     gpu::{GpuLimits, RawBuffer},
     query::{
         expr::Expr,
         logical::ColumnId,
-        physical::{FinalizeExpr, Input, Output, PhysicalPlan, Pipeline},
+        physical::{Grid, Input, Output, PhysicalColumn, PhysicalPlan, Pipeline},
     },
     storage::{Column, ColumnBuffers, ColumnStorage, Dictionary, FieldRef},
 };
@@ -22,7 +22,7 @@ pub struct CompiledPlan {
     pub resources: Vec<Resource>,
     /// ordered by execution dependency
     pub dispatches: Vec<Dispatch>,
-    pub output: OutputLayout,
+    pub output: Relation,
 }
 
 /// index into the compiled plan's resources
@@ -60,37 +60,15 @@ pub struct Dispatch {
 }
 
 #[derive(Debug)]
-pub enum OutputLayout {
-    Projection {
-        columns: Vec<OutputColumn>,
-        row_count: RowCount,
-        order: Option<BufferId>,
-    },
-    Aggregate {
-        keys: Vec<AggregateKey>,
-        states: Vec<AggregateState>,
-        outputs: Vec<AggregateOutput>,
-        row_count: RowCount,
-        order: Option<BufferId>,
-    },
-}
-
-#[derive(Debug)]
 pub struct AggregateKey {
     pub id: ColumnId,
     pub column: OutputColumn,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AggregateState {
     pub data_type: DataType,
     pub layout: BufferLayout,
-}
-
-#[derive(Debug)]
-pub struct AggregateOutput {
-    pub field: FieldRef,
-    pub value: FinalizeExpr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +99,8 @@ pub enum BufferLayout {
         values: BufferId,
         offset: usize,
         stride: usize,
+        /// Counts occupy one word and remain zero on empty input.
+        is_count: bool,
     },
     /// fixed values, packed integers or dictionary codes
     Words { values: BufferId, bits: u32 },
@@ -148,71 +128,54 @@ impl BufferLayout {
     }
 }
 
-impl OutputLayout {
-    /// GPU permutation of result rows, shared by all output columns.
-    pub fn order(&self) -> Option<BufferId> {
-        match self {
-            Self::Projection { order, .. } | Self::Aggregate { order, .. } => *order,
-        }
-    }
-
-    pub fn row_count(&self) -> RowCount {
-        match self {
-            Self::Projection { row_count, .. } | Self::Aggregate { row_count, .. } => *row_count,
-        }
-    }
-
-    /// enumerate storage independently of the number of user-visible results
-    pub(crate) fn layouts(&self) -> impl Iterator<Item = BufferLayout> {
-        let (columns, states, keys): (&[OutputColumn], &[AggregateState], &[AggregateKey]) =
-            match self {
-                Self::Projection { columns, .. } => (columns, &[], &[]),
-                Self::Aggregate { states, keys, .. } => (&[], states, keys),
-            };
-
-        columns
-            .iter()
-            .map(|c| c.value.layout)
-            .chain(keys.iter().map(|key| key.column.value.layout))
-            .chain(states.iter().map(|s| s.layout))
-            .chain(
-                self.order()
-                    .map(|values| BufferLayout::Words { values, bits: 32 }),
-            )
-    }
-
-    pub fn buffers(&self) -> impl Iterator<Item = BufferId> {
-        let count = match self.row_count() {
-            RowCount::Known(_) => None,
-            RowCount::Computed(id) => Some(id),
-        };
-
-        count
-            .into_iter()
-            .chain(self.layouts().flat_map(BufferLayout::buffers))
-    }
-}
-
 pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPlan> {
-    plan.validate()?;
-
-    let mut compiler = Compiler {
-        limits,
-        columns: HashMap::new(),
-        definitions: &BTreeMap::new(),
-        existing: HashMap::new(),
-        resources: Vec::new(),
-        dispatches: Vec::new(),
-    };
-
-    let mut output = None;
-    for pipeline in &plan.pipelines {
-        output = Some(compiler.compile_pipeline(pipeline, output)?);
+    let schemas = plan.schemas()?;
+    let mut resources = Vec::new();
+    let mut dispatches = Vec::new();
+    let mut inputs = ScanBuffers::default();
+    let mut averages = HashMap::new();
+    let mut relations: Vec<Option<Relation>> = vec![None; plan.pipelines.len()];
+    // Validate the whole graph, but only dispatch producers needed by the root.
+    let mut needed = vec![false; plan.pipelines.len()];
+    needed[plan.root.0] = true;
+    for (i, pipeline) in plan.pipelines.iter().enumerate().rev() {
+        if needed[i]
+            && let Input::Intermediate { pipeline: source } = pipeline.input
+        {
+            needed[source.0] = true;
+        }
     }
+    for (i, (pipeline, schema)) in plan.pipelines.iter().zip(schemas).enumerate() {
+        if !needed[i] {
+            continue;
+        }
+        let scan;
+        let input = match &pipeline.input {
+            Input::Scan { columns, row_count } => {
+                scan = inputs.relation(columns, *row_count, &mut resources)?;
+                &scan
+            }
+            Input::Intermediate { pipeline: source } => relations[source.0]
+                .as_ref()
+                .context("missing input relation")?,
+        };
+        let mut compiler = Compiler {
+            limits,
+            context: PipelineContext {
+                input,
+                definitions: &pipeline.definitions,
+            },
+            averages: &mut averages,
+            resources: &mut resources,
+            dispatches: &mut dispatches,
+        };
+        relations[i] = Some(compiler.compile_pipeline(pipeline, schema.capacity)?);
+    }
+    let output = relations[plan.root.0]
+        .take()
+        .context("missing result relation")?;
 
-    let output = output.context("missing pipeline output")?;
-
-    for dispatch in &compiler.dispatches {
+    for dispatch in &dispatches {
         let bindings = dispatch.bindings.len() + usize::from(!dispatch.parameters.is_empty());
         ensure!(
             bindings <= limits.max_storage_bindings,
@@ -222,64 +185,75 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
     }
 
     Ok(CompiledPlan {
-        resources: compiler.resources,
-        dispatches: compiler.dispatches,
+        resources,
+        dispatches,
         output,
     })
 }
 
-pub(super) struct Compiler<'a> {
-    existing: HashMap<&'a RawBuffer, BufferId>,
-    pub(super) limits: GpuLimits,
-    columns: HashMap<ColumnId, OutputColumn>,
+pub(super) struct PipelineContext<'a> {
+    pub(super) input: &'a Relation,
     pub(super) definitions: &'a BTreeMap<ColumnId, &'a Expr>,
-    resources: Vec<Resource>,
-    pub(super) dispatches: Vec<Dispatch>,
+}
+
+/// Borrow shared allocations and dispatches for exactly one pipeline.
+pub(super) struct Compiler<'a> {
+    pub(super) limits: GpuLimits,
+    pub(super) context: PipelineContext<'a>,
+    averages: &'a mut HashMap<(AggregateState, AggregateState), BufferId>,
+    resources: &'a mut Vec<Resource>,
+    pub(super) dispatches: &'a mut Vec<Dispatch>,
 }
 
 impl<'a> Compiler<'a> {
-    fn compile_pipeline(
-        &mut self,
-        pipeline: &'a Pipeline<'a>,
-        previous: Option<OutputLayout>,
-    ) -> Result<OutputLayout> {
-        self.definitions = &pipeline.definitions;
-
-        // Validation guarantees that intermediate inputs read the preceding pipeline.
-        if let Input::Scan { columns, .. } = &pipeline.input {
-            self.columns.reserve(columns.len());
-
-            for input in columns {
-                let value = self.register(input.column)?;
-
-                self.columns.insert(
-                    input.output.id,
-                    OutputColumn {
-                        field: input.output.field_ref.clone(),
-                        value,
+    fn compile_pipeline(&mut self, pipeline: &Pipeline<'a>, capacity: usize) -> Result<Relation> {
+        let input = self.context.input;
+        match &pipeline.output {
+            Output::Aggregate(plan) => aggregate::compile(self, plan, capacity),
+            Output::Materialize(plan) => project::compile(self, input.rows.capacity, plan),
+            Output::Filter { grid, predicates } => super::compact::filter(self, *grid, predicates),
+            Output::Order(schedule) => {
+                let indices = order::compile(self, input, schedule)?;
+                Ok(Relation {
+                    columns: input.columns.clone(),
+                    rows: Rows {
+                        indices: Some(indices),
+                        ..input.rows
                     },
-                );
+                })
             }
         }
+    }
 
-        match (&pipeline.input, &pipeline.output) {
-            (Input::Scan { .. }, Output::Aggregate(plan)) => aggregate::compile(self, plan),
-            (Input::Scan { row_count, .. }, Output::Materialize(plan)) => {
-                project::compile(self, *row_count, plan)
-            }
-            (Input::Intermediate { .. }, Output::Order(schedule)) => {
-                let mut output = previous.context("missing order by input")?;
-                let ids = order::compile(self, &output, schedule)?;
-
-                match &mut output {
-                    OutputLayout::Projection { order, .. }
-                    | OutputLayout::Aggregate { order, .. } => *order = Some(ids),
+    /// Deferred values are prepared in physical row order, so aliases and
+    /// different permutations of the same relation can share a single dispatch.
+    pub(super) fn prepare_column(
+        &mut self,
+        column: &RelationColumn,
+        rows: Rows,
+        grid: Grid,
+    ) -> Result<OutputColumn> {
+        let value = match column.value {
+            ColumnValue::Stored(ref value) => value.clone(),
+            ColumnValue::Average { sum, count } => {
+                let values = if let Some(id) = self.averages.get(&(sum, count)) {
+                    *id
+                } else {
+                    let id =
+                        super::average::prepare(self, grid, rows.physical_count(), &sum, &count)?;
+                    self.averages.insert((sum, count), id);
+                    id
+                };
+                MaterializedColumn {
+                    layout: BufferLayout::Words { values, bits: 64 },
+                    dictionary: None,
                 }
-
-                Ok(output)
             }
-            _ => bail!("unsupported pipeline input and output"),
-        }
+        };
+        Ok(OutputColumn {
+            field: column.field.clone(),
+            value,
+        })
     }
 
     pub(super) fn capacity(&self, id: BufferId) -> u64 {
@@ -291,11 +265,39 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn column(&self, id: ColumnId) -> Result<&MaterializedColumn> {
-        Ok(&self.input_column(id)?.value)
+        self.context
+            .input
+            .column(id)?
+            .value
+            .stored()
+            .context("expected stored column")
     }
 
-    pub(super) fn input_column(&self, id: ColumnId) -> Result<&OutputColumn> {
-        self.columns.get(&id).context("unknown column")
+    pub(super) fn load_word(
+        &self,
+        kernel: &mut super::kernel::KernelBuilder,
+        id: ColumnId,
+        row: &str,
+    ) -> Result<String> {
+        let column = self.context.input.column(id)?;
+        let value = column.value.stored().context("expected stored column")?;
+        if self.context.input.rows.capacity == 0
+            && matches!(value.layout, BufferLayout::Constant(None))
+        {
+            // Empty grouped results carry only the type during expression validation.
+            return Ok("0u".into());
+        }
+        let (word, width) = kernel.load_fixed(value.layout, column.field.data_type, row)?;
+        ensure!(width == 1, "expected a single word");
+        Ok(word)
+    }
+
+    pub(super) fn input_column(&self, id: ColumnId) -> Result<OutputColumn> {
+        let column = self.context.input.column(id)?;
+        Ok(OutputColumn {
+            field: column.field.clone(),
+            value: self.column(id)?.clone(),
+        })
     }
 
     pub(super) fn scratch(&mut self, bytes: u64) -> BufferId {
@@ -329,12 +331,49 @@ impl<'a> Compiler<'a> {
 
         id
     }
+}
 
-    fn register(&mut self, column: &'a Column) -> Result<MaterializedColumn> {
+#[derive(Default)]
+struct ScanBuffers<'a> {
+    existing: HashMap<&'a RawBuffer, BufferId>,
+}
+
+impl<'a> ScanBuffers<'a> {
+    fn relation(
+        &mut self,
+        columns: &[PhysicalColumn<'a>],
+        row_count: usize,
+        resources: &mut Vec<Resource>,
+    ) -> Result<Relation> {
+        let mut fields = Vec::with_capacity(columns.len());
+        for column in columns {
+            let value = self.register(column.column, resources)?;
+            fields.push(RelationColumn {
+                id: column.output.id,
+                field: column.output.field_ref.clone(),
+                value: ColumnValue::Stored(value),
+            });
+        }
+        Ok(Relation {
+            columns: fields,
+            rows: Rows {
+                capacity: row_count,
+                count: RowCount::Known(row_count),
+                indices: None,
+                source_count: None,
+            },
+        })
+    }
+
+    fn register(
+        &mut self,
+        column: &'a Column,
+        resources: &mut Vec<Resource>,
+    ) -> Result<MaterializedColumn> {
         let bind = |buffer: &'a RawBuffer| {
             *self.existing.entry(buffer).or_insert_with(|| {
-                let id = BufferId(self.resources.len());
-                self.resources.push(Resource::Existing(buffer.clone()));
+                let id = BufferId(resources.len());
+                resources.push(Resource::Existing(buffer.clone()));
                 id
             })
         };
@@ -371,12 +410,15 @@ mod tests {
     };
     use sqlparser::{dialect::GenericDialect, parser::Parser};
 
-    fn projection(output: &OutputLayout) -> &[OutputColumn] {
-        let OutputLayout::Projection { columns, .. } = output else {
-            panic!("expected projection")
-        };
-
-        columns
+    fn projection(output: &Relation) -> Vec<OutputColumn> {
+        output
+            .columns
+            .iter()
+            .map(|c| OutputColumn {
+                field: c.field.clone(),
+                value: c.value.stored().unwrap().clone(),
+            })
+            .collect()
     }
 
     fn compile_sql(gpu: &GpuContext, catalog: &Catalog, sql: &str) -> Result<CompiledPlan> {
@@ -710,7 +752,8 @@ mod tests {
         );
         assert_eq!(compiled.output.row_count(), RowCount::Known(2));
 
-        let [country, city, population, id, label] = projection(&compiled.output) else {
+        let columns = projection(&compiled.output);
+        let [country, city, population, id, label] = columns.as_slice() else {
             panic!("expected five columns");
         };
 
