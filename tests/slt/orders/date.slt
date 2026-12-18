@@ -1,0 +1,30 @@
+# include the start of 1994 and exclude the start of 1995
+query ID
+SELECT id, ship_date FROM orders
+WHERE ship_date >= DATE '1994-01-01' AND ship_date < CAST('1995-01-01' AS DATE);
+----
+4 1994-01-01
+5 1994-02-28
+6 1994-06-01
+7 1994-12-31
+
+# compare signed days across the unix epoch
+query ID
+SELECT id, CAST(ship_date AS DATE) AS shipped FROM orders
+WHERE ship_date < '1970-01-01'::DATE;
+----
+1 1969-12-31
+
+# project dates as calendar values
+query DD
+SELECT DATE '1969-12-31' AS previous_day, '2000-02-29'::DATE AS leap_day
+FROM orders WHERE id = 1;
+----
+1969-12-31 2000-02-29
+
+# apply the date range before reduction
+query II
+SELECT COUNT(*), SUM(quantity) FROM orders
+WHERE ship_date >= CAST('1994-01-01' AS DATE) AND ship_date < CAST('1995-01-01' AS DATE);
+----
+4 45

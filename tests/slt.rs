@@ -20,7 +20,7 @@ struct Type(char);
 
 impl ColumnType for Type {
     fn from_char(c: char) -> Option<Self> {
-        matches!(c, 'I' | 'B' | 'T' | 'R').then_some(Self(c))
+        matches!(c, 'I' | 'B' | 'T' | 'R' | 'D').then_some(Self(c))
     }
 
     fn to_char(&self) -> char {
@@ -42,6 +42,7 @@ impl DB for Connection<'_> {
                 DataType::Integer { scale: 0, .. } => Type('I'),
                 DataType::Float64 => Type('R'),
                 DataType::Boolean => Type('B'),
+                DataType::Date => Type('D'),
                 DataType::Utf8 => Type('T'),
                 ty => return Err(io::Error::other(format!("unsupported SLT type {ty:?}"))),
             });
@@ -63,10 +64,17 @@ fn orders(gpu: &GpuContext) -> Result<Table> {
         data_type: DataType::integer(IntegerType::I32, 0),
     };
     let quantities = [5, 15, 20, 10, 0, 25, 10, 1, 16, 9];
+    // days since 1970-01-01, including both boundaries of 1994
+    let ship_dates = [-1i32, 0, 8765, 8766, 8824, 8917, 9130, 9131, 9132, 11016];
+    let ship_date = Field {
+        name: "ship_date".into(),
+        data_type: DataType::Date,
+    };
     let ids: Vec<i32> = (1..=quantities.len() as i32).collect();
     Table::new([
         Column::upload_fixed(gpu, integer("id"), &ids)?,
         Column::upload_packed(gpu, integer("quantity"), &quantities)?,
+        Column::upload_fixed(gpu, ship_date, &ship_dates)?,
     ])
 }
 

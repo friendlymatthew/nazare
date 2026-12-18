@@ -1,5 +1,8 @@
 use crate::{DataType, IntegerType};
+use jiff::{Span, civil::Date};
 use std::fmt;
+
+const UNIX_EPOCH: Date = Date::constant(1970, 1, 1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarValue {
@@ -57,6 +60,12 @@ impl From<bool> for ScalarValue {
     }
 }
 
+impl From<Date> for ScalarValue {
+    fn from(date: Date) -> Self {
+        Self::Date((date - UNIX_EPOCH).get_days())
+    }
+}
+
 impl From<String> for ScalarValue {
     fn from(value: String) -> Self {
         Self::Utf8(value)
@@ -79,7 +88,15 @@ impl fmt::Display for ScalarValue {
             Self::U32 { units, scale } => (i128::from(*units), *scale),
             Self::I64 { units, scale } => (i128::from(*units), *scale),
             Self::U64 { units, scale } => (i128::from(*units), *scale),
-            Self::Date(days) => return days.fmt(f),
+            Self::Date(days) => {
+                let date = Span::new()
+                    .try_days(*days)
+                    .and_then(|span| UNIX_EPOCH.checked_add(span));
+                return match date {
+                    Ok(date) => date.fmt(f),
+                    Err(_) => days.fmt(f),
+                };
+            }
             Self::Timestamp(micros) => return micros.fmt(f),
             Self::Utf8(text) => return f.write_str(text),
         };
@@ -142,6 +159,15 @@ mod tests {
             ScalarValue::Utf8(text.clone())
         );
         assert_eq!(ScalarValue::from(text), ScalarValue::Utf8("café".into()));
+    }
+
+    #[test]
+    fn date_display_preserves_days_outside_the_calendar_range() {
+        assert_eq!(ScalarValue::Date(-1).to_string(), "1969-12-31");
+        assert_eq!(ScalarValue::Date(0).to_string(), "1970-01-01");
+        for days in [i32::MIN, i32::MAX] {
+            assert_eq!(ScalarValue::Date(days).to_string(), days.to_string());
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{DataType, IntegerType, ScalarValue, catalog::Catalog, storage::Field};
 use anyhow::{Context, Result, bail, ensure};
+use jiff::civil::Date;
 use sqlparser::ast::{self, Statement};
 
 #[derive(Debug)]
@@ -438,6 +439,22 @@ fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
         }
 
         ast::Expr::Nested(inner) => bind_expr(inner, input),
+        ast::Expr::TypedString(literal) if literal.data_type == ast::DataType::Date => {
+            let ast::Value::SingleQuotedString(text) = &literal.value.value else {
+                bail!("expected a quoted DATE literal")
+            };
+            bind_date(text)
+        }
+        ast::Expr::Cast {
+            kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+            expr,
+            data_type: ast::DataType::Date,
+            format: None,
+        } => match bind_expr(expr, input)? {
+            Expr::Literal(ScalarValue::Utf8(text)) => bind_date(&text),
+            expr if expr.data_type() == DataType::Date => Ok(expr),
+            _ => bail!("DATE casts require a string literal or a DATE expression"),
+        },
         ast::Expr::Value(value) => {
             let literal = match &value.value {
                 ast::Value::Boolean(b) => ScalarValue::Boolean(*b),
@@ -471,6 +488,17 @@ fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
         }
         _ => bail!("unsupported expression: {expr}"),
     }
+}
+
+fn bind_date(text: &str) -> Result<Expr> {
+    ensure!(
+        text.len() == 10,
+        "invalid DATE '{text}', expected YYYY-MM-DD"
+    );
+    let date: Date = text
+        .parse()
+        .with_context(|| format!("invalid DATE '{text}'"))?;
+    Ok(Expr::Literal(date.into()))
 }
 
 fn bind_binary(op: &ast::BinaryOperator, mut left: Expr, mut right: Expr) -> Result<Expr> {
@@ -599,6 +627,64 @@ mod tests {
 
     fn parse(sql: &str) -> Statement {
         Parser::parse_sql(&GenericDialect, sql).unwrap().remove(0)
+    }
+
+    fn date_catalog() -> Result<Catalog> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let ship_date = Field {
+            name: "ship_date".into(),
+            data_type: DataType::Date,
+        };
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, ship_date, &[0i32])?,
+                Column::upload_utf8(&gpu, "label", &["1994-01-01"])?,
+            ])?,
+        )?;
+        Ok(catalog)
+    }
+
+    #[test]
+    fn date_literals_and_casts_bind_to_signed_epoch_days() -> Result<()> {
+        let catalog = date_catalog()?;
+        for (expr, days) in [
+            ("date '1969-12-31'", -1),
+            ("cast(('1970-01-01') as date)", 0),
+            ("'2000-02-29'::date", 11016),
+        ] {
+            let sql = format!("select {expr} as d from orders");
+            let plan = Binder::new(&catalog).try_bind(&parse(&sql))?;
+            let LogicalPlan::Projection { assignments, .. } = plan else {
+                panic!("expected projection")
+            };
+            assert_eq!(assignments[0].expr, Expr::Literal(ScalarValue::Date(days)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_dates_and_unsupported_casts_at_bind_time() -> Result<()> {
+        let catalog = date_catalog()?;
+        for expr in [
+            "date '1900-02-29'",
+            "cast('1994-04-31' as date)",
+            "'1994-1-01'::date",
+            "date '1994/01/01'",
+            "date '19940101'",
+            "cast('1994-01-01T12:00:00' as date)",
+            "cast(0 as date)",
+            "cast(label as date)",
+            "ship_date = '1994-01-01'",
+        ] {
+            let sql = format!("select {expr} as d from orders");
+            assert!(
+                Binder::new(&catalog).try_bind(&parse(&sql)).is_err(),
+                "{sql}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

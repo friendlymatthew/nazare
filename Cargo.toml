@@ -17,6 +17,7 @@ wgpu = { version = "31.0.1", default-features = false, features = [
 ] }
 pollster = "0.3"
 sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 
 [lints.clippy]
 self_named_module_files = "deny"
