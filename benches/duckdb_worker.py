@@ -44,22 +44,26 @@ def ingest(db, folder):
             print(elapsed, flush=True)
 
 
-def load(db, suite, folder):
-    tables = TABLES if suite == "tpch" else {"hits": HITS, "cohort": COHORT}
-    manifest = (
-        json.loads((folder / "manifest.json").read_text()) if suite == "tpch" else {}
-    )
-    counts = manifest.get("rows", {})
+def load_tpch(db, sf):
+    db.sql("INSTALL tpch; LOAD tpch")
+    db.sql(f"CALL dbgen(sf={sf})")
+    # Match the benchmark projection and decimal widths before compression.
+    for table, schema in TABLES.items():
+        fields = ", ".join(
+            f"{name}::{dtype} AS {name}" for name, dtype in schema.items()
+        )
+        db.sql(f"CREATE OR REPLACE TABLE {table} AS SELECT {fields} FROM {table}")
+
+
+def load(db, suite, source):
     db.sql("ATTACH ':memory:' AS native (COMPRESS)")
     db.sql("USE native")
-    for table, schema in tables.items():
-        db.sql(create_table(table, schema, folder))
-        if table in counts and db.sql(f"SELECT count(*) FROM {table}") != [
-            [counts[table]]
-        ]:
-            raise ValueError(f"Wrong row count for {table}")
+    if suite == "tpch":
+        load_tpch(db, int(source))
+    else:
+        for table, schema in {"hits": HITS, "cohort": COHORT}.items():
+            db.sql(create_table(table, schema, Path(source)))
     db.sql("CHECKPOINT native")
-    return manifest
 
 
 def verify(q, rows, expected):
@@ -126,7 +130,7 @@ def host_summary():
     return f"{host} ({logical} logical CPUs)" if logical else host
 
 
-def configuration(db, suite, manifest):
+def configuration(db, suite, source):
     version, threads, memory, disabled = db.sql(
         "SELECT version(), current_setting('threads'), current_setting('memory_limit'), "
         "current_setting('disabled_optimizers')",
@@ -134,9 +138,7 @@ def configuration(db, suite, manifest):
     )[0]
     optimizer = "Default optimizers" if not disabled else "Custom optimizers"
     if suite == "tpch":
-        scale = f" SF{manifest['sf']}" if "sf" in manifest else ""
-        order = f" ({manifest['order']})" if "order" in manifest else ""
-        workload = f"TPC-H{scale}{order}"
+        workload = f"TPC-H SF{source}"
     else:
         rows = db.sql("SELECT count(*) FROM hits")[0][0]
         workload = f"ClickBench-derived ({rows:,} hits)"
@@ -148,15 +150,15 @@ def configuration(db, suite, manifest):
     ]
 
 
-def main(suite, folder):
+def main(suite, source):
     with database() as db:
         db.sql("SET threads=18; SET memory_limit='30GiB'")
         if suite == "ingest":
-            return ingest(db, folder)
-        manifest = load(db, suite, folder)
+            return ingest(db, Path(source))
+        load(db, suite, source)
         request = sys.stdin.readline()
         if request.strip() == "config":
-            print(json.dumps(configuration(db, suite, manifest)), flush=True)
+            print(json.dumps(configuration(db, suite, source)), flush=True)
             request = sys.stdin.readline()
         while request:
             q, sql, rows = json.loads(request)
@@ -170,4 +172,4 @@ def main(suite, folder):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], Path(sys.argv[2]))
+    main(sys.argv[1], sys.argv[2])

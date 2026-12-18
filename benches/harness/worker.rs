@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
+    ffi::OsStr,
     io::{BufRead, BufReader, Write},
-    path::Path,
     process::{Child, ChildStdout, Command, Stdio},
     time::Duration,
 };
@@ -31,11 +31,11 @@ impl Worker {
         })
     }
 
-    pub fn duckdb(suite: &str, path: &Path) -> Result<Self> {
+    pub fn duckdb(suite: &str, source: impl AsRef<OsStr>) -> Result<Self> {
         let mut cmd = if let Some(python) = env::var_os("NAZARE_PYTHON") {
             Command::new(python)
         } else if Command::new("python3")
-            .args(["-c", "import _duckdb"])
+            .args(["-c", "import _duckdb; exit(_duckdb.__version__ != '2.0.1')"])
             .output()
             .is_ok_and(|r| r.status.success())
         {
@@ -46,7 +46,7 @@ impl Worker {
             uv
         };
 
-        Self::start(cmd.args(["benches/duckdb_worker.py", suite]).arg(path))
+        Self::start(cmd.args(["benches/duckdb_worker.py", suite]).arg(source))
     }
 
     pub fn verify(&mut self, q: u32, sql: &str, rows: &[Vec<impl ToString>]) -> Result<()> {

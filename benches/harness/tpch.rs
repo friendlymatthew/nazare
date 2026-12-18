@@ -1,291 +1,153 @@
-use super::{lineitem, queries::tpch as sql};
-use anyhow::{Context, Result};
-use nazare::storage::jsonl;
+use anyhow::Result;
 use nazare::{
-    ColumnFormat, DataType, Database, JsonField, Table,
-    gpu::{GpuConfig, GpuContext},
-    units::{GIB, MIB},
+    DataType, IntegerType,
+    catalog::Catalog,
+    gpu::GpuContext,
+    storage::{Column, Field, Table},
 };
-use std::fs;
-use std::{path::Path, time::Instant};
+use tpchgen::{dates::TPCHDate, decimal::TPCHDecimal, generators::*};
 
-pub async fn context(folder: &Path, features: wgpu::Features) -> Result<GpuContext> {
-    // The GPU dictionary also stores offsets and padded label lengths.
-    // Large inputs such as SF30 exceed the usual 1.5 GiB storage binding.
-    let binding = match fs::metadata(folder.join("o_comment.txt")) {
-        Ok(file) if file.len() > GIB => 3 * GIB,
-        Ok(_) => 1536 * MIB,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 512 * MIB,
-        Err(e) => return Err(e.into()),
-    };
+pub fn load(gpu: &GpuContext, scale: f64) -> Result<Catalog> {
+    let mut catalog = Catalog::default();
 
-    GpuContext::try_new_with_config(GpuConfig {
-        required_limits: wgpu::Limits {
-            max_storage_buffers_per_shader_stage: 16,
-            max_storage_buffer_binding_size: binding,
-            max_buffer_size: binding,
-            ..Default::default()
-        },
-        required_features: features,
-        memory_budget: Some(22 * GIB),
-        ..Default::default()
-    })
-    .await
+    // Split each generated row into columns in one pass, one table at a time.
+    macro_rules! table {
+        ($name:literal, $generator:ident, $($field:ident $(.$convert:ident())? => $upload:ident),+ $(,)?) => {{
+            $(let mut $field = Vec::new();)+
+            for row in $generator::new(scale, 1, 1).iter() {
+                $($field.push(row.$field $(.$convert())?);)+
+            }
+            let columns = [$($upload(gpu, stringify!($field), $field)?),+];
+            catalog.register($name, Table::new(columns)?)?;
+        }};
+    }
+
+    table!("region", RegionGenerator,
+        r_regionkey => integer,
+        r_name => dictionary,
+    );
+    table!("nation", NationGenerator,
+        n_nationkey => integer,
+        n_name => dictionary,
+        n_regionkey => integer,
+    );
+    table!("supplier", SupplierGenerator,
+        s_suppkey => integer,
+        s_name.to_string() => text,
+        s_address.to_string() => text,
+        s_nationkey => integer,
+        s_phone.to_string() => text,
+        s_acctbal => decimal,
+        s_comment => text,
+    );
+    table!("customer", CustomerGenerator,
+        c_custkey => integer,
+        c_name.to_string() => text,
+        c_address.to_string() => text,
+        c_nationkey => integer,
+        c_phone.to_string() => text,
+        c_acctbal => decimal,
+        c_mktsegment => dictionary,
+        c_comment => text,
+    );
+    table!("part", PartGenerator,
+        p_partkey => integer,
+        p_name.to_string() => text,
+        p_mfgr.to_string() => dictionary,
+        p_brand.to_string() => dictionary,
+        p_type => dictionary,
+        p_size => integer,
+        p_container => dictionary,
+    );
+    table!("partsupp", PartSuppGenerator,
+        ps_partkey => integer,
+        ps_suppkey => integer,
+        ps_availqty => integer,
+        ps_supplycost => decimal,
+    );
+    table!("orders", OrderGenerator,
+        o_orderkey => integer,
+        o_custkey => integer,
+        o_orderstatus.as_str() => dictionary,
+        o_totalprice => decimal,
+        o_orderdate => date,
+        o_orderpriority => dictionary,
+        o_shippriority => integer,
+        o_comment => text,
+    );
+    table!("lineitem", LineItemGenerator,
+        l_orderkey => integer,
+        l_partkey => integer,
+        l_suppkey => integer,
+        l_quantity => quantity,
+        l_extendedprice => decimal,
+        l_discount => decimal,
+        l_tax => decimal,
+        l_returnflag => dictionary,
+        l_linestatus => dictionary,
+        l_shipdate => date,
+        l_commitdate => date,
+        l_receiptdate => date,
+        l_shipinstruct => dictionary,
+        l_shipmode => dictionary,
+    );
+    Ok(catalog)
 }
 
-pub async fn load(
+fn integer(gpu: &GpuContext, name: &str, values: Vec<impl Into<i64>>) -> Result<Column> {
+    number(gpu, name, 0, values.into_iter().map(Into::into))
+}
+
+fn decimal(gpu: &GpuContext, name: &str, values: Vec<TPCHDecimal>) -> Result<Column> {
+    number(
+        gpu,
+        name,
+        2,
+        values.into_iter().map(TPCHDecimal::into_inner),
+    )
+}
+
+// tpchgen generates whole quantities for the TPC-H decimal column.
+fn quantity(gpu: &GpuContext, name: &str, values: Vec<i64>) -> Result<Column> {
+    number(gpu, name, 2, values.into_iter().map(|qty| qty * 100))
+}
+
+fn number(
     gpu: &GpuContext,
-    db: &mut Database<'_>,
-    folder: &Path,
-) -> Result<Vec<(u32, &'static str)>> {
-    let outer = folder.join("o_comment.txt").exists();
-    let start = Instant::now();
-
-    let dict = |field: &str, width: Option<u8>| -> Result<JsonField> {
-        let labels = fs::read_to_string(folder.join(format!("{field}.txt")))?
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let ty = ColumnFormat::SharedDictionary(labels.into());
-
-        Ok(if let Some(width) = width {
-            ty.packed(width)
-        } else {
-            ty.into()
-        })
+    name: &str,
+    scale: u8,
+    units: impl Iterator<Item = i64>,
+) -> Result<Column> {
+    let field = Field {
+        name: name.into(),
+        data_type: DataType::integer(IntegerType::I32, scale),
     };
-
-    let grouped = folder.join("s_name.txt").exists();
-    let extended = folder.join("partsupp000.jsonl").exists();
-
-    let mut additional = Vec::new();
-    let mut nation_extra = Vec::new();
-    let mut part_extra = Vec::new();
-    let mut line_extra = Vec::new();
-    let mut supplier_extra = Vec::new();
-
-    let distinct = folder.join("s_comment.txt").exists();
-    if distinct {
-        supplier_extra.push(("s_comment", dict("s_comment", None)?));
+    let values = units.map(i32::try_from).collect::<Result<Vec<_>, _>>()?;
+    if values.iter().all(|&v| u16::try_from(v).is_ok()) {
+        Column::upload_packed(gpu, field, bytemuck::cast_slice(&values))
+    } else {
+        Column::upload_fixed(gpu, field, &values)
     }
+}
 
-    let correlated = folder.join("p_mfgr.txt").exists();
-    if correlated {
-        part_extra.push(("p_mfgr", dict("p_mfgr", Some(4))?));
-        supplier_extra.push(("s_acctbal", ColumnFormat::SignedScaled(2).into()));
-    }
+fn date(gpu: &GpuContext, name: &str, values: Vec<TPCHDate>) -> Result<Column> {
+    let field = Field {
+        name: name.into(),
+        data_type: DataType::Date,
+    };
+    let days = values
+        .iter()
+        .map(|d| u32::try_from(d.to_unix_epoch()))
+        .collect::<Result<Vec<_>, _>>()?;
+    Column::upload_packed(gpu, field, &days)
+}
 
-    let mut order_extra = Vec::new();
-    let all = folder.join("o_orderstatus.txt").exists();
-    if all {
-        order_extra.push(("o_orderstatus", dict("o_orderstatus", Some(2))?));
-    }
+fn dictionary(gpu: &GpuContext, name: &str, values: Vec<impl AsRef<str>>) -> Result<Column> {
+    let labels: Vec<_> = values.iter().map(AsRef::as_ref).collect();
+    Column::upload_dictionary(gpu, name, &labels)
+}
 
-    if outer {
-        order_extra.push(("o_comment", dict("o_comment", None)?));
-    }
-
-    if grouped {
-        for name in ["s_name", "s_address", "s_phone"] {
-            supplier_extra.push((name, dict(name, None)?));
-        }
-
-        order_extra.push(("o_totalprice", ColumnFormat::Scaled(2).into()));
-    }
-
-    if extended {
-        let key = || JsonField::from(ColumnFormat::Native(DataType::U32));
-
-        additional.push((
-            "supplier",
-            Table::from_jsonl_required(
-                gpu,
-                jsonl::reader(folder, "supplier")?,
-                [("s_suppkey", key()), ("s_nationkey", key())]
-                    .into_iter()
-                    .chain(supplier_extra),
-            )
-            .await
-            .context("ingesting supplier")?,
-        ));
-
-        additional.push((
-            "partsupp",
-            Table::from_jsonl_required(
-                gpu,
-                jsonl::reader(folder, "partsupp")?,
-                [
-                    ("ps_suppkey", key()),
-                    ("ps_partkey", key()),
-                    ("ps_supplycost", ColumnFormat::SignedScaled(2).into()),
-                ]
-                .into_iter()
-                .chain(correlated.then(|| ("ps_availqty", key()))),
-            )
-            .await
-            .context("ingesting partsupp")?,
-        ));
-
-        additional.push((
-            "region",
-            Table::from_jsonl_required(
-                gpu,
-                jsonl::reader(folder, "region")?,
-                [("r_regionkey", key()), ("r_name", dict("r_name", Some(4))?)],
-            )
-            .await
-            .context("ingesting region")?,
-        ));
-
-        nation_extra.push(("n_regionkey", key()));
-        part_extra.push(("p_name", dict("p_name", None)?));
-        line_extra.push(("l_suppkey", key()));
-    }
-
-    let conditional = folder.join("p_brand.txt").exists();
-    if conditional {
-        part_extra.extend([
-            ("p_brand", dict("p_brand", Some(8))?),
-            ("p_container", dict("p_container", Some(8))?),
-            ("p_size", ColumnFormat::Native(DataType::U32).packed(8)),
-        ]);
-
-        line_extra.push(("l_shipinstruct", dict("l_shipinstruct", Some(4))?));
-    }
-
-    let nation = Table::from_jsonl_required(
-        gpu,
-        jsonl::reader(folder, "nation")?,
-        [
-            ("n_nationkey", ColumnFormat::Native(DataType::U32).into()),
-            ("n_name", dict("n_name", Some(8))?),
-        ]
-        .into_iter()
-        .chain(nation_extra),
-    )
-    .await
-    .context("ingesting nation")?;
-
-    let customer = Table::from_jsonl_required(
-        gpu,
-        jsonl::reader(folder, "customer")?,
-        [
-            (
-                "c_custkey",
-                JsonField::from(ColumnFormat::Native(DataType::U32)),
-            ),
-            ("c_mktsegment", dict("segments", Some(8))?),
-            ("c_nationkey", ColumnFormat::Native(DataType::U32).into()),
-            ("c_name", dict("c_name", None)?),
-            ("c_address", dict("c_address", None)?),
-            ("c_phone", dict("c_phone", None)?),
-            ("c_comment", dict("c_comment", None)?),
-            ("c_acctbal", ColumnFormat::SignedScaled(2).into()),
-        ],
-    )
-    .await
-    .context("ingesting customer")?;
-
-    let orders = Table::from_jsonl_required(
-        gpu,
-        jsonl::reader(folder, "orders")?,
-        [
-            (
-                "o_orderkey",
-                JsonField::from(ColumnFormat::Native(DataType::U32)),
-            ),
-            ("o_orderpriority", dict("o_orderpriority", Some(4))?),
-            ("o_custkey", ColumnFormat::Native(DataType::U32).into()),
-            (
-                "o_orderdate",
-                ColumnFormat::Native(DataType::Date).packed(16),
-            ),
-            (
-                "o_shippriority",
-                ColumnFormat::Native(DataType::U32).packed(8),
-            ),
-        ]
-        .into_iter()
-        .chain(order_extra),
-    )
-    .await
-    .context("ingesting orders")?;
-
-    let part = Table::from_jsonl_required(
-        gpu,
-        jsonl::reader(folder, "part")?,
-        [
-            (
-                "p_partkey",
-                JsonField::from(ColumnFormat::Native(DataType::U32)),
-            ),
-            ("p_type", dict("types", Some(8))?),
-        ]
-        .into_iter()
-        .chain(part_extra),
-    )
-    .await
-    .context("ingesting part")?;
-
-    let fields = ["l_orderkey", "l_partkey"]
-        .map(|name| (name, JsonField::from(ColumnFormat::Native(DataType::U32))));
-
-    let fact = Table::from_jsonl_required(
-        gpu,
-        jsonl::reader(folder, "lineitem")?,
-        fields
-            .into_iter()
-            .chain(line_extra)
-            .chain(lineitem::columns(true))
-            .chain([
-                ("l_shipmode", dict("l_shipmode", Some(4))?),
-                (
-                    "l_commitdate",
-                    ColumnFormat::Native(DataType::Date).packed(16),
-                ),
-                (
-                    "l_receiptdate",
-                    ColumnFormat::Native(DataType::Date).packed(16),
-                ),
-            ])
-            .collect::<Vec<_>>(),
-    )
-    .await
-    .context("ingesting lineitem")?;
-
-    println!(
-        "load {} {}",
-        start.elapsed().as_secs_f64(),
-        gpu.allocated_bytes()
-    );
-
-    for (name, table) in [
-        ("nation", nation),
-        ("customer", customer),
-        ("orders", orders),
-        ("part", part),
-        ("lineitem", fact),
-    ]
-    .into_iter()
-    .chain(additional)
-    {
-        println!(
-            "table {name} {} {}",
-            table.row_count(),
-            table.batches().len()
-        );
-
-        db.register_table(name, table)?;
-    }
-
-    Ok(sql::BASE
-        .into_iter()
-        .chain(sql::EXTENDED.into_iter().filter(|_| extended))
-        .chain(sql::CONDITIONAL.into_iter().filter(|_| conditional))
-        .chain(sql::GROUPED.into_iter().filter(|_| grouped))
-        .chain(sql::OUTER.into_iter().filter(|_| outer))
-        .chain(sql::CORRELATED.into_iter().filter(|_| correlated))
-        .chain(sql::REMAINING.into_iter().filter(|_| all))
-        .chain(sql::DISTINCT.into_iter().filter(|_| distinct))
-        .collect())
+fn text(gpu: &GpuContext, name: &str, values: Vec<impl AsRef<str>>) -> Result<Column> {
+    let strings: Vec<_> = values.iter().map(AsRef::as_ref).collect();
+    Column::upload_utf8(gpu, name, &strings)
 }
