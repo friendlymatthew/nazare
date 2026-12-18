@@ -20,7 +20,7 @@ struct Type(char);
 
 impl ColumnType for Type {
     fn from_char(c: char) -> Option<Self> {
-        matches!(c, 'I' | 'B' | 'T' | 'R' | 'D').then_some(Self(c))
+        matches!(c, 'I' | 'N' | 'B' | 'T' | 'R' | 'D').then_some(Self(c))
     }
 
     fn to_char(&self) -> char {
@@ -40,6 +40,7 @@ impl DB for Connection<'_> {
         for field in &result.fields {
             types.push(match field.data_type {
                 DataType::Integer { scale: 0, .. } => Type('I'),
+                DataType::Integer { .. } => Type('N'),
                 DataType::Float64 => Type('R'),
                 DataType::Boolean => Type('B'),
                 DataType::Date => Type('D'),
@@ -59,11 +60,12 @@ impl DB for Connection<'_> {
 }
 
 fn orders(gpu: &GpuContext) -> Result<Table> {
-    let integer = |name: &str| Field {
+    let integer = |name: &str, scale| Field {
         name: name.into(),
-        data_type: DataType::integer(IntegerType::I32, 0),
+        data_type: DataType::integer(IntegerType::I32, scale),
     };
     let quantities = [5, 15, 20, 10, 0, 25, 10, 1, 16, 9];
+    let discounts = [0, 4, 5, 5, 6, 7, 7, 8, 10, 50];
     // days since 1970-01-01, including both boundaries of 1994
     let ship_dates = [-1i32, 0, 8765, 8766, 8824, 8917, 9130, 9131, 9132, 11016];
     let ship_date = Field {
@@ -72,8 +74,9 @@ fn orders(gpu: &GpuContext) -> Result<Table> {
     };
     let ids: Vec<i32> = (1..=quantities.len() as i32).collect();
     Table::new([
-        Column::upload_fixed(gpu, integer("id"), &ids)?,
-        Column::upload_packed(gpu, integer("quantity"), &quantities)?,
+        Column::upload_fixed(gpu, integer("id", 0), &ids)?,
+        Column::upload_packed(gpu, integer("quantity", 0), &quantities)?,
+        Column::upload_packed(gpu, integer("discount", 2), &discounts)?,
         Column::upload_fixed(gpu, ship_date, &ship_dates)?,
     ])
 }

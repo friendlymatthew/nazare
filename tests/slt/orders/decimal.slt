@@ -1,0 +1,38 @@
+# include both endpoints of the q6 discount range
+query IN
+SELECT id, discount FROM orders WHERE discount BETWEEN 0.05 AND 0.07;
+----
+3 0.05
+4 0.05
+5 0.06
+6 0.07
+7 0.07
+
+# align the literal scale on either side of the comparison
+query IN
+SELECT id, discount FROM orders WHERE 0.1 <= discount AND discount < 0.500;
+----
+9 0.10
+
+# keep signed comparisons exact across zero
+query I
+SELECT id FROM orders WHERE discount BETWEEN -0.01 AND 0.00;
+----
+1
+
+# whole decimals compare exactly with unscaled integers
+query I
+SELECT id FROM orders WHERE quantity = 10.00;
+----
+4
+7
+
+# apply all q6 predicates before reducing
+query II
+SELECT COUNT(*), SUM(quantity) FROM orders
+WHERE ship_date >= CAST('1994-01-01' AS DATE)
+  AND ship_date < CAST('1995-01-01' AS DATE)
+  AND discount BETWEEN 0.05 AND 0.07
+  AND quantity < 24;
+----
+3 20

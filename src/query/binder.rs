@@ -459,14 +459,24 @@ fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             let literal = match &value.value {
                 ast::Value::Boolean(b) => ScalarValue::Boolean(*b),
                 ast::Value::SingleQuotedString(s) => ScalarValue::Utf8(s.clone()),
-                ast::Value::Number(n, false) => {
-                    ScalarValue::from(n.parse::<u64>().with_context(|| {
-                        format!("expected an unsigned integer literal, got {n}")
-                    })?)
-                }
+                ast::Value::Number(n, false) => bind_number(n)?,
                 _ => bail!("unsupported literal: {value}"),
             };
             Ok(Expr::Literal(literal))
+        }
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => {
+            let Expr::Literal(ScalarValue::U64 { units, scale }) = bind_expr(expr, input)? else {
+                bail!("unary minus requires a numeric literal")
+            };
+            Ok(Expr::Literal(ScalarValue::I64 {
+                units: (-i128::from(units))
+                    .try_into()
+                    .context("literal overflow")?,
+                scale,
+            }))
         }
         ast::Expr::UnaryOp {
             op: ast::UnaryOperator::Not,
@@ -507,6 +517,22 @@ fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
         }
         _ => bail!("unsupported expression: {expr}"),
     }
+}
+
+fn bind_number(text: &str) -> Result<ScalarValue> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    // only significant fractional digits count towards the required scale
+    let fraction = fraction.trim_end_matches('0');
+    let scale = u8::try_from(fraction.len()).context("decimal literal scale overflow")?;
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let units = if fraction.is_empty() {
+        whole.parse()
+    } else {
+        format!("{whole}{fraction}").parse()
+    }
+    .with_context(|| format!("invalid or overflowing numeric literal: {text}"))?;
+
+    Ok(ScalarValue::U64 { units, scale })
 }
 
 fn bind_date(text: &str) -> Result<Expr> {
@@ -600,36 +626,43 @@ fn bind_binary(op: &ast::BinaryOperator, mut left: Expr, mut right: Expr) -> Res
     })
 }
 
-// match whole-number literals to the other operand's integer type and scale
+// match the other operand's type without rounding the literal or rescaling the column
 fn coerce_integer_literal(expr: &mut Expr, target: DataType) -> Result<()> {
-    let Expr::Literal(ScalarValue::U64 { units, scale: 0 }) = expr else {
-        return Ok(());
+    let (mut units, literal_scale) = match expr {
+        Expr::Literal(ScalarValue::U64 { units, scale }) => (i128::from(*units), *scale),
+        Expr::Literal(ScalarValue::I64 { units, scale }) => (i128::from(*units), *scale),
+        _ => return Ok(()),
     };
 
     let DataType::Integer { kind, scale } = target else {
         return Ok(());
     };
 
-    let mut units = *units;
-
-    for _ in 0..scale {
+    ensure!(
+        literal_scale <= scale,
+        "numeric literal would lose precision at scale {scale}"
+    );
+    for _ in literal_scale..scale {
         units = units.checked_mul(10).context("scaled literal overflow")?;
     }
 
     *expr = Expr::Literal(match kind {
         IntegerType::I32 => ScalarValue::I32 {
-            units: units.try_into()?,
+            units: units.try_into().context("literal out of range for i32")?,
             scale,
         },
         IntegerType::U32 => ScalarValue::U32 {
-            units: units.try_into()?,
+            units: units.try_into().context("literal out of range for u32")?,
             scale,
         },
         IntegerType::I64 => ScalarValue::I64 {
-            units: units.try_into()?,
+            units: units.try_into().context("literal out of range for i64")?,
             scale,
         },
-        IntegerType::U64 => ScalarValue::U64 { units, scale },
+        IntegerType::U64 => ScalarValue::U64 {
+            units: units.try_into().context("literal out of range for u64")?,
+            scale,
+        },
     });
 
     Ok(())
@@ -646,6 +679,13 @@ mod tests {
 
     fn parse(sql: &str) -> Statement {
         Parser::parse_sql(&GenericDialect, sql).unwrap().remove(0)
+    }
+
+    fn bind_sql_expr(sql: &str, input: &LogicalPlan) -> Result<Expr> {
+        let expr = Parser::new(&GenericDialect)
+            .try_with_sql(sql)?
+            .parse_expr()?;
+        bind_expr(&expr, input)
     }
 
     fn date_catalog() -> Result<Catalog> {
@@ -710,12 +750,7 @@ mod tests {
     fn between_binds_both_bounds_as_ordinary_comparisons() -> Result<()> {
         let catalog = date_catalog()?;
         let input = Binder::new(&catalog).try_bind_scan("orders")?;
-        let bind = |sql: &str| {
-            let expr = Parser::new(&GenericDialect)
-                .try_with_sql(sql)?
-                .parse_expr()?;
-            bind_expr(&expr, &input)
-        };
+        let bind = |sql: &str| bind_sql_expr(sql, &input);
 
         assert_eq!(
             bind("ship_date between date '1994-01-01' and date '1994-12-31'")?,
@@ -735,6 +770,81 @@ mod tests {
                 "incompatible operand types"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_comparisons_match_the_column_scale_exactly() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = |name: &str, kind, scale| Field {
+            name: name.into(),
+            data_type: DataType::integer(kind, scale),
+        };
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, field("price", IntegerType::I32, 2), &[0i32])?,
+                Column::upload_fixed(&gpu, field("discount", IntegerType::U32, 2), &[0u32])?,
+                Column::upload_fixed(&gpu, field("quantity", IntegerType::I32, 0), &[0i32])?,
+            ])?,
+        )?;
+        let input = Binder::new(&catalog).try_bind_scan("orders")?;
+        let bind = |sql: &str| bind_sql_expr(sql, &input);
+
+        for (literal, units) in [
+            ("0.0500", 5),
+            ("0.5", 50),
+            ("1", 100),
+            ("1.00", 100),
+            ("-21474836.48", i32::MIN),
+            ("21474836.47", i32::MAX),
+        ] {
+            let Expr::Binary { right, .. } = bind(&format!("price = {literal}"))? else {
+                panic!("expected a comparison")
+            };
+            assert_eq!(*right, Expr::Literal(ScalarValue::I32 { units, scale: 2 }));
+        }
+
+        let Expr::Binary { left, .. } = bind("42949672.95 >= discount")? else {
+            panic!("expected a comparison")
+        };
+        assert_eq!(
+            *left,
+            Expr::Literal(ScalarValue::U32 {
+                units: u32::MAX,
+                scale: 2
+            })
+        );
+
+        for sql in [
+            "price = 0.055",
+            "0.001 < price",
+            "discount between 0.05 and 0.071",
+            "quantity = 1.5",
+            "price = -21474836.49",
+            "price = 21474836.48",
+            "discount = 42949672.96",
+            "discount = -0.01",
+            "price * 0.05",
+        ] {
+            assert!(bind(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_parsing_preserves_digits_beyond_float_precision() -> Result<()> {
+        assert_eq!(
+            bind_number("90071992547409.93")?,
+            ScalarValue::U64 {
+                units: 9_007_199_254_740_993,
+                scale: 2
+            }
+        );
+        assert!(bind_number("184467440737095516.16").is_err());
+        assert!(bind_number(&format!("0.{}1", "0".repeat(255))).is_err());
+        assert!(bind_number("1.2e3").is_err());
         Ok(())
     }
 
