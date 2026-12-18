@@ -486,6 +486,25 @@ fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
         ast::Expr::BinaryOp { left, op, right } => {
             bind_binary(op, bind_expr(left, input)?, bind_expr(right, input)?)
         }
+        ast::Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            use ast::BinaryOperator as Sql;
+
+            let (lower_op, combine, upper_op) = if *negated {
+                (Sql::Lt, Sql::Or, Sql::Gt)
+            } else {
+                (Sql::GtEq, Sql::And, Sql::LtEq)
+            };
+
+            let value = bind_expr(expr, input)?;
+            let lower = bind_binary(&lower_op, value.clone(), bind_expr(low, input)?)?;
+            let upper = bind_binary(&upper_op, value, bind_expr(high, input)?)?;
+            bind_binary(&combine, lower, upper)
+        }
         _ => bail!("unsupported expression: {expr}"),
     }
 }
@@ -682,6 +701,38 @@ mod tests {
             assert!(
                 Binder::new(&catalog).try_bind(&parse(&sql)).is_err(),
                 "{sql}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn between_binds_both_bounds_as_ordinary_comparisons() -> Result<()> {
+        let catalog = date_catalog()?;
+        let input = Binder::new(&catalog).try_bind_scan("orders")?;
+        let bind = |sql: &str| {
+            let expr = Parser::new(&GenericDialect)
+                .try_with_sql(sql)?
+                .parse_expr()?;
+            bind_expr(&expr, &input)
+        };
+
+        assert_eq!(
+            bind("ship_date between date '1994-01-01' and date '1994-12-31'")?,
+            bind("ship_date >= date '1994-01-01' and ship_date <= date '1994-12-31'")?,
+        );
+        assert_eq!(
+            bind("ship_date not between date '1994-01-01' and date '1994-12-31'")?,
+            bind("ship_date < date '1994-01-01' or ship_date > date '1994-12-31'")?,
+        );
+
+        for sql in [
+            "ship_date between label and date '1994-12-31'",
+            "ship_date not between date '1994-01-01' and 42",
+        ] {
+            assert_eq!(
+                bind(sql).unwrap_err().to_string(),
+                "incompatible operand types"
             );
         }
         Ok(())

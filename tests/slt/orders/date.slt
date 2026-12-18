@@ -28,3 +28,13 @@ SELECT COUNT(*), SUM(quantity) FROM orders
 WHERE ship_date >= CAST('1994-01-01' AS DATE) AND ship_date < CAST('1995-01-01' AS DATE);
 ----
 4 45
+
+# combine an inclusive date range with a negated quantity range
+query I
+SELECT id FROM orders
+WHERE ship_date BETWEEN DATE '1994-01-01' AND CAST('1994-12-31' AS DATE)
+  AND quantity NOT BETWEEN 11 AND 25;
+----
+4
+5
+7

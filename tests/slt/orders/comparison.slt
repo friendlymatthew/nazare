@@ -28,3 +28,33 @@ SELECT id, quantity FROM orders WHERE quantity < id;
 5 0
 8 1
 10 9
+
+# include both endpoints and repeated values
+query II
+SELECT id, quantity FROM orders WHERE quantity BETWEEN 10 AND 20;
+----
+2 15
+3 20
+4 10
+7 10
+9 16
+
+# keep values strictly outside the range
+query II
+SELECT id, quantity FROM orders WHERE quantity NOT BETWEEN 10 AND 20;
+----
+1 5
+5 0
+6 25
+8 1
+10 9
+
+# equal bounds match one value and reversed bounds match none
+query IBB
+SELECT id, quantity BETWEEN 10 AND 10 AS exact_match,
+       quantity BETWEEN 20 AND 10 AS reversed
+FROM orders WHERE id BETWEEN 3 AND 5;
+----
+3 false false
+4 true false
+5 false false
