@@ -15,64 +15,80 @@ mod tpch;
 #[path = "harness/worker.rs"]
 mod worker;
 
-const Q6: &str = include_str!("queries/tpch/q6.sql");
+// Query number, SQL, and the input table used for throughput.
+const QUERIES: &[(u32, &str, &str)] = &[
+    (1, include_str!("queries/tpch/q1.sql"), "lineitem"),
+    (6, include_str!("queries/tpch/q6.sql"), "lineitem"),
+];
 
 fn main() -> Result<()> {
     let (sf, with_duckdb) = options()?;
     let mut criterion = Criterion::default().configure_from_args();
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let catalog = tpch::load(&gpu, f64::from(sf))?;
-    let mut query = prepare(&gpu, &catalog, Q6)?;
-
-    let result = query.execute()?;
-
-    if sf == 1 {
-        let revenue = ScalarValue::I64 {
-            units: 1_231_410_782_283,
-            scale: 4,
-        };
-
-        assert_eq!(result.rows, [[revenue]]);
-    }
-
     let mut duckdb = if with_duckdb {
         let mut worker = worker::Worker::duckdb("tpch", sf.to_string())?;
         let [_, _, config]: [String; 3] = serde_json::from_str(&worker.request("config")?)?;
 
         eprintln!("{config}");
-        worker.verify(6, Q6, &result.rows)?;
 
         Some(worker)
     } else {
         None
     };
 
-    let rows = catalog.table_by_name("lineitem").unwrap().row_count();
-    let mut group = criterion.benchmark_group(format!("tpch/sf{sf}/q6"));
+    for &(number, sql, input) in QUERIES {
+        let mut query =
+            prepare(&gpu, &catalog, sql).with_context(|| format!("preparing Q{number}"))?;
+        let result = query
+            .execute()
+            .with_context(|| format!("executing Q{number}"))?;
+        if number == 6 && sf == 1 {
+            let revenue = ScalarValue::I64 {
+                units: 1_231_410_782_283,
+                scale: 4,
+            };
 
-    group.throughput(Throughput::Elements(rows as u64));
+            assert_eq!(result.rows, [[revenue]]);
+        }
 
-    // Both timers stop at result materialization, before validation or cleanup.
-    group.bench_function("nazare", |b| {
-        b.iter_custom(|iterations| {
-            let mut elapsed = Duration::ZERO;
-            for _ in 0..iterations {
-                let start = Instant::now();
-                let result = query.execute();
+        if let Some(worker) = &mut duckdb {
+            worker
+                .verify(number, sql, &result.rows)
+                .with_context(|| format!("verifying Q{number}"))?;
+        }
+        drop(result);
 
-                elapsed += start.elapsed();
-                black_box(result.expect("executing Q6"));
-            }
+        let rows = catalog
+            .table_by_name(input)
+            .with_context(|| format!("missing table {input} for Q{number}"))?
+            .row_count();
+        let mut group = criterion.benchmark_group(format!("tpch/sf{sf}/q{number}"));
 
-            elapsed
+        group.throughput(Throughput::Elements(rows as u64));
+
+        // Both timers stop at result materialization, before validation or cleanup.
+        group.bench_function("nazare", |b| {
+            b.iter_custom(|iterations| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iterations {
+                    let start = Instant::now();
+                    let result = query.execute();
+
+                    elapsed += start.elapsed();
+                    black_box(result.unwrap_or_else(|e| panic!("executing Q{number}: {e:#}")));
+                }
+
+                elapsed
+            });
         });
-    });
 
-    if let Some(worker) = &mut duckdb {
-        group.bench_function("duckdb", |b| b.iter_custom(|n| worker.sample(n)));
+        if let Some(worker) = &mut duckdb {
+            group.bench_function("duckdb", |b| b.iter_custom(|n| worker.sample(n)));
+        }
+
+        group.finish();
     }
-
-    group.finish();
     criterion.final_summary();
 
     Ok(())
