@@ -74,6 +74,14 @@ impl<'a> Rows<'a> {
         SchedulingContext::new(&self.input, &self.definitions, limits)
     }
 
+    // Intermediate inputs (especially joins) may repeat a source row.
+    pub(super) fn scan_abs_sum(&self, id: ColumnId) -> Option<u64> {
+        let Input::Scan { columns, .. } = &self.input else {
+            return None;
+        };
+        columns.iter().find(|c| c.output.id == id)?.column.abs_sum
+    }
+
     pub(super) fn row_count(&self) -> Result<usize> {
         if let Some(schema) = &self.intermediate {
             return Ok(schema.capacity);
@@ -1204,6 +1212,54 @@ mod tests {
         let error = planner.with_limits(limits).plan(&logical).unwrap_err();
         assert!(error.to_string().contains("order by"), "{error}");
 
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_products_use_absolute_scan_totals_without_assuming_cancellation() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let price = || Field {
+            name: "price".into(),
+            data_type: DataType::integer(IntegerType::I32, 2),
+        };
+        // The worst row repeated three times would exceed i64. Only two
+        // rows contribute, and even their absolute total fits.
+        let values = [1_000_000_000i32, -1_000_000_000, 0];
+        catalog.register(
+            "items",
+            Table::new([Column::upload_fixed(&gpu, price(), &values)?])?,
+        )?;
+        catalog.register(
+            "packed",
+            Table::new([Column::upload_packed(
+                &gpu,
+                price(),
+                &[1_000_000_000, 0, 0],
+            )?])?,
+        )?;
+        let planner = PhysicalPlanner::new(&catalog);
+        for sql in [
+            "select sum(price * 0.02 * 20000000.01) from items",
+            "select avg(20000000.01 * (price * 0.02)) from packed where price > 0",
+        ] {
+            planner.plan(&optimize(&catalog, sql)?)?;
+        }
+
+        // Negative rows must not cancel positive ones when bounding a
+        // filtered sum. Two squared i32 minima already exceed i64::MAX.
+        let values = [i32::MIN, i32::MIN, i32::MAX, i32::MAX];
+        catalog.register(
+            "extremes",
+            Table::new([Column::upload_fixed(&gpu, price(), &values)?])?,
+        )?;
+        let sql = "select sum(price * price) from extremes where price < 0";
+        let logical = optimize(&catalog, sql)?;
+        let error = PhysicalPlanner::new(&catalog).plan(&logical).unwrap_err();
+        assert!(
+            error.to_string().contains("scaled sum may overflow"),
+            "{error}"
+        );
         Ok(())
     }
 

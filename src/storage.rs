@@ -178,6 +178,8 @@ pub struct Column {
     field: FieldRef,
     storage: ColumnStorage,
     domain: Option<ColumnDomain>,
+    /// Sum of absolute stored units, bounding every subset of an immutable scan.
+    pub(crate) abs_sum: Option<u64>,
     ordered: bool,
     pub(crate) unique: bool,
     /// Bits shared by every unique 32-bit key. Their values come from the minimum.
@@ -219,6 +221,21 @@ fn key_statistics(values: &[u32], ordered: bool) -> (bool, u32, Option<usize>) {
     (unique, constant_bits, max_run_length)
 }
 
+fn abs_sum<T: Copy + Into<i64>>(ty: DataType, values: &[T]) -> Option<u64> {
+    // At most u32::MAX values of magnitude at most u32::MAX fit in u64.
+    if !matches!(
+        ty,
+        DataType::Integer {
+            kind: IntegerType::I32 | IntegerType::U32,
+            ..
+        }
+    ) {
+        return None;
+    }
+    u32::try_from(values.len()).ok()?;
+    Some(values.iter().map(|&v| v.into().unsigned_abs()).sum())
+}
+
 impl Column {
     /// describe the stored buffers while leaving their identifiers to the caller
     pub(crate) fn buffers<'a, T>(
@@ -255,6 +272,7 @@ impl Column {
             unique: false,
             constant_bits: 0,
             max_run_length: None,
+            abs_sum: None,
             storage: ColumnStorage::FixedWidth(buffer.into_raw()),
         })
     }
@@ -284,6 +302,19 @@ impl Column {
                 ..
             } => ColumnDomain::statistics::<u64>(bytemuck::cast_slice(values)),
             DataType::Float64 | DataType::Utf8 => (None, false),
+        };
+
+        let ty = column.field.data_type;
+        column.abs_sum = match ty {
+            DataType::Integer {
+                kind: IntegerType::I32,
+                ..
+            } => abs_sum::<i32>(ty, bytemuck::cast_slice(values)),
+            DataType::Integer {
+                kind: IntegerType::U32,
+                ..
+            } => abs_sum::<u32>(ty, bytemuck::cast_slice(values)),
+            _ => None,
         };
 
         if matches!(
@@ -332,6 +363,7 @@ impl Column {
             (false, 0, None)
         };
         Ok(Self {
+            abs_sum: abs_sum(field.data_type, values),
             field: Arc::new(field),
             row_count: values.len(),
             domain,
@@ -378,6 +410,7 @@ impl Column {
             unique: false,
             constant_bits: 0,
             max_run_length: None,
+            abs_sum: None,
             storage: ColumnStorage::Dictionary {
                 codes: PackedBuffer::upload(gpu, codes, max)?,
                 dictionary,
@@ -446,6 +479,7 @@ impl Column {
             unique: false,
             constant_bits: 0,
             max_run_length: None,
+            abs_sum: None,
         })
     }
 

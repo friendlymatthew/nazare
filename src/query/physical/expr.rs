@@ -1,4 +1,5 @@
 use super::plan::ExprId;
+use super::planner::Rows;
 use crate::{
     DataType, IntegerType, ScalarValue,
     query::expr::{BinaryOp, Expr},
@@ -77,17 +78,52 @@ pub(super) enum ExprRange {
     Wide(ColumnDomain),
 }
 
-// A group may contain every input row.
-pub(super) fn check_sum_range(domain: ColumnDomain, ty: DataType, rows: usize) -> Result<()> {
-    let bounds = integer_bounds(ty).context("expected an integer sum")?;
-    let rows = i128::from(u32::try_from(rows)?);
+impl Rows<'_> {
+    pub(super) fn check_sum_range(
+        &mut self,
+        arg: &Expr,
+        domain: ColumnDomain,
+        ty: DataType,
+    ) -> Result<()> {
+        let bounds = integer_bounds(ty).context("expected an integer sum")?;
+        let rows = i128::from(u32::try_from(self.row_count()?)?);
+        // A single group may contain the entire input.
+        if domain.min * rows >= bounds.min && domain.max * rows <= bounds.max {
+            return Ok(());
+        }
+        ensure!(
+            self.product_fits(arg, bounds.max)?,
+            "scaled sum may overflow a 64-bit value"
+        );
+        Ok(())
+    }
 
-    ensure!(
-        domain.min * rows >= bounds.min && domain.max * rows <= bounds.max,
-        "scaled sum may overflow a 64-bit value"
-    );
-
-    Ok(())
+    // sum |a*b| <= sum |a| * max |b|, in either direction. Divide the
+    // remaining budget so even deeply nested products cannot overflow here.
+    fn product_fits(&mut self, expr: &Expr, budget: i128) -> Result<bool> {
+        match expr {
+            Expr::Column { id, .. } => Ok(self
+                .scan_abs_sum(*id)
+                .is_some_and(|n| i128::from(n) <= budget)),
+            Expr::Binary {
+                left,
+                op: BinaryOp::Multiply,
+                right,
+                ..
+            } => {
+                for (factor, other) in [(left, right), (right, left)] {
+                    if let Some(range) = self.resolve(other)? {
+                        let magnitude = range.min.abs().max(range.max.abs());
+                        if magnitude == 0 || self.product_fits(factor, budget / magnitude)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 pub(super) fn result_range(

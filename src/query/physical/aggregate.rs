@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{
     AggregateInput,
-    expr::{ExprPlanner, ExprRange, check_sum_range},
+    expr::{ExprPlanner, ExprRange},
     plan::{
         Accumulator, AccumulatorSet, AggregatePlan, ExprId, FinalizeExpr, GroupStrategy,
         PhysicalAggregateOutput,
@@ -154,7 +154,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
             bail!("scaled arithmetic may overflow a 32-bit value")
         };
 
-        check_sum_range(domain, data_type, self.rows.row_count()?)?;
+        self.rows.check_sum_range(arg, domain, data_type)?;
 
         Ok(Accumulator::SumProduct {
             left: self.expressions.register(left),
