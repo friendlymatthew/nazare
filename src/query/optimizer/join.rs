@@ -21,7 +21,7 @@ fn push(mut input: LogicalPlan, predicate: Expr) -> LogicalPlan {
 pub(super) fn normalize(
     mut left: LogicalPlan,
     mut right: LogicalPlan,
-    mut pending: Vec<Expr>,
+    pending: Vec<Expr>,
     keys: &mut Vec<JoinKey>,
 ) -> (LogicalPlan, LogicalPlan, Vec<Expr>) {
     let mut rhs = HashSet::new();
@@ -30,18 +30,7 @@ pub(super) fn normalize(
         ControlFlow::<()>::Continue(())
     });
     let mut residual = Vec::new();
-    pending.reverse();
-    while let Some(predicate) = pending.pop() {
-        if let Expr::Binary {
-            op: BinaryOp::And,
-            left: a,
-            right: b,
-            ..
-        } = predicate
-        {
-            pending.extend([*b, *a]);
-            continue;
-        }
+    for predicate in pending.into_iter().flat_map(super::predicate::conjuncts) {
         let (mut reads_left, mut reads_right) = (false, false);
         predicate.visit_columns(&mut |id| {
             if rhs.contains(&id) {

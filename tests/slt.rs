@@ -309,3 +309,71 @@ fn compressed_joins_reject_aliases_and_preserve_original_keys() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a GPU or software adapter"]
+fn q19_preserves_branch_conditions_and_decimal_bounds() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let packed = |name: &str, scale, values: &[u32]| {
+        Column::upload_packed(
+            &gpu,
+            Field {
+                name: name.into(),
+                data_type: DataType::integer(IntegerType::I32, scale),
+            },
+            values,
+        )
+    };
+    let labels = |name, values: &[&str]| Column::upload_dictionary(&gpu, name, values);
+
+    catalog.register(
+        "part",
+        Table::new([
+            packed("p_partkey", 0, &[1, 2, 3, 4])?,
+            labels("p_brand", &["Brand#12", "Brand#23", "Brand#34", "Brand#12"])?,
+            labels("p_container", &["SM BOX", "MED BAG", "LG PKG", "MED BAG"])?,
+            packed("p_size", 0, &[5, 10, 15, 1])?,
+        ])?,
+    )?;
+
+    // The first three rows hit the inclusive upper bounds. The others
+    // fail on quantity, container, shipping mode, instructions or join key.
+    let mut instructions = ["DELIVER IN PERSON"; 8];
+    instructions[6] = "NONE";
+    catalog.register(
+        "lineitem",
+        Table::new([
+            packed("l_partkey", 0, &[1, 2, 3, 1, 4, 2, 3, 5])?,
+            packed(
+                "l_quantity",
+                2,
+                &[1100, 2000, 3000, 1101, 1000, 1000, 2000, 1000],
+            )?,
+            packed(
+                "l_extendedprice",
+                2,
+                &[100, 200, 300, 400, 500, 600, 700, 800],
+            )?,
+            packed("l_discount", 2, &[10; 8])?,
+            labels(
+                "l_shipmode",
+                &["AIR", "AIR REG", "AIR", "AIR", "AIR", "SHIP", "AIR", "AIR"],
+            )?,
+            labels("l_shipinstruct", &instructions)?,
+        ])?,
+    )?;
+
+    let sql = include_str!("../benches/queries/tpch/q19.sql");
+    let mut query = prepare(&gpu, &catalog, sql)?;
+    for _ in 0..2 {
+        assert_eq!(
+            query.execute()?.rows,
+            [[nazare::ScalarValue::I64 {
+                units: 54000,
+                scale: 4
+            }]]
+        );
+    }
+    Ok(())
+}
