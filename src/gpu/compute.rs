@@ -77,11 +77,11 @@ impl Kernel {
     }
 }
 
-pub(crate) fn submit(
+pub(crate) fn submit<'a>(
     gpu: &GpuContext,
     kernels: &[Kernel],
     clear: &[RawBuffer],
-    readback: &Readback,
+    readback: impl Into<Option<&'a Readback>>,
 ) -> Option<wgpu::SubmissionIndex> {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     for buffer in clear {
@@ -97,7 +97,9 @@ pub(crate) fn submit(
         }
     }
 
-    readback.encode_copies(&mut encoder);
+    if let Some(readback) = readback.into() {
+        readback.encode_copies(&mut encoder);
+    }
 
     gpu.queue.submit([encoder.finish()])
 }

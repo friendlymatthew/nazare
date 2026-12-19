@@ -23,6 +23,28 @@ pub(super) fn bind_keys(order: &OrderBy, input: &LogicalPlan) -> Result<Vec<Orde
 
         // Only global aggregates can return null, and those have exactly one row.
         let column = match &key.expr {
+            Expr::CompoundIdentifier(_) => {
+                use crate::query::logical::AggregateValue;
+                let source = match input {
+                    LogicalPlan::Projection { input, .. }
+                    | LogicalPlan::Aggregate { input, .. } => input,
+                    _ => bail!("expected projected order key"),
+                };
+                let id = super::expr::column_expr(source, &key.expr)?.id;
+                match input {
+                    LogicalPlan::Projection { assignments, .. } => {
+                        assignments.iter().find_map(|a| {
+                            matches!(a.expr, crate::query::expr::Expr::Column { id: src, .. } if src == id)
+                                .then_some(a.output.id)
+                        })
+                    }
+                    LogicalPlan::Aggregate { outputs, .. } => outputs.iter().find_map(|a| {
+                        matches!(a.value, AggregateValue::Key(src) if src == id).then_some(a.field.id)
+                    }),
+                    _ => unreachable!(),
+                }
+                .context("order by requires an output column")?
+            }
             Expr::Identifier(name) => resolve_column(input, &name.value)?.id,
             Expr::Value(value) if let Value::Number(n, false) = &value.value => {
                 let position: usize = n.parse().context("expected an order by position")?;

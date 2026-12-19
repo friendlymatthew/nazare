@@ -163,6 +163,7 @@ fn aggregate_schema<'a>(
     let (capacity, computed) = match &plan.schedule {
         AggregateSchedule::Grouped { execution, .. } => match execution {
             GroupExecution::Empty => (0, false),
+            GroupExecution::OrderedJoin(plan) => (plan.capacity, true),
             GroupExecution::Buckets(groups) => (groups.output_capacity(), true),
         },
         _ => (1, false),
@@ -256,9 +257,19 @@ impl<'a> Pipeline<'a> {
                 }
             }
             Output::Aggregate(plan) => {
+                ensure!(
+                    plan.ordered_join().is_none(),
+                    "ordered aggregation requires a join"
+                );
                 return aggregate_schema(plan, *row_count, false, |id| {
                     sources.get(&id).map(|c| ColumnInfo::scan(c))
                 });
+            }
+            Output::Join(_)
+            | Output::OrderedJoinAggregate { .. }
+            | Output::Limit(_)
+            | Output::TopK(_) => {
+                bail!("expected intermediate input")
             }
             Output::Filter { .. } => bail!("standalone filter requires an intermediate input"),
             Output::Order(_) => bail!("order by requires an intermediate input"),

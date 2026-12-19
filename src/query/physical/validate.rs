@@ -35,6 +35,52 @@ impl<'a> Pipeline<'a> {
                     "unexpected intermediate definitions"
                 );
                 match &self.output {
+                    Output::Limit(n) => RelationSchema {
+                        // A permutation can still address the entire physical buffer.
+                        capacity: if input.indexed {
+                            input.capacity
+                        } else {
+                            input.capacity.min(*n as usize)
+                        },
+                        computed: input.computed || input.indexed,
+                        ..input.clone()
+                    },
+                    Output::Join(join) => {
+                        let build = schemas
+                            .get(join.build.0)
+                            .context("invalid join dependency")?;
+                        input.join(build, join)?
+                    }
+                    Output::OrderedJoinAggregate { join, aggregate } => {
+                        let build = schemas
+                            .get(join.build.0)
+                            .context("invalid join dependency")?;
+                        let joined = input.join(build, join)?;
+                        let AggregateSchedule::Grouped {
+                            keys,
+                            input: args,
+                            execution: GroupExecution::OrderedJoin(schedule),
+                        } = &aggregate.schedule
+                        else {
+                            bail!("expected ordered join schedule")
+                        };
+                        let candidate = super::ordered_join::Candidate {
+                            join,
+                            build,
+                            probe: input,
+                        };
+                        let expected = candidate.schedule(
+                            keys,
+                            args,
+                            &aggregate.accumulators,
+                            &aggregate.outputs,
+                        )?;
+                        ensure!(
+                            expected.as_ref() == Some(schedule),
+                            "invalid ordered join schedule"
+                        );
+                        joined.aggregate(aggregate)?
+                    }
                     Output::Filter { grid, predicates } => {
                         ensure!(*grid == Grid::block(input.capacity), "invalid filter grid");
                         ensure!(
@@ -51,6 +97,25 @@ impl<'a> Pipeline<'a> {
                             ..input.clone()
                         }
                     }
+                    Output::TopK(top) => {
+                        top.grid.validate(input.capacity)?;
+                        ensure!(
+                            top.grid.lanes.is_power_of_two()
+                                && input.supports_top_k(top.grid, top.limit),
+                            "invalid top-k schedule"
+                        );
+                        top.pass.validate(input)?;
+                        let mut columns = input.columns.clone();
+                        for column in &mut columns {
+                            column.info.ordered = false;
+                        }
+                        RelationSchema {
+                            capacity: top.limit as usize,
+                            computed: input.computed,
+                            indexed: false,
+                            columns,
+                        }
+                    }
                     Output::Order(order) => {
                         order.validate(input)?;
                         RelationSchema {
@@ -59,7 +124,13 @@ impl<'a> Pipeline<'a> {
                         }
                     }
                     Output::Materialize(plan) => input.project(plan)?,
-                    Output::Aggregate(plan) => input.aggregate(plan)?,
+                    Output::Aggregate(plan) => {
+                        ensure!(
+                            plan.ordered_join().is_none(),
+                            "ordered aggregation requires a join"
+                        );
+                        input.aggregate(plan)?
+                    }
                 }
             }
         };
@@ -75,6 +146,121 @@ impl<'a> Pipeline<'a> {
     }
 }
 
+impl super::group::ColumnInfo {
+    pub(super) fn join_domain(&self, capacity: usize) -> Result<JoinLookup> {
+        use crate::{DataType, IntegerType};
+        ensure!(
+            matches!(
+                self.ty,
+                DataType::Integer {
+                    kind: IntegerType::I32 | IntegerType::U32,
+                    scale: 0
+                }
+            ) && !self.nullable,
+            "expected non-null 32-bit integer key"
+        );
+        ensure!(self.unique, "join requires a unique build key");
+        if capacity == 0 {
+            return Ok(JoinLookup::default());
+        }
+        let domain = self.domain.context("missing join domain")?;
+        let lookup = JoinLookup::new(domain.min as u32, domain.max as u32, self.constant_bits)
+            .context("join domain too sparse for direct addressing")?;
+        let buckets = lookup.buckets;
+        ensure!(
+            buckets <= capacity.saturating_mul(16).max(1024) && u32::try_from(buckets).is_ok(),
+            "join domain too sparse for direct addressing"
+        );
+        Ok(lookup)
+    }
+}
+
+impl<'a> RelationSchema<'a> {
+    fn validate_join_predicates(&self, predicates: &[&crate::query::expr::Expr]) -> Result<()> {
+        ensure!(
+            predicates
+                .iter()
+                .all(|e| e.data_type() == crate::DataType::Boolean),
+            "expected boolean join filters"
+        );
+        self.validate_reads(predicates)
+    }
+
+    fn join(&self, build: &Self, join: &JoinPlan<'_>) -> Result<Self> {
+        build.validate_join_predicates(&join.build_predicates)?;
+        self.validate_join_predicates(&join.probe_predicates)?;
+        let build_key = build
+            .column(join.build_key)
+            .context("missing build key")?
+            .info;
+        ensure!(
+            build_key.join_domain(build.capacity)? == join.lookup,
+            "invalid join lookup"
+        );
+        let probe = self
+            .column(join.probe_key)
+            .context("missing probe key")?
+            .info;
+        ensure!(
+            !probe.nullable && probe.ty == build_key.ty,
+            "join key type mismatch"
+        );
+        ensure!(
+            !self.indexed && !build.indexed,
+            "expected materialized join inputs"
+        );
+        // For an inner equijoin the surviving probe key equals the build
+        // key, even when the latter is pruned from the output.
+        let dependency = Some(super::group::KeyDependency {
+            key: join.build_key,
+            max_distinct: build.capacity,
+        });
+        let mut columns = Vec::new();
+        for &id in join.columns {
+            let mut column = match (self.column(id), build.column(id)) {
+                (Some(c), None) => {
+                    let mut c = c.clone();
+                    if id == join.probe_key {
+                        c.info.dependency = dependency;
+                    }
+                    c
+                }
+                (None, Some(c)) => {
+                    let mut c = c.clone();
+                    c.info.unique &= probe.unique;
+                    c.info.dependency = dependency;
+                    c
+                }
+                _ => bail!("invalid join output"),
+            };
+            ensure!(
+                !column.info.nullable
+                    && (column.info.ty.fixed_width_bytes().is_some() || column.info.dictionary),
+                "unsupported join payload"
+            );
+            column.info.ordered = false;
+            column.identity = id;
+            column.storage = if column.info.dictionary {
+                super::StorageKind::Text
+            } else {
+                super::StorageKind::Scalar
+            };
+            columns.push(column);
+        }
+        let capacity = if build.capacity == 0 {
+            0
+        } else {
+            self.capacity
+        };
+        Ok(Self {
+            columns,
+            capacity,
+            computed: capacity != 0,
+            indexed: false,
+        })
+    }
+}
+
 impl Grid {
     pub(super) fn validate(self, rows: usize) -> Result<()> {
         ensure!(
@@ -87,20 +273,25 @@ impl Grid {
     }
 }
 
+impl OrderPass {
+    fn validate(&self, schema: &RelationSchema<'_>) -> Result<()> {
+        ensure!(!self.keys.is_empty(), "missing order by keys");
+        for key in &self.keys {
+            ensure!(
+                schema.column(key.column).is_some(),
+                "invalid order by source"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl OrderSchedule {
     fn validate(&self, schema: &RelationSchema<'_>) -> Result<()> {
         self.grid.validate(schema.capacity)?;
         ensure!(!self.passes.is_empty(), "missing order by passes");
-
         for pass in &self.passes {
-            ensure!(!pass.keys.is_empty(), "missing order by keys");
-
-            for key in &pass.keys {
-                ensure!(
-                    schema.column(key.column).is_some(),
-                    "invalid order by source"
-                );
-            }
+            pass.validate(schema)?;
         }
 
         ensure!(
@@ -206,7 +397,7 @@ impl AggregatePlan<'_> {
             AggregateSchedule::Grouped {
                 keys, execution, ..
             } => {
-                use super::group::{check_key, projection, schedule_method};
+                use super::group::{check_key, group_bound, projection, schedule_method};
                 ensure!(
                     !keys.is_empty() && keys.iter().collect::<BTreeSet<_>>().len() == keys.len(),
                     "invalid grouping keys"
@@ -221,11 +412,17 @@ impl AggregatePlan<'_> {
                 }
 
                 match execution {
+                    // The fused operator validates its schedule against both inputs.
+                    GroupExecution::OrderedJoin(_) => {}
                     GroupExecution::Empty => {
                         ensure!(row_count == 0, "nonempty input requires group aggregation")
                     }
                     GroupExecution::Buckets(plan) => {
                         plan.aggregate.validate(row_count)?;
+                        ensure!(
+                            !plan.dynamic_hash || matches!(plan.method, GroupMethod::Hash),
+                            "dynamic sizing requires hash grouping"
+                        );
 
                         let strategy = match plan.method {
                             GroupMethod::Dense(_) => GroupStrategy::Dense,
@@ -241,8 +438,13 @@ impl AggregatePlan<'_> {
                             }
                         };
 
+                        let max_groups = group_bound(&columns, row_count);
+                        ensure!(
+                            plan.max_groups == max_groups,
+                            "invalid group cardinality bound"
+                        );
                         let (method, buckets) =
-                            schedule_method(strategy, keys, &columns, plan.aggregate)?;
+                            schedule_method(strategy, keys, &columns, max_groups)?;
 
                         ensure!(plan.method == method, "invalid grouping method");
 

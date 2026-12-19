@@ -19,6 +19,7 @@ pub(super) struct KernelBuilder {
     parameters: Vec<u32>,
     functions: Vec<String>,
     body: String,
+    live_limit: Option<String>,
     pub source_row: &'static str,
 }
 
@@ -36,8 +37,16 @@ impl KernelBuilder {
             parameters: vec![0],
             functions: Vec::new(),
             body: String::new(),
+            live_limit: None,
             source_row: "row",
         })
+    }
+
+    /// Reuse the same bindings and helper functions for a shorter grid.
+    pub fn for_rows(&self, rows: usize) -> Self {
+        let mut kernel = self.clone();
+        kernel.grid.rows = rows;
+        kernel
     }
 
     pub fn live_count(&mut self, rows: RowCount) -> Result<String> {
@@ -47,14 +56,30 @@ impl KernelBuilder {
         })
     }
 
-    /// For independent rows only. Workgroup reductions must keep inactive lanes
-    /// participating in barriers and mask their input instead.
+    /// End the grid-stride loop at the live prefix. Block kernels must
+    /// still mask the last partial block and participate in every barrier.
     pub fn guard_rows(&mut self, rows: RowCount) -> Result<()> {
+        self.guard_prefix(rows, 1)
+    }
+
+    /// A scan level processes one entry per `divisor` original rows.
+    pub fn guard_prefix(&mut self, rows: RowCount, divisor: usize) -> Result<()> {
         if let RowCount::Computed(_) = rows {
-            let count = self.live_count(rows)?;
-            self.emit(format_args!("if row >= {count} {{ continue; }}"));
+            let n = self.live_count(rows)?;
+            let count = if divisor == 1 {
+                n
+            } else {
+                let d = u32::try_from(divisor)?;
+                // Round up without overflowing when the count is near u32::MAX.
+                format!("({n} / {d}u + u32({n} % {d}u != 0u))")
+            };
+            self.live_limit = Some(format!("min(params[0], {count})"));
         }
         Ok(())
+    }
+
+    pub fn row_limit(&self) -> &str {
+        self.live_limit.as_deref().unwrap_or("params[0]")
     }
 
     /// Resolve the logical lane once for all column reads and aligned writes.
@@ -210,6 +235,11 @@ impl KernelBuilder {
     /// all lanes visit every barrier even in the final partial block
     pub fn finish_blocks(self, globals: &str) -> Result<Dispatch> {
         let lanes = self.grid.lanes;
+        // Run one masked block on empty input so a prefix scan publishes zero.
+        let rows = match &self.live_limit {
+            Some(n) => format!("max(1u, {n})"),
+            None => "params[0]".to_owned(),
+        };
         let entry = format!(
             "
 {globals}
@@ -218,7 +248,7 @@ var<workgroup> block_count: u32;
 fn main(@builtin(local_invocation_index) lane: u32,
         @builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u) {{
     if lane == 0u {{
-        block_count = (params[0] - 1u) / {lanes}u + 1u;
+        block_count = ({rows} - 1u) / {lanes}u + 1u;
     }}
     let blocks = workgroupUniformLoad(&block_count);
     for (var block = group.x; block < blocks; block += groups.x) {{
@@ -234,6 +264,7 @@ fn main(@builtin(local_invocation_index) lane: u32,
     }
 
     pub fn finish(self) -> Result<Dispatch> {
+        let rows = self.row_limit();
         let lanes = self.grid.lanes;
         let entry = format!(
             "
@@ -242,7 +273,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) grou
     let stride = groups.x * {lanes}u;
     var row = gid.x;
     loop {{
-        if row >= params[0] {{ break; }}
+        if row >= {rows} {{ break; }}
         {}
         continuing {{
             row += stride;

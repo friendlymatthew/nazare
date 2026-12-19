@@ -463,6 +463,48 @@ fn intermediate_groups_preserve_live_rows_dictionaries_and_wide_totals() -> Resu
 
 #[test]
 #[ignore = "requires a gpu"]
+fn radix_and_order_respect_live_rows_across_scan_levels() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    // Three scan levels at capacity, with a partial final workgroup.
+    let ids: Vec<i32> = (0..65_539).rev().collect();
+    let keys: Vec<_> = ids.iter().map(|i| i % 7).collect();
+    catalog.register(
+        "facts",
+        Table::new([
+            Column::upload_fixed(&gpu, field("id", IntegerType::I32), &ids)?,
+            Column::upload_fixed(&gpu, field("k", IntegerType::I32), &keys)?,
+        ])?,
+    )?;
+    for n in [0, 1, 255, 256, 257, 65_537] {
+        let sql = format!(
+            "select k, count(*) from (select k, id from facts where id < {n} order by id) t group by k order by k"
+        );
+        let plan = compile_with(
+            &gpu,
+            &catalog,
+            GroupStrategy::Sort,
+            &sql,
+            std::convert::identity,
+        )?;
+        let mut prepared = PreparedQuery::new(&gpu, plan)?;
+        let expected: Vec<_> = (0..n.min(7))
+            .map(|key| {
+                vec![
+                    ScalarValue::from(key),
+                    ScalarValue::from(((n - key + 6) / 7) as u64),
+                ]
+            })
+            .collect();
+        for _ in 0..2 {
+            assert_eq!(prepared.execute()?.rows, expected, "live rows {n}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
 fn ordered_dynamic_input_spans_reduction_and_radix_blocks() -> Result<()> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let catalog = items(&gpu, 100)?;
@@ -534,5 +576,225 @@ fn sparse_row_ids_survive_multiple_blocks_and_regrouping() -> Result<()> {
         PreparedQuery::new(&gpu, plan)?.execute()?.rows,
         [[ScalarValue::from(-2i32)]]
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn top_k_gathers_dictionary_keys_and_shared_averages() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let catalog = items(&gpu, 100)?;
+    let sql = "select label,k,count(*),sum(v),avg(v) as mean,avg(v) as other
+        from items group by label,k order by mean desc,label,k";
+    let full = compile(&gpu, &catalog, GroupStrategy::Hash, sql)?;
+    let top = compile(
+        &gpu,
+        &catalog,
+        GroupStrategy::Hash,
+        &format!("{sql} limit 3"),
+    )?;
+    assert!(top.output.rows.indices.is_none());
+    let expected = PreparedQuery::new(&gpu, full)?.execute()?;
+    let actual = PreparedQuery::new(&gpu, top)?.execute()?;
+    assert_eq!(actual.rows, expected.rows[..3]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn hash_prefix_handles_empty_sparse_and_full_joins_on_reuse() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let ids: Vec<i32> = (0..1024).collect();
+    catalog.register(
+        "keys",
+        Table::new([Column::upload_fixed(
+            &gpu,
+            field("id", IntegerType::I32),
+            &ids,
+        )?])?,
+    )?;
+    catalog.register(
+        "facts",
+        Table::new([Column::upload_fixed(
+            &gpu,
+            field("fk", IntegerType::I32),
+            &ids.repeat(2),
+        )?])?,
+    )?;
+    for n in [0, 1, 13, 1024] {
+        let sql = format!(
+            "select fk, sum(id) from keys join facts on id = fk where id < {n} group by fk order by fk"
+        );
+        let plan = compile(&gpu, &catalog, GroupStrategy::Hash, &sql)?;
+        let mut query = PreparedQuery::new(&gpu, plan)?;
+        let expected = (0..n)
+            .map(|i| vec![ScalarValue::from(i), ScalarValue::from(i64::from(i) * 2)])
+            .collect::<Vec<_>>();
+        for _ in 0..3 {
+            assert_eq!(query.execute()?.rows, expected, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+fn range_catalog(gpu: &GpuContext, facts: &[(u32, i32)]) -> Result<Catalog> {
+    let mut catalog = Catalog::default();
+    catalog.register(
+        "orders",
+        Table::new([
+            Column::upload_packed(
+                gpu,
+                field("id", IntegerType::I32),
+                &[40, 8, 9, 10, 11, 41, 42, 43],
+            )?,
+            Column::upload_dictionary(gpu, "label", &["a", "b", "a", "a", "b", "c", "c", "b"])?,
+        ])?,
+    )?;
+    let (keys, values): (Vec<_>, Vec<_>) = facts.iter().copied().unzip();
+    catalog.register(
+        "lines",
+        Table::new([
+            Column::upload_packed(gpu, field("fk", IntegerType::I32), &keys)?,
+            Column::upload_fixed(gpu, field("v", IntegerType::I32), &values)?,
+        ])?,
+    )?;
+    Ok(catalog)
+}
+
+fn has_index(plan: &CompiledPlan) -> bool {
+    plan.resources
+        .iter()
+        .any(|r| matches!(r, compiler::Resource::Index { .. }))
+}
+
+#[test]
+fn range_join_requires_short_sorted_runs_and_one_group_per_key() -> Result<()> {
+    let gpu = GpuContext::noop();
+    let sql = "select fk, count(*) from orders join lines on id=fk group by fk";
+    for (facts, fused) in [
+        (vec![(8, 0); 256], true),
+        (vec![(8, 0); 257], false),
+        (vec![(8, 0), (9, 1), (8, 2)], false),
+    ] {
+        let catalog = range_catalog(&gpu, &facts)?;
+        let plan = compile(&gpu, &catalog, GroupStrategy::Auto, sql)?;
+        assert_eq!(has_index(&plan), fused);
+        if fused {
+            assert_eq!(plan.dispatches.len(), 1);
+        }
+        snapshot::render(&plan);
+    }
+    let catalog = range_catalog(&gpu, &[(8, 2), (8, 3), (10, 4)])?;
+    for sql in [
+        "select label, count(*) from orders join lines on id=fk group by label",
+        "select fk, v, count(*) from orders join lines on id=fk group by fk,v",
+        "select fk, sum(id) from orders join lines on id=fk group by fk",
+    ] {
+        let plan = compile(&gpu, &catalog, GroupStrategy::Auto, sql)?;
+        assert!(!has_index(&plan), "{sql}");
+        snapshot::render(&plan);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn ordered_join_matches_unordered_groups_across_executions() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut facts = vec![
+        (0, 7),
+        (8, i32::MAX),
+        (8, i32::MAX),
+        (8, -9),
+        (9, 0),
+        (10, -5),
+        (12, 50),
+        (32, 40),
+        (40, -7),
+        (41, 4),
+        (43, 6),
+        (43, 9),
+    ];
+    let ordered = range_catalog(&gpu, &facts)?;
+    facts.reverse();
+    let unordered = range_catalog(&gpu, &facts)?;
+    for sql in [
+        "select fk,label,count(*),sum(v),min(v),max(v),avg(v) from orders join lines on id=fk
+         where v <> 0 and label <> 'c' group by fk,label order by fk",
+        "select id,sum(v * 655.37) as s from orders join lines on id=fk group by id order by s desc limit 2",
+        "select id from orders join lines on id=fk group by id order by id",
+        "select fk,count(*) from orders join lines on id=fk where v > 0 and v < 0 group by fk",
+    ] {
+        let reference = compile(&gpu, &unordered, GroupStrategy::Hash, sql)?;
+        assert!(!has_index(&reference));
+        let expected = PreparedQuery::new(&gpu, reference)?.execute()?.rows;
+        let fused = compile(&gpu, &ordered, GroupStrategy::Auto, sql)?;
+        assert!(has_index(&fused), "{sql}");
+        let mut query = PreparedQuery::new(&gpu, fused)?;
+        for _ in 0..3 {
+            assert_eq!(query.execute()?.rows, expected, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn range_join_falls_back_when_combined_bindings_exceed_device_limits() -> Result<()> {
+    let gpu = GpuContext::noop();
+    let catalog = range_catalog(&gpu, &[(8, 1), (8, 3), (10, 2)])?;
+    let sql = "select fk,label,sum(v) from orders join lines on id=fk group by fk,label";
+    let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+    let logical = optimizer(Binder::new(&catalog).try_bind(&statement)?);
+    for max_storage_bindings in [8, 16] {
+        let limits = crate::gpu::GpuLimits {
+            max_storage_bindings,
+            ..gpu.limits()
+        };
+        let physical = PhysicalPlanner::new(&catalog)
+            .with_limits(limits)
+            .plan(&logical)?;
+        let plan = compiler::compile(&physical, limits)?;
+        assert_eq!(has_index(&plan), max_storage_bindings == 16);
+        snapshot::render(&plan);
+    }
+    Ok(())
+}
+
+#[test]
+fn ordered_join_is_an_explicit_auto_strategy() -> Result<()> {
+    use crate::query::physical::{AggregateSchedule, GroupExecution, Output};
+    let gpu = GpuContext::noop();
+    let catalog = range_catalog(&gpu, &[(8, 1), (8, 2), (9, 3)])?;
+    let sql = "select fk,count(*) from orders join lines on id=fk group by fk";
+    let stmt = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+    let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
+    let mut physical = PhysicalPlanner::new(&catalog).plan(&logical)?;
+    assert_eq!(physical.pipelines.len(), 3);
+    assert!(physical.to_string().contains("OrderedJoinAggregate"));
+    let Output::OrderedJoinAggregate { aggregate, .. } = &mut physical.pipelines[2].output else {
+        panic!()
+    };
+    let AggregateSchedule::Grouped {
+        execution: GroupExecution::OrderedJoin(schedule),
+        ..
+    } = &mut aggregate.schedule
+    else {
+        panic!()
+    };
+    assert_eq!(schedule.index.rows, 3);
+    assert_eq!(schedule.reduce.rows, 8);
+    schedule.bindings -= 1;
+    assert!(physical.validate().is_err());
+    for strategy in STRATEGIES {
+        let physical = PhysicalPlanner::new(&catalog)
+            .with_group_strategy(strategy)
+            .plan(&logical)?;
+        assert!(matches!(physical.pipelines[2].output, Output::Join(_)));
+        assert!(matches!(physical.pipelines[3].output, Output::Aggregate(_)));
+        let compiled = compiler::compile(&physical, gpu.limits())?;
+        assert!(!has_index(&compiled));
+        snapshot::render(&compiled);
+    }
     Ok(())
 }

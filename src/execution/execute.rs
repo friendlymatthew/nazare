@@ -21,11 +21,11 @@ impl<'a> PreparedQuery<'a> {
         let resources = Resources::allocate(gpu, &plan)?;
         let buffers = &resources.buffers;
 
-        let mut kernels = Vec::with_capacity(plan.dispatches.len());
-        for dispatch in plan.dispatches {
-            // lifetime analysis already checked the binding indices
+        let compile = |dispatch: crate::compiler::Dispatch| -> Result<Kernel> {
             let mut bindings = Vec::with_capacity(dispatch.bindings.len() + 1);
-            bindings.extend(dispatch.bindings.iter().map(|id| &buffers[id.0]));
+            for id in dispatch.bindings {
+                bindings.push(buffers.get(id.0).context("unknown shader buffer")?);
+            }
 
             let params;
             if !dispatch.parameters.is_empty() {
@@ -33,12 +33,24 @@ impl<'a> PreparedQuery<'a> {
                 bindings.push(params.raw());
             }
 
-            kernels.push(Kernel::new(
-                gpu,
-                dispatch.source,
-                &bindings,
-                dispatch.workgroups,
-            )?);
+            Kernel::new(gpu, dispatch.source, &bindings, dispatch.workgroups)
+        };
+        let mut indexes = Vec::new();
+        let mut setup = Vec::new();
+        for (i, resource) in plan.resources.into_iter().enumerate() {
+            if let crate::compiler::Resource::Index { build, .. } = resource {
+                indexes.push(buffers[i].clone());
+                setup.push(compile(build)?);
+            }
+        }
+        let kernels = plan
+            .dispatches
+            .into_iter()
+            .map(compile)
+            .collect::<Result<Vec<_>>>()?;
+        if !setup.is_empty() {
+            // Queue order makes the index visible without a CPU wait.
+            gpu::submit(gpu, &setup, &indexes, None);
         }
 
         let first_read = match plan.output.row_count() {

@@ -34,6 +34,11 @@ pub enum Resource {
     Existing(RawBuffer),
     /// Immutable data uploaded once when preparing the query.
     Data(Vec<u8>),
+    /// Zeroed and built once from immutable input when the query is prepared.
+    Index {
+        byte_len: u64,
+        build: Dispatch,
+    },
     Scratch {
         byte_len: u64,
         initialization: Initialization,
@@ -143,6 +148,10 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
             && let Input::Intermediate { pipeline: source } = pipeline.input
         {
             needed[source.0] = true;
+            if let Output::Join(join) | Output::OrderedJoinAggregate { join, .. } = &pipeline.output
+            {
+                needed[join.build.0] = true;
+            }
         }
     }
     for (i, (pipeline, schema)) in plan.pipelines.iter().zip(schemas).enumerate() {
@@ -169,7 +178,25 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
             resources: &mut resources,
             dispatches: &mut dispatches,
         };
-        relations[i] = Some(compiler.compile_pipeline(pipeline, schema.capacity)?);
+        relations[i] = Some(match &pipeline.output {
+            Output::Join(join) => super::join::compile(
+                &mut compiler,
+                relations[join.build.0]
+                    .as_ref()
+                    .context("missing build relation")?,
+                join,
+                schema.capacity,
+            )?,
+            Output::OrderedJoinAggregate { join, aggregate } => aggregate::ordered_join(
+                &mut compiler,
+                relations[join.build.0]
+                    .as_ref()
+                    .context("missing build relation")?,
+                join,
+                aggregate,
+            )?,
+            _ => compiler.compile_pipeline(pipeline, schema.capacity)?,
+        });
     }
     let output = relations[plan.root.0]
         .take()
@@ -196,19 +223,84 @@ pub(super) struct PipelineContext<'a> {
     pub(super) definitions: &'a BTreeMap<ColumnId, &'a Expr>,
 }
 
+impl PipelineContext<'_> {
+    pub(super) fn column(&self, id: ColumnId) -> Result<&MaterializedColumn> {
+        self.input
+            .column(id)?
+            .value
+            .stored()
+            .context("expected stored column")
+    }
+
+    pub(super) fn load_word(
+        &self,
+        kernel: &mut super::kernel::KernelBuilder,
+        id: ColumnId,
+        row: &str,
+    ) -> Result<String> {
+        let column = self.input.column(id)?;
+        let value = column.value.stored().context("expected stored column")?;
+        if self.input.rows.capacity == 0 && matches!(value.layout, BufferLayout::Constant(None)) {
+            // Empty grouped results carry only the type during expression validation.
+            return Ok("0u".into());
+        }
+        let (word, width) = kernel.load_fixed(value.layout, column.field.data_type, row)?;
+        ensure!(width == 1, "expected a single word");
+        Ok(word)
+    }
+}
+
 /// Borrow shared allocations and dispatches for exactly one pipeline.
 pub(super) struct Compiler<'a> {
     pub(super) limits: GpuLimits,
     pub(super) context: PipelineContext<'a>,
     averages: &'a mut HashMap<(AggregateState, AggregateState), BufferId>,
-    resources: &'a mut Vec<Resource>,
+    pub(super) resources: &'a mut Vec<Resource>,
     pub(super) dispatches: &'a mut Vec<Dispatch>,
 }
 
 impl<'a> Compiler<'a> {
+    pub(super) fn limit_count(&mut self, count: RowCount, limit: u32) -> Result<RowCount> {
+        use super::kernel::{Access, KernelBuilder};
+        let src = match count {
+            RowCount::Known(n) => return Ok(RowCount::Known(n.min(limit as usize))),
+            RowCount::Computed(src) => src,
+        };
+        let mut kernel = KernelBuilder::new(Grid { rows: 1, lanes: 1 })?;
+        let count = self.scratch(4);
+        let src = kernel.bind(src, Access::Read)?;
+        let dst = kernel.bind(count, Access::ReadWrite)?;
+        let limit = kernel.parameter(limit);
+        kernel.emit(format_args!("{dst}[0] = min({src}[0], {limit});"));
+        self.dispatches.push(kernel.finish()?);
+        Ok(RowCount::Computed(count))
+    }
+
     fn compile_pipeline(&mut self, pipeline: &Pipeline<'a>, capacity: usize) -> Result<Relation> {
         let input = self.context.input;
         match &pipeline.output {
+            Output::Join(_) | Output::OrderedJoinAggregate { .. } => {
+                unreachable!("handled with both inputs")
+            }
+            Output::TopK(top) => order::top_k(self, input, top),
+            Output::Limit(limit) => {
+                let mut rows = input.rows;
+                if rows.indices.is_some() {
+                    rows.source_count = Some(rows.physical_count());
+                }
+                rows.capacity = capacity;
+                rows.count = match rows.count {
+                    RowCount::Known(n) if rows.indices.is_some() => {
+                        let n = (*limit).min(u32::try_from(n)?);
+                        RowCount::Computed(self.data(n.to_ne_bytes().to_vec())?)
+                    }
+                    count => self.limit_count(count, *limit)?,
+                };
+                Ok(Relation {
+                    columns: input.columns.clone(),
+                    rows,
+                })
+            }
             Output::Aggregate(plan) => aggregate::compile(self, plan, capacity),
             Output::Materialize(plan) => project::compile(self, input.rows.capacity, plan),
             Output::Filter { grid, predicates } => super::compact::filter(self, *grid, predicates),
@@ -260,43 +352,15 @@ impl<'a> Compiler<'a> {
         match &self.resources[id.0] {
             Resource::Existing(buffer) => buffer.byte_len(),
             Resource::Data(bytes) => bytes.len() as u64,
-            Resource::Scratch { byte_len, .. } => *byte_len,
+            Resource::Scratch { byte_len, .. } | Resource::Index { byte_len, .. } => *byte_len,
         }
-    }
-
-    pub(super) fn column(&self, id: ColumnId) -> Result<&MaterializedColumn> {
-        self.context
-            .input
-            .column(id)?
-            .value
-            .stored()
-            .context("expected stored column")
-    }
-
-    pub(super) fn load_word(
-        &self,
-        kernel: &mut super::kernel::KernelBuilder,
-        id: ColumnId,
-        row: &str,
-    ) -> Result<String> {
-        let column = self.context.input.column(id)?;
-        let value = column.value.stored().context("expected stored column")?;
-        if self.context.input.rows.capacity == 0
-            && matches!(value.layout, BufferLayout::Constant(None))
-        {
-            // Empty grouped results carry only the type during expression validation.
-            return Ok("0u".into());
-        }
-        let (word, width) = kernel.load_fixed(value.layout, column.field.data_type, row)?;
-        ensure!(width == 1, "expected a single word");
-        Ok(word)
     }
 
     pub(super) fn input_column(&self, id: ColumnId) -> Result<OutputColumn> {
         let column = self.context.input.column(id)?;
         Ok(OutputColumn {
             field: column.field.clone(),
-            value: self.column(id)?.clone(),
+            value: self.context.column(id)?.clone(),
         })
     }
 

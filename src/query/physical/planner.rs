@@ -196,7 +196,8 @@ impl<'a> PhysicalPlanner<'a> {
         // Fuse scan-side projections and filters up to the first blocking operator.
         let mut stages = Vec::new();
         let mut node = logical;
-        while let LogicalPlan::OrderBy { input, .. }
+        while let LogicalPlan::Limit { input, .. }
+        | LogicalPlan::OrderBy { input, .. }
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Projection { input, .. } = node
@@ -209,7 +210,9 @@ impl<'a> PhysicalPlanner<'a> {
             .rposition(|op| {
                 matches!(
                     op,
-                    LogicalPlan::OrderBy { .. } | LogicalPlan::Aggregate { .. }
+                    LogicalPlan::Limit { .. }
+                        | LogicalPlan::OrderBy { .. }
+                        | LogicalPlan::Aggregate { .. }
                 )
             })
             .map_or(0, |i| match stages[i] {
@@ -224,11 +227,17 @@ impl<'a> PhysicalPlanner<'a> {
                 }
                 _ => i + 1,
             });
-        let base = stages.get(end).copied().unwrap_or(node);
-        let pipeline = self.plan_node(base)?;
-        stages.truncate(end);
-        let mut schemas = vec![pipeline.schema(&[])?];
-        let mut pipelines = vec![pipeline];
+        let mut schemas = Vec::new();
+        let mut pipelines = Vec::new();
+        if matches!(node, LogicalPlan::InnerJoin { .. }) {
+            self.plan_join_tree(node, &mut pipelines, &mut schemas)?;
+        } else {
+            let base = stages.get(end).copied().unwrap_or(node);
+            let pipeline = self.plan_node(base)?;
+            stages.truncate(end);
+            schemas.push(pipeline.schema(&[])?);
+            pipelines.push(pipeline);
+        }
         let mut filters = Vec::new();
         let mut stages = stages.into_iter().rev().peekable();
         while let Some(stage) = stages.next() {
@@ -249,6 +258,7 @@ impl<'a> PhysicalPlanner<'a> {
                 rows.predicates.push(predicate);
             }
             let output = match stage {
+                LogicalPlan::Limit { count, .. } => Output::Limit(*count),
                 LogicalPlan::Filter { .. } => {
                     let grid = rows.context(self.limits)?.filter_grid(&rows.predicates)?;
                     Output::Filter {
@@ -260,18 +270,70 @@ impl<'a> PhysicalPlanner<'a> {
                     let Some(schedule) = schema.schedule_order(keys, self.limits)? else {
                         continue;
                     };
-                    Output::Order(schedule)
+                    if let Some(LogicalPlan::Limit { count, .. }) = stages.peek()
+                        && schedule.passes.len() == 1
+                        && schema.supports_top_k(schedule.grid, *count)
+                        // Gather needs parameters, winners and a source/destination pair.
+                        && self.limits.max_storage_bindings >= 4 + usize::from(schema.computed) + usize::from(schema.indexed)
+                    {
+                        let limit = *count;
+                        stages.next();
+                        Output::TopK(super::TopKSchedule {
+                            grid: schedule.grid,
+                            pass: schedule.passes.into_iter().next().unwrap(),
+                            limit,
+                        })
+                    } else {
+                        Output::Order(schedule)
+                    }
                 }
                 LogicalPlan::Projection { assignments, .. } => {
                     self.bind_projection(&mut rows, assignments)?;
                     self.materialize(&mut rows)?
                 }
                 LogicalPlan::Aggregate { keys, outputs, .. } => {
-                    Output::Aggregate(AggregatePlanner::new(keys, &mut rows).plan(
+                    // The root of this join tree is private to the next stage.
+                    let candidate = match &pipelines[id.0] {
+                        Pipeline {
+                            input: Input::Intermediate { pipeline },
+                            output: Output::Join(join),
+                            ..
+                        } => Some(super::ordered_join::Candidate {
+                            join,
+                            probe: &schemas[pipeline.0],
+                            build: &schemas[join.build.0],
+                        }),
+                        _ => None,
+                    };
+                    let aggregate = AggregatePlanner::new(keys, &mut rows).plan(
                         outputs,
                         self.grouping,
                         self.limits,
-                    )?)
+                        candidate,
+                    )?;
+                    if aggregate.ordered_join().is_some() {
+                        let Pipeline {
+                            input,
+                            definitions,
+                            output: Output::Join(join),
+                        } = pipelines.pop().unwrap()
+                        else {
+                            unreachable!()
+                        };
+                        schemas.pop();
+                        let pipeline = Pipeline {
+                            input,
+                            definitions,
+                            output: Output::OrderedJoinAggregate {
+                                join,
+                                aggregate: Box::new(aggregate),
+                            },
+                        };
+                        schemas.push(pipeline.schema(&schemas)?);
+                        pipelines.push(pipeline);
+                        continue;
+                    }
+                    Output::Aggregate(aggregate)
                 }
                 _ => unreachable!(),
             };
@@ -283,6 +345,95 @@ impl<'a> PhysicalPlanner<'a> {
             root: PipelineId(pipelines.len() - 1),
             pipelines,
         })
+    }
+
+    fn plan_join_tree(
+        &self,
+        node: &'a LogicalPlan,
+        pipelines: &mut Vec<Pipeline<'a>>,
+        schemas: &mut Vec<RelationSchema<'a>>,
+    ) -> Result<Rows<'a>> {
+        let LogicalPlan::InnerJoin {
+            left,
+            right,
+            keys,
+            predicates,
+            columns,
+        } = node
+        else {
+            // Keep filters pending until we know which kernel will consume them.
+            return self.plan_rows(node);
+        };
+        ensure!(
+            predicates.is_empty(),
+            "expected equijoin without residual conditions"
+        );
+        let &[(a, b)] = keys.as_slice() else {
+            anyhow::bail!("expected one equality per join")
+        };
+        let left = self.plan_join_tree(left, pipelines, schemas)?;
+        let right = self.plan_join_tree(right, pipelines, schemas)?;
+        let lookup = |rows: &Rows<'_>, key| -> Result<_> {
+            let context = rows.context(self.limits)?;
+            let (info, _) = context.stored_key(key)?;
+            let lookup = info.join_domain(context.rows)?;
+            ensure!(
+                lookup.buckets as u64 <= self.limits.max_storage_buffer_bytes / 4,
+                "join lookup exceeds storage buffer limit"
+            );
+            Ok(lookup)
+        };
+        // Prefer the written order, but either side can supply the lookup.
+        let (build_left, lookup) = match lookup(&left, a) {
+            Ok(domain) => (true, domain),
+            Err(left_error) => (
+                false,
+                lookup(&right, b)
+                    .with_context(|| format!("no feasible join build side (left: {left_error})"))?,
+            ),
+        };
+        let mut finish = |mut rows: Rows<'a>, key, build| -> Result<_> {
+            if let Input::Intermediate { pipeline } = rows.input {
+                return Ok((pipeline, key, Vec::new()));
+            }
+            let filters =
+                if rows
+                    .context(self.limits)?
+                    .join_filter_fits(key, &rows.predicates, build)?
+                {
+                    std::mem::take(&mut rows.predicates)
+                } else {
+                    Vec::new()
+                };
+            // Without predicates this projection simply references scan buffers.
+            let output = self.materialize(&mut rows)?;
+            let pipeline = rows.finish(output);
+            let id = PipelineId(pipelines.len());
+            schemas.push(pipeline.schema(schemas)?);
+            pipelines.push(pipeline);
+            Ok((id, key, filters))
+        };
+        let l = finish(left, a, build_left)?;
+        let r = finish(right, b, !build_left)?;
+        let ((build, build_key, build_predicates), (probe, probe_key, probe_predicates)) =
+            if build_left { (l, r) } else { (r, l) };
+        let pipeline = Pipeline {
+            input: Input::Intermediate { pipeline: probe },
+            definitions: BTreeMap::new(),
+            output: Output::Join(JoinPlan {
+                build,
+                build_key,
+                probe_key,
+                build_predicates,
+                probe_predicates,
+                columns,
+                lookup,
+            }),
+        };
+        let id = PipelineId(pipelines.len());
+        schemas.push(pipeline.schema(schemas)?);
+        pipelines.push(pipeline);
+        Ok(Rows::intermediate(id, &schemas[id.0]))
     }
 
     fn plan_node(&self, node: &'a LogicalPlan) -> Result<Pipeline<'a>> {
@@ -317,7 +468,10 @@ impl<'a> PhysicalPlanner<'a> {
 
     fn plan_rows(&self, node: &'a LogicalPlan) -> Result<Rows<'a>> {
         match node {
-            LogicalPlan::Scan { table, columns } => self.plan_scan(*table, columns),
+            LogicalPlan::Limit { .. } | LogicalPlan::InnerJoin { .. } => {
+                anyhow::bail!("expected pipeline boundary")
+            }
+            LogicalPlan::Scan { table, columns, .. } => self.plan_scan(*table, columns),
             LogicalPlan::Filter { input, predicate } => self.plan_filter(input, predicate),
             LogicalPlan::Projection { input, assignments } => {
                 let mut rows = self.plan_rows(input)?;
@@ -338,8 +492,12 @@ impl<'a> PhysicalPlanner<'a> {
         outputs: &'a [AggregateOutput],
     ) -> Result<Pipeline<'a>> {
         let mut rows = self.plan_rows(input)?;
-        let aggregate =
-            AggregatePlanner::new(keys, &mut rows).plan(outputs, self.grouping, self.limits)?;
+        let aggregate = AggregatePlanner::new(keys, &mut rows).plan(
+            outputs,
+            self.grouping,
+            self.limits,
+            None,
+        )?;
 
         Ok(rows.finish(Output::Aggregate(aggregate)))
     }
@@ -473,6 +631,379 @@ mod tests {
     fn optimize(catalog: &Catalog, sql: &str) -> Result<LogicalPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         Ok(optimizer(Binder::new(catalog).try_bind(&statement)?))
+    }
+
+    #[test]
+    fn unique_build_bounds_group_storage_but_not_the_input_grid() -> Result<()> {
+        use crate::query::physical::{AggregateSchedule, GroupExecution, GroupMethod};
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = |name: &str| Field {
+            name: name.into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        catalog.register(
+            "orders",
+            Table::new([
+                Column::upload_fixed(&gpu, field("id"), &[1i32, 2, 3])?,
+                Column::upload_fixed(
+                    &gpu,
+                    Field {
+                        name: "day".into(),
+                        data_type: DataType::Date,
+                    },
+                    &[100i32, 3000, 100],
+                )?,
+            ])?,
+        )?;
+        catalog.register(
+            "lines",
+            Table::new([
+                Column::upload_packed(&gpu, field("fk"), &[3, 1, 2, 3].repeat(256))?,
+                Column::upload_fixed(&gpu, field("line"), &(0..1024i32).collect::<Vec<_>>())?,
+            ])?,
+        )?;
+
+        // The fact column fits, but a hash table sized from 1024 rows would not.
+        let limits = GpuLimits {
+            max_storage_buffer_bytes: 4096,
+            max_storage_bindings: 9,
+            ..gpu.limits()
+        };
+        let logical = optimize(
+            &catalog,
+            "select fk, day, count(*) as n from orders join lines on id = fk
+            group by fk, day order by n desc limit 2",
+        )?;
+        let mut plan = PhysicalPlanner::new(&catalog)
+            .with_limits(limits)
+            .plan(&logical)?;
+        crate::compiler::compile(&plan, limits)?;
+        let schemas = plan.schemas()?;
+        assert_eq!(schemas[2].capacity, 1024);
+        assert_eq!(schemas[3].capacity, 3);
+        let Output::Aggregate(aggregate) = &mut plan.pipelines[3].output else {
+            panic!("expected aggregate")
+        };
+        let AggregateSchedule::Grouped {
+            execution: GroupExecution::Buckets(group),
+            ..
+        } = &mut aggregate.schedule
+        else {
+            panic!("expected buckets")
+        };
+        assert_eq!(group.method, GroupMethod::Hash);
+        assert!(group.dynamic_hash);
+        assert_eq!(
+            (
+                group.aggregate.rows,
+                group.buckets(),
+                group.output_capacity()
+            ),
+            (1024, 6, 3)
+        );
+        group.max_groups = 2;
+        assert!(plan.validate().is_err());
+
+        // Compaction fits exactly without the extra live bucket count.
+        let tight = GpuLimits {
+            max_storage_bindings: 8,
+            ..limits
+        };
+        let plan = PhysicalPlanner::new(&catalog)
+            .with_limits(tight)
+            .plan(&logical)?;
+        let Output::Aggregate(aggregate) = &plan.pipelines[3].output else {
+            panic!()
+        };
+        let AggregateSchedule::Grouped {
+            execution: GroupExecution::Buckets(group),
+            ..
+        } = &aggregate.schedule
+        else {
+            panic!()
+        };
+        assert_eq!(group.method, GroupMethod::Hash);
+        assert!(!group.dynamic_hash);
+        crate::compiler::compile(&plan, tight)?;
+
+        // The same order can have many distinct line numbers.
+        let logical = optimize(
+            &catalog,
+            "select fk, count(*) from orders join lines on id = fk group by fk, day, line",
+        )?;
+        let plan = PhysicalPlanner::new(&catalog)
+            .with_group_strategy(GroupStrategy::Hash)
+            .plan(&logical)?;
+        assert_eq!(plan.schemas()?[plan.root.0].capacity, 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn join_filters_fuse_per_side_within_the_binding_limit() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let column = |name: &str, values: &[i32]| {
+            Column::upload_fixed(
+                &gpu,
+                Field {
+                    name: name.into(),
+                    data_type: DataType::integer(IntegerType::I32, 0),
+                },
+                values,
+            )
+        };
+        catalog.register(
+            "dim",
+            Table::new([
+                column("id", &[3, 1])?,
+                Column::upload_dictionary(&gpu, "label", &["a", "b"])?,
+            ])?,
+        )?;
+        catalog.register(
+            "facts",
+            Table::new([
+                column("fk", &[1, 3, 3])?,
+                column("x", &[2, 3, 4])?,
+                column("y", &[1, 2, 3])?,
+                column("z", &[1, 1, 0])?,
+            ])?,
+        )?;
+        // The right input must build. The probe reads four columns, with
+        // two references to x sharing a single binding.
+        let logical = optimize(
+            &catalog,
+            "select x from facts join dim on fk = id
+            where label = 'a' and x > y and z = 1 and x < 10",
+        )?;
+        for budget in [8, 9] {
+            let limits = GpuLimits {
+                max_storage_bindings: budget,
+                ..gpu.limits()
+            };
+            let mut plan = PhysicalPlanner::new(&catalog)
+                .with_limits(limits)
+                .plan(&logical)?;
+            let schemas = plan.schemas()?;
+            assert_eq!(schemas[0].computed, budget == 8);
+            assert!(!schemas[1].computed);
+            crate::compiler::compile(&plan, limits)?;
+            let Output::Join(join) = &mut plan.pipelines[2].output else {
+                panic!("expected join")
+            };
+            assert_eq!(join.build, PipelineId(1));
+            assert_eq!(join.build_predicates.len(), 1);
+            assert_eq!(join.probe_predicates.len(), if budget == 8 { 0 } else { 3 });
+            join.probe_predicates.push(join.build_predicates[0]);
+            assert!(plan.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_removes_only_proven_constant_bits() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = || Field {
+            name: "id".into(),
+            data_type: DataType::integer(IntegerType::U32, 0),
+        };
+        catalog.register(
+            "keys",
+            Table::new([Column::upload_packed(
+                &gpu,
+                field(),
+                &[8, 9, 10, 11, 40, 41, 42, 43],
+            )?])?,
+        )?;
+        catalog.register(
+            "facts",
+            Table::new([Column::upload_fixed(&gpu, field(), &[8u32, 8, 0, 40])?])?,
+        )?;
+        let logical = optimize(
+            &catalog,
+            "select k.id from keys k join facts f on k.id = f.id",
+        )?;
+        let mut plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+        let Output::Join(join) = &mut plan.pipelines[2].output else {
+            panic!()
+        };
+        assert_eq!(
+            join.lookup,
+            JoinLookup {
+                buckets: 8,
+                base: 0,
+                removed: 28,
+                expected: 8
+            }
+        );
+        join.lookup.expected = 0;
+        assert!(plan.validate().is_err());
+        assert_eq!(
+            JoinLookup::new(1, 180_000_000, 24).unwrap().buckets,
+            45_000_000
+        );
+        assert_eq!(JoinLookup::new(1, 7, !7).unwrap().removed, 0);
+        assert!(JoinLookup::new(0, u32::MAX, 0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_join_scope_and_predicate_routing() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        catalog.register(
+            "t",
+            Table::new([Column::upload_fixed(
+                &gpu,
+                Field {
+                    name: "id".into(),
+                    data_type: DataType::integer(IntegerType::I32, 0),
+                },
+                &[1i32, 2, 3],
+            )?])?,
+        )?;
+        let bind = |sql| {
+            let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+            Binder::new(&catalog).try_bind(&statement)
+        };
+        let invalid = "select a.id from t a, t b join t c on a.id=c.id where a.id=b.id";
+        assert!(
+            bind(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown table qualifier")
+        );
+
+        let sql = "select a.id from t a, t b join t c on c.id=b.id and b.id > 1
+                   where a.id=c.id and c.id < 3";
+        let bound = bind(sql)?;
+        let LogicalPlan::Projection { input, .. } = &bound else {
+            panic!()
+        };
+        let LogicalPlan::InnerJoin {
+            right,
+            keys,
+            predicates,
+            ..
+        } = &**input
+        else {
+            panic!()
+        };
+        assert!(keys.is_empty());
+        assert_eq!(predicates.len(), 1);
+        assert!(
+            matches!(&**right, LogicalPlan::InnerJoin {keys,predicates,..}
+            if keys.is_empty() && predicates.len()==1)
+        );
+        let logical = optimizer(bound);
+        let planner = PhysicalPlanner::new(&catalog);
+        let plan = planner.plan(&logical)?;
+        let Output::Join(first) = &plan.pipelines[2].output else {
+            panic!()
+        };
+        assert_eq!(first.build_predicates.len(), 1);
+        assert_eq!(first.probe_predicates.len(), 1);
+        plan.validate()?;
+        let residual = optimizer(bind("select a.id from t a join t b on a.id > b.id")?);
+        assert!(
+            planner
+                .plan(&residual)
+                .unwrap_err()
+                .to_string()
+                .contains("equijoin")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn join_dependencies_and_key_proofs() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = |name: &str| Field {
+            name: name.into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        catalog.register(
+            "keys",
+            Table::new([
+                Column::upload_fixed(&gpu, field("id"), &[3i32, 1, 2])?,
+                Column::upload_dictionary(&gpu, "label", &["x", "x", "y"])?,
+            ])?,
+        )?;
+        catalog.register(
+            "facts",
+            Table::new([
+                Column::upload_packed(&gpu, field("id"), &[1, 2, 3])?,
+                Column::upload_packed(&gpu, field("fk"), &[1, 1, 2])?,
+                Column::upload_fixed(&gpu, field("sparse"), &[i32::MIN, 0, i32::MAX])?,
+            ])?,
+        )?;
+        let planner = PhysicalPlanner::new(&catalog);
+        let logical = optimize(
+            &catalog,
+            "select f.id from keys k, facts f, facts g
+            where k.id = f.fk and f.id = g.fk and k.label = 'x' and g.id > 1",
+        )?;
+        let mut plan = planner.plan(&logical)?;
+        let schemas = plan.schemas()?;
+        for i in [0, 1, 3] {
+            let Output::Materialize(projection) = &plan.pipelines[i].output else {
+                panic!("expected scan")
+            };
+            assert!(projection.schedule.stages.is_empty());
+        }
+        let Output::Join(first) = &plan.pipelines[2].output else {
+            panic!("expected join")
+        };
+        assert_eq!(first.build_predicates.len(), 1);
+        // The first join drops the build key and filter-only label.
+        assert_eq!(schemas[2].columns.len(), 1);
+        assert!(schemas[2].columns[0].info.unique);
+        assert!(!schemas[4].columns[0].info.unique);
+        crate::compiler::compile(&plan, gpu.limits())?;
+        let Output::Join(join) = &mut plan.pipelines[4].output else {
+            panic!("expected join")
+        };
+        assert_eq!(join.build, PipelineId(2));
+        assert_eq!(join.probe_predicates.len(), 1);
+        join.build = PipelineId(4);
+        assert!(plan.validate().is_err());
+
+        for (sql, reason) in [
+            (
+                "select id from keys k join facts f on k.id = f.fk",
+                "ambiguous",
+            ),
+            ("select * from keys, facts", "expected one equality"),
+            (
+                "select * from facts a join facts b on a.fk = b.fk",
+                "unique",
+            ),
+            (
+                "select * from keys a join keys b on a.id > b.id",
+                "equijoin",
+            ),
+            (
+                "select * from keys a join keys b on a.id = b.id where a.label = b.label",
+                "one equality",
+            ),
+            (
+                "select * from facts a join facts b on a.sparse = b.sparse",
+                "sparse",
+            ),
+            ("select id from facts limit -1", "limit"),
+        ] {
+            let failure = match optimize(&catalog, sql) {
+                Ok(logical) => planner.plan(&logical).unwrap_err(),
+                Err(error) => error,
+            };
+            assert!(
+                format!("{failure:#}").contains(reason),
+                "{sql}: {failure:#}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

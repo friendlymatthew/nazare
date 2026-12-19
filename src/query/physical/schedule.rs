@@ -9,7 +9,7 @@ pub struct Grid {
 }
 
 impl Grid {
-    pub(super) fn block(rows: usize) -> Self {
+    pub(crate) fn block(rows: usize) -> Self {
         Self {
             rows,
             lanes: super::scheduler::BLOCK,
@@ -57,6 +57,21 @@ pub struct OrderPass {
     pub keys: Vec<OrderColumn>,
 }
 
+/// Each block retains a power-of-two prefix of candidates. Later levels
+/// compare the same original row IDs, preserving stable ties.
+#[derive(Debug)]
+pub struct TopKSchedule {
+    pub grid: Grid,
+    pub pass: OrderPass,
+    pub limit: u32,
+}
+
+impl TopKSchedule {
+    pub fn width(&self) -> usize {
+        (self.limit as usize).next_power_of_two()
+    }
+}
+
 /// Sort a block of row ids in shared memory, then merge pairs of sorted runs.
 #[derive(Debug)]
 pub struct OrderSchedule {
@@ -93,6 +108,17 @@ pub enum AggregateSchedule<'a> {
 pub enum GroupExecution {
     Empty,
     Buckets(GroupSchedule),
+    OrderedJoin(OrderedJoinSchedule),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct OrderedJoinSchedule {
+    pub index: Grid,
+    pub reduce: Grid,
+    pub capacity: usize,
+    pub projected: Vec<ColumnId>,
+    pub output: GroupOutput,
+    pub bindings: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -123,6 +149,9 @@ pub struct SortSchedule {
 
 #[derive(Debug)]
 pub struct GroupSchedule {
+    /// Restrict clearing, probing and compaction to a GPU-sized prefix.
+    pub dynamic_hash: bool,
+    pub max_groups: usize,
     pub method: GroupMethod,
     pub aggregate: Grid,
     pub compact: Grid,
@@ -143,7 +172,7 @@ impl GroupSchedule {
     }
 
     pub fn output_capacity(&self) -> usize {
-        self.aggregate.rows.min(self.buckets())
+        self.max_groups.min(self.buckets())
     }
 }
 

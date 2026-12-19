@@ -18,14 +18,24 @@ mod worker;
 // Query number, SQL, and the input table used for throughput.
 const QUERIES: &[(u32, &str, &str)] = &[
     (1, include_str!("queries/tpch/q1.sql"), "lineitem"),
+    (3, include_str!("queries/tpch/q3.sql"), "lineitem"),
     (6, include_str!("queries/tpch/q6.sql"), "lineitem"),
 ];
 
 fn main() -> Result<()> {
-    let (sf, with_duckdb) = options()?;
+    let (sf, with_duckdb, selected) = options()?;
+    let queries: Vec<_> = QUERIES
+        .iter()
+        .copied()
+        .filter(|&(q, _, _)| selected.is_none_or(|n| q == n))
+        .collect();
+    anyhow::ensure!(
+        !queries.is_empty(),
+        "query is not enabled in this benchmark"
+    );
     let mut criterion = Criterion::default().configure_from_args();
     let gpu = pollster::block_on(GpuContext::try_new())?;
-    let catalog = tpch::load(&gpu, f64::from(sf))?;
+    let catalog = tpch::load(&gpu, f64::from(sf), queries.iter().map(|&(_, sql, _)| sql))?;
     let mut duckdb = if with_duckdb {
         let mut worker = worker::Worker::duckdb("tpch", sf.to_string())?;
         let [_, _, config]: [String; 3] = serde_json::from_str(&worker.request("config")?)?;
@@ -37,7 +47,7 @@ fn main() -> Result<()> {
         None
     };
 
-    for &(number, sql, input) in QUERIES {
+    for (number, sql, input) in queries {
         let mut query =
             prepare(&gpu, &catalog, sql).with_context(|| format!("preparing Q{number}"))?;
         let result = query
@@ -94,7 +104,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn options() -> Result<(u32, bool)> {
+fn options() -> Result<(u32, bool, Option<u32>)> {
     // Criterion reads process arguments directly. Relaunch once with only its options.
     let mut command = Command::new(env::current_exe()?);
     let mut args = env::args_os().skip(1);
@@ -103,6 +113,11 @@ fn options() -> Result<(u32, bool)> {
     while let Some(arg) = args.next() {
         if arg == "--with-duckdb" {
             command.env("NAZARE_DUCKDB", "1");
+        } else if arg == "--query" {
+            command.env(
+                "NAZARE_TPCH_QUERY",
+                args.next().context("--query requires a number")?,
+            );
         } else if arg == "--sf" {
             command.env(
                 "NAZARE_TPCH_SF",
@@ -125,5 +140,14 @@ fn options() -> Result<(u32, bool)> {
         .parse::<NonZeroU32>()
         .context("--sf requires a positive integer")?;
 
-    Ok((sf.get(), env::var("NAZARE_DUCKDB").as_deref() == Ok("1")))
+    let query = env::var("NAZARE_TPCH_QUERY")
+        .ok()
+        .map(|n| n.parse())
+        .transpose()
+        .context("--query requires a number")?;
+    Ok((
+        sf.get(),
+        env::var("NAZARE_DUCKDB").as_deref() == Ok("1"),
+        query,
+    ))
 }

@@ -1,6 +1,6 @@
 use anyhow::{Result, bail, ensure};
 
-use super::{compile::Compiler, kernel::KernelBuilder};
+use super::{compile::PipelineContext, kernel::KernelBuilder};
 use crate::{
     DataType, ScalarValue,
     query::expr::{BinaryOp, Expr, UnaryOp},
@@ -16,33 +16,33 @@ fn literal(value: &ScalarValue) -> Result<u32> {
 }
 
 // a plan without dispatches must still reject unsupported scalar expressions
-pub(super) fn validate(compiler: &Compiler<'_>, expressions: &[&Expr]) -> Result<()> {
+pub(super) fn validate(context: &PipelineContext<'_>, expressions: &[&Expr]) -> Result<()> {
     // Run the same lowering checks as a populated input without dispatching.
     let mut kernel = KernelBuilder::new(crate::query::physical::Grid { rows: 0, lanes: 1 })?;
     for expr in expressions {
-        lower(expr, compiler, &mut kernel)?;
+        lower(expr, context, &mut kernel)?;
     }
     Ok(())
 }
 
 pub(super) fn condition(
-    compiler: &Compiler<'_>,
+    context: &PipelineContext<'_>,
     predicates: &[&Expr],
     kernel: &mut KernelBuilder,
 ) -> Result<String> {
     Ok(predicates
         .iter()
-        .map(|p| lower(p, compiler, kernel))
+        .map(|p| lower(p, context, kernel))
         .collect::<Result<Vec<_>>>()?
         .join(" && "))
 }
 
 pub(super) fn lower_word(
     expr: &Expr,
-    compiler: &Compiler<'_>,
+    context: &PipelineContext<'_>,
     kernel: &mut KernelBuilder,
 ) -> Result<String> {
-    let value = lower(expr, compiler, kernel)?;
+    let value = lower(expr, context, kernel)?;
     Ok(match expr.data_type() {
         DataType::Boolean => format!("select(0u, 1u, {value})"),
         ty if ty.is_signed_integer() || ty == DataType::Date => format!("bitcast<u32>({value})"),
@@ -53,18 +53,18 @@ pub(super) fn lower_word(
 /// Counts are stored as one unsigned word, other 64-bit integers as a pair.
 pub(super) fn wide_integer(
     expr: &Expr,
-    compiler: &Compiler<'_>,
+    context: &PipelineContext<'_>,
     kernel: &mut KernelBuilder,
 ) -> Result<String> {
     let bits = match expr {
         Expr::Literal(ScalarValue::I64 { units, .. }) => *units as u64,
         Expr::Literal(ScalarValue::U64 { units, .. }) => *units,
         Expr::Column { id, data_type } => {
-            if let Some(definition) = compiler.context.definitions.get(id) {
-                return wide_integer(definition, compiler, kernel);
+            if let Some(definition) = context.definitions.get(id) {
+                return wide_integer(definition, context, kernel);
             }
-            let layout = compiler.column(*id)?.layout;
-            if compiler.context.input.rows.capacity == 0 {
+            let layout = context.column(*id)?.layout;
+            if context.input.rows.capacity == 0 {
                 return Ok("vec2u(0u)".into());
             }
             let (value, width) = kernel.load_fixed(layout, *data_type, kernel.source_row)?;
@@ -81,7 +81,7 @@ pub(super) fn wide_integer(
     Ok(format!("vec2u({low}, {high})"))
 }
 
-fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Result<String> {
+fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder) -> Result<String> {
     let ty = expr.data_type();
     ensure!(
         ty != DataType::Utf8,
@@ -93,11 +93,11 @@ fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Re
     );
     let word = match expr {
         Expr::Column { id, .. } => {
-            if let Some(definition) = compiler.context.definitions.get(id) {
-                return lower(definition, compiler, kernel);
+            if let Some(definition) = context.definitions.get(id) {
+                return lower(definition, context, kernel);
             }
 
-            compiler.load_word(kernel, *id, kernel.source_row)?
+            context.load_word(kernel, *id, kernel.source_row)?
         }
         Expr::Literal(value) => kernel.parameter(literal(value)?),
         Expr::Unary {
@@ -105,7 +105,7 @@ fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Re
             expr,
             ..
         } => {
-            let value = lower(expr, compiler, kernel)?;
+            let value = lower(expr, context, kernel)?;
             return Ok(format!("(!{value})"));
         }
         Expr::Binary {
@@ -128,10 +128,28 @@ fn lower(expr: &Expr, compiler: &Compiler<'_>, kernel: &mut KernelBuilder) -> Re
             };
 
             let operand = left.data_type();
+            if operand == DataType::Utf8 && matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
+                let (id, label) = match (left.as_ref(), right.as_ref()) {
+                    (Expr::Column { id, .. }, Expr::Literal(ScalarValue::Utf8(label)))
+                    | (Expr::Literal(ScalarValue::Utf8(label)), Expr::Column { id, .. }) => {
+                        (*id, label)
+                    }
+                    _ => bail!("expected dictionary column and literal"),
+                };
+                let dictionary = context.column(id)?.dictionary.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("text predicates require dictionary encoding")
+                })?;
+                let Some(code) = dictionary.values().iter().position(|x| x == label) else {
+                    return Ok(matches!(op, BinaryOp::NotEqual).to_string());
+                };
+                let value = context.load_word(kernel, id, kernel.source_row)?;
+                let code = kernel.parameter(u32::try_from(code)?);
+                return Ok(format!("({value} {token} {code})"));
+            }
             if matches!(operand, DataType::Integer { .. }) && operand.fixed_width_bytes() == Some(8)
             {
-                let lhs = wide_integer(left, compiler, kernel)?;
-                let rhs = wide_integer(right, compiler, kernel)?;
+                let lhs = wide_integer(left, context, kernel)?;
+                let rhs = wide_integer(right, context, kernel)?;
                 let signed = operand.is_signed_integer();
                 kernel.include(
                     "
@@ -146,8 +164,8 @@ fn compare_integer(a: vec2u, b: vec2u, is_signed: bool) -> i32 {
                 ));
             }
 
-            let lhs = lower(left, compiler, kernel)?;
-            let rhs = lower(right, compiler, kernel)?;
+            let lhs = lower(left, context, kernel)?;
+            let rhs = lower(right, context, kernel)?;
 
             return Ok(format!("({lhs} {token} {rhs})"));
         }

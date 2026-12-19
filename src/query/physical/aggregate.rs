@@ -41,6 +41,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
         outputs: &'a [AggregateOutput],
         grouping: GroupStrategy,
         limits: GpuLimits,
+        candidate: Option<super::ordered_join::Candidate<'_, 'a>>,
     ) -> Result<AggregatePlan<'a>> {
         let outputs: Vec<_> = outputs
             .iter()
@@ -49,17 +50,32 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
 
         let predicates = std::mem::take(&mut self.rows.predicates);
 
-        Ok(AggregatePlan {
-            schedule: self.rows.context(limits)?.aggregate(
+        let input = AggregateInput {
+            predicates,
+            expressions: self.expressions.finish(),
+        };
+        let schedule = if grouping == GroupStrategy::Auto
+            && let Some(candidate) = candidate
+            && let Some(schedule) =
+                candidate.schedule(self.keys, &input, &self.accumulators, &outputs)?
+            && schedule.fits(&self.accumulators, limits)
+        {
+            super::AggregateSchedule::Grouped {
+                input,
+                keys: self.keys,
+                execution: super::GroupExecution::OrderedJoin(schedule),
+            }
+        } else {
+            self.rows.context(limits)?.aggregate(
                 grouping,
                 self.keys,
-                AggregateInput {
-                    predicates,
-                    expressions: self.expressions.finish(),
-                },
+                input,
                 &self.accumulators,
                 &outputs,
-            )?,
+            )?
+        };
+        Ok(AggregatePlan {
+            schedule,
             accumulators: self.accumulators,
             outputs,
         })

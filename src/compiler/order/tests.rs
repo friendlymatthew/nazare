@@ -456,3 +456,105 @@ fn non_adjacent_dependency_skips_an_unrelated_scan() -> Result<()> {
     assert!(plan.validate().is_err());
     Ok(())
 }
+
+#[test]
+fn top_k_bounds_candidates_and_falls_back_for_wide_orders() -> Result<()> {
+    let gpu = GpuContext::noop();
+    let catalog = numbers(&gpu, 100_003)?;
+    let plan = compile(&catalog, "select * from t order by a, b desc limit 10", 8)?;
+    snapshot::render(&plan);
+    assert_eq!(plan.output.rows.capacity, 10);
+    assert_eq!(plan.output.rows.count, compiler::RowCount::Known(10));
+    assert!(plan.output.rows.indices.is_none());
+    assert!(plan.output.rows.source_count.is_none());
+    for resource in &plan.resources {
+        if let Resource::Scratch { byte_len, .. } = resource {
+            assert!(*byte_len <= 100_003u64.div_ceil(256) * 16 * 4);
+        }
+    }
+    for sql in [
+        format!("{ORDER} limit 10"),
+        "select * from t order by a limit 65".into(),
+    ] {
+        let plan = compile(&catalog, &sql, 8)?;
+        assert!(plan.output.rows.indices.is_some());
+        snapshot::render(&plan);
+    }
+    let small = numbers(&gpu, 100)?;
+    assert!(
+        compile(&small, "select a from t order by a limit 1", 3)?
+            .output
+            .rows
+            .indices
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn top_k_preserves_ties_and_winners_from_partial_blocks() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let ids: Vec<i32> = (0..70_003).rev().collect();
+    let keys: Vec<_> = ids.iter().map(|id| id % 11).collect();
+    catalog.register(
+        "t",
+        Table::new([
+            Column::upload_fixed(&gpu, field("id", 0), &ids)?,
+            Column::upload_fixed(&gpu, field("k", 0), &keys)?,
+        ])?,
+    )?;
+    for (n, limit) in [
+        (0, 10),
+        (1, 10),
+        (9, 10),
+        (17, 10),
+        (255, 10),
+        (256, 10),
+        (257, 1),
+        (4097, 64),
+        (65537, 10),
+    ] {
+        for order in ["k desc", "id"] {
+            let sql = format!("select id,k from t where id < {n} order by {order} limit {limit}");
+            let plan = compile(&catalog, &sql, 8)?;
+            assert!(plan.output.rows.indices.is_none());
+            let actual = PreparedQuery::new(&gpu, plan)?.execute()?;
+            let mut expected: Vec<_> = (0..n).rev().collect();
+            expected.sort_by_key(|&id| if order == "id" { id } else { -(id % 11) });
+            let rows = expected
+                .into_iter()
+                .take(limit)
+                .map(|id| vec![ScalarValue::from(id), ScalarValue::from(id % 11)])
+                .collect::<Vec<_>>();
+            assert_eq!(actual.rows, rows, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn top_k_composes_with_a_prior_permutation_and_downstream_aggregate() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let ids: Vec<_> = (0..512i32).collect();
+    catalog.register(
+        "t",
+        Table::new([Column::upload_fixed(&gpu, field("id", 0), &ids)?])?,
+    )?;
+    let sql = "select id from (select id from t order by id desc limit 65) ranked
+               order by id limit 10";
+    let plan = compile(&catalog, sql, 8)?;
+    assert!(plan.output.rows.indices.is_none());
+    let actual = PreparedQuery::new(&gpu, plan)?.execute()?;
+    let expected = (447..457)
+        .map(|id| vec![ScalarValue::from(id)])
+        .collect::<Vec<_>>();
+    assert_eq!(actual.rows, expected);
+    let aggregate = compile(&catalog, &format!("select sum(id) from ({sql}) winners"), 8)?;
+    let result = PreparedQuery::new(&gpu, aggregate)?.execute()?;
+    assert_eq!(result.rows, vec![vec![ScalarValue::from(4515i64)]]);
+    Ok(())
+}

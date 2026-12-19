@@ -1,3 +1,5 @@
+mod join;
+
 use std::{
     collections::{HashMap, HashSet},
     mem,
@@ -58,6 +60,11 @@ pub fn optimizer(mut plan: LogicalPlan) -> LogicalPlan {
 fn eliminate_projection(plan: &mut LogicalPlan) {
     let (input, assignments) = match plan {
         LogicalPlan::Scan { .. } => return,
+        LogicalPlan::InnerJoin { left, right, .. } => {
+            eliminate_projection(left);
+            return eliminate_projection(right);
+        }
+        LogicalPlan::Limit { input, .. } => return eliminate_projection(input),
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::OrderBy { input, .. }
         | LogicalPlan::Aggregate { input, .. } => {
@@ -68,7 +75,12 @@ fn eliminate_projection(plan: &mut LogicalPlan) {
 
     eliminate_projection(input);
 
-    let LogicalPlan::Scan { table, columns } = input.as_mut() else {
+    let LogicalPlan::Scan {
+        table,
+        columns,
+        qualifier,
+    } = input.as_mut()
+    else {
         return;
     };
 
@@ -121,6 +133,7 @@ fn eliminate_projection(plan: &mut LogicalPlan) {
 
     *plan = LogicalPlan::Scan {
         table: *table,
+        qualifier: mem::take(qualifier),
         columns: mem::take(columns),
     };
 }
@@ -143,9 +156,45 @@ fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: boo
                 keys,
             }
         }
-        Scan { table, mut columns } => {
+        Limit { input, count } => Limit {
+            input: Box::new(prune_columns(*input, required, true)),
+            count,
+        },
+        InnerJoin {
+            left,
+            right,
+            mut keys,
+            predicates,
+            mut columns,
+        } => {
+            let (left, right, predicates) = join::normalize(*left, *right, predicates, &mut keys);
+            for predicate in &predicates {
+                predicate.visit_columns(&mut |id| required.insert(id));
+            }
+            columns.retain(|&id| required.contains(id));
+            for &(a, b) in &keys {
+                required.insert(a);
+                required.insert(b);
+            }
+            InnerJoin {
+                left: Box::new(prune_columns(left, required, false)),
+                right: Box::new(prune_columns(right, required, false)),
+                predicates,
+                keys,
+                columns,
+            }
+        }
+        Scan {
+            table,
+            mut columns,
+            qualifier,
+        } => {
             columns.retain(|column| required.contains(column.output.id));
-            Scan { table, columns }
+            Scan {
+                table,
+                columns,
+                qualifier,
+            }
         }
         Aggregate {
             input,
@@ -354,7 +403,10 @@ mod tests {
                 ControlFlow::<()>::Continue(())
             });
 
-            let LogicalPlan::Scan { table: id, columns } = optimizer(plan) else {
+            let LogicalPlan::Scan {
+                table: id, columns, ..
+            } = optimizer(plan)
+            else {
                 panic!("expected scan for {sql}");
             };
 

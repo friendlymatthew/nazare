@@ -80,6 +80,16 @@ impl<'a> Resources<'a> {
                     buffers[id] = Some(gpu.upload_buffer(bytes)?.into_raw());
                     continue;
                 }
+                Resource::Index { byte_len, .. } => {
+                    // This buffer survives every execution. Never alias it with scratch.
+                    let allocation = Scratch::acquire(gpu, *byte_len)?;
+                    buffers[id] = Some(allocation.buffer.clone());
+                    slots.push(ScratchSlot {
+                        allocation,
+                        available_after: usize::MAX,
+                    });
+                    continue;
+                }
                 Resource::Scratch {
                     byte_len,
                     initialization,

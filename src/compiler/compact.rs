@@ -15,7 +15,7 @@ pub(super) fn filter(
 ) -> Result<Relation> {
     let input = compiler.context.input;
     if grid.rows == 0 {
-        expr::validate(compiler, predicates)?;
+        expr::validate(&compiler.context, predicates)?;
         return Ok(input.clone());
     }
 
@@ -26,7 +26,7 @@ pub(super) fn filter(
     let n = mark.live_count(input.rows.count)?;
     mark.emit(format_args!("var matched = false; if row < {n} {{"));
     mark.map_row(input.rows.indices)?;
-    let condition = expr::condition(compiler, predicates, &mut mark)?;
+    let condition = expr::condition(&compiler.context, predicates, &mut mark)?;
     mark.emit(format_args!("matched = {condition}; }}"));
     compiler
         .dispatches

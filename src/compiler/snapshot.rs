@@ -12,6 +12,10 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
             Resource::Data(bytes) => {
                 writeln!(summary, "b{i}: constant {} bytes", bytes.len()).unwrap();
             }
+            Resource::Index { byte_len, build } => {
+                kernel::validate(build);
+                writeln!(summary, "b{i}: index {byte_len} bytes").unwrap();
+            }
             Resource::Scratch {
                 byte_len,
                 initialization,

@@ -46,8 +46,18 @@ pub(super) fn compile(
         "group table exceeds storage buffer limit"
     );
 
+    let bytes = words as u64 * 4;
+    let (buffer, active) = match compiler.context.input.rows.count {
+        RowCount::Computed(rows) if schedule.dynamic_hash => {
+            let buffer = compiler.scratch(bytes);
+            let active = clear_hash_prefix(compiler, schedule, rows, buffer, stride)?;
+            (buffer, Some(active))
+        }
+        _ => (compiler.zeroed_scratch(bytes), None),
+    };
     let table = BucketTable {
-        buffer: compiler.zeroed_scratch(words as u64 * 4),
+        buffer,
+        active,
         stride,
         schedule,
         layout,
@@ -59,7 +69,39 @@ pub(super) fn compile(
     table.compact(compiler)
 }
 
+// At most one new group per live input row. Keep the same 50% load
+// bound as the static plan, including when the input shrinks between runs.
+fn clear_hash_prefix(
+    compiler: &mut Compiler<'_>,
+    schedule: &GroupSchedule,
+    rows: BufferId,
+    buffer: BufferId,
+    stride: usize,
+) -> Result<BufferId> {
+    let active = compiler.scratch(4);
+    let mut size = KernelBuilder::new(crate::query::physical::Grid { rows: 1, lanes: 1 })?;
+    let live = size.bind(rows, Access::Read)?;
+    let bound = size.parameter(u32::try_from(schedule.max_groups)?);
+    let out = size.bind(active, Access::ReadWrite)?;
+    size.emit(format_args!(
+        "{out}[0] = 2u * max(1u, min({live}[0], {bound}));"
+    ));
+    compiler.dispatches.push(size.finish()?);
+
+    let mut clear = KernelBuilder::new(schedule.compact)?;
+    clear.guard_rows(RowCount::Computed(active))?;
+    let table = clear.bind(buffer, Access::ReadWrite)?;
+    clear.emit(format_args!(
+        "for (var i = 0u; i < {stride}u; i++) {{
+            {table}[row * {stride}u + i] = 0u;
+        }}"
+    ));
+    compiler.dispatches.push(clear.finish()?);
+    Ok(active)
+}
+
 struct BucketTable<'a> {
+    active: Option<BufferId>,
     buffer: BufferId,
     stride: usize,
     schedule: &'a GroupSchedule,
@@ -80,7 +122,7 @@ impl BucketTable<'_> {
         }
 
         if !input.predicates.is_empty() {
-            let condition = expr::condition(compiler, &input.predicates, &mut kernel)?;
+            let condition = expr::condition(&compiler.context, &input.predicates, &mut kernel)?;
             kernel.emit(format_args!("if !({condition}) {{ continue; }}"));
         }
 
@@ -95,7 +137,7 @@ impl BucketTable<'_> {
 
                 for (i, (&id, dim)) in self.keys.iter().zip(dimensions).enumerate() {
                     let source = kernel.source_row;
-                    let value = compiler.load_word(&mut kernel, id, source)?;
+                    let value = compiler.context.load_word(&mut kernel, id, source)?;
                     let base = kernel.parameter(dim.base as u32);
 
                     if i == 0 {
@@ -137,15 +179,18 @@ impl BucketTable<'_> {
         kernel: &mut KernelBuilder,
         table: &str,
     ) -> Result<()> {
-        let capacity = kernel.parameter(self.schedule.buckets() as u32);
+        let capacity = match self.active {
+            Some(id) => kernel.live_count(RowCount::Computed(id))?,
+            None => kernel.parameter(self.schedule.buckets() as u32),
+        };
         let stride = self.stride;
         let mut comparisons = Vec::new();
 
         kernel.emit("var hash = 2166136261u;");
 
         for (i, &id) in self.keys.iter().enumerate() {
-            let value = compiler.load_word(kernel, id, kernel.source_row)?;
-            let other = compiler.load_word(kernel, id, "other")?;
+            let value = compiler.context.load_word(kernel, id, kernel.source_row)?;
+            let other = compiler.context.load_word(kernel, id, "other")?;
 
             kernel.emit(format_args!(
                 "let key{i} = {value}; hash = (hash ^ key{i}) * 16777619u;"
@@ -175,6 +220,9 @@ impl BucketTable<'_> {
 
     fn compact(&self, compiler: &mut Compiler<'_>) -> Result<GroupResult> {
         let mut kernel = KernelBuilder::new(self.schedule.compact)?;
+        if let Some(active) = self.active {
+            kernel.guard_rows(RowCount::Computed(active))?;
+        }
         let groups = compiler.zeroed_scratch(4);
         let table = kernel.bind(self.buffer, Access::Read)?;
         let size = kernel.bind(groups, Access::Atomic)?;
@@ -219,7 +267,11 @@ impl BucketTable<'_> {
 
                     format!("{digit} + {base}")
                 }
-                _ => compiler.load_word(&mut kernel, id, &format!("({table}[bucket] - 1u)"))?,
+                _ => compiler.context.load_word(
+                    &mut kernel,
+                    id,
+                    &format!("({table}[bucket] - 1u)"),
+                )?,
             };
 
             let values = compiler.scratch(capacity as u64 * 4);

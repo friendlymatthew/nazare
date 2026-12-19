@@ -179,6 +179,11 @@ pub struct Column {
     storage: ColumnStorage,
     domain: Option<ColumnDomain>,
     ordered: bool,
+    pub(crate) unique: bool,
+    /// Bits shared by every unique 32-bit key. Their values come from the minimum.
+    pub(crate) constant_bits: u32,
+    /// Longest equal-key run for ordered 32-bit integer columns.
+    pub(crate) max_run_length: Option<usize>,
     row_count: usize,
 }
 
@@ -186,6 +191,32 @@ pub struct Column {
 pub(crate) enum ColumnBuffers<T> {
     Words(T, u32),
     Text(T, T),
+}
+
+fn key_statistics(values: &[u32], ordered: bool) -> (bool, u32, Option<usize>) {
+    let max_run_length = ordered.then(|| {
+        values
+            .chunk_by(|a, b| a == b)
+            .map(<[u32]>::len)
+            .max()
+            .unwrap_or(0)
+    });
+    let unique = match max_run_length {
+        Some(longest) => longest <= 1,
+        None => {
+            // Avoid reserving a full-size set for columns with early duplicates.
+            let mut seen = HashSet::new();
+            values.iter().all(|&v| seen.insert(v))
+        }
+    };
+    let constant_bits = if unique && values.len() > 1 {
+        !values
+            .iter()
+            .fold(0, |bits, &word| bits | (word ^ values[0]))
+    } else {
+        0
+    };
+    (unique, constant_bits, max_run_length)
 }
 
 impl Column {
@@ -221,6 +252,9 @@ impl Column {
             row_count: buffer.len(),
             domain: None,
             ordered: false,
+            unique: false,
+            constant_bits: 0,
+            max_run_length: None,
             storage: ColumnStorage::FixedWidth(buffer.into_raw()),
         })
     }
@@ -252,6 +286,16 @@ impl Column {
             DataType::Float64 | DataType::Utf8 => (None, false),
         };
 
+        if matches!(
+            column.field.data_type,
+            DataType::Integer {
+                kind: IntegerType::I32 | IntegerType::U32,
+                scale: 0
+            }
+        ) {
+            (column.unique, column.constant_bits, column.max_run_length) =
+                key_statistics(bytemuck::cast_slice(values), column.ordered);
+        }
         Ok(column)
     }
 
@@ -276,11 +320,25 @@ impl Column {
             DataType::Utf8 => bail!("use dictionary codes for packed text"),
         }
 
+        let (unique, constant_bits, max_run_length) = if matches!(
+            field.data_type,
+            DataType::Integer {
+                kind: IntegerType::I32 | IntegerType::U32,
+                scale: 0
+            }
+        ) {
+            key_statistics(values, ordered)
+        } else {
+            (false, 0, None)
+        };
         Ok(Self {
             field: Arc::new(field),
             row_count: values.len(),
             domain,
             ordered,
+            unique,
+            constant_bits,
+            max_run_length,
             storage: ColumnStorage::Packed(PackedBuffer::upload(gpu, values, max)?),
         })
     }
@@ -317,6 +375,9 @@ impl Column {
             row_count: codes.len(),
             domain,
             ordered,
+            unique: false,
+            constant_bits: 0,
+            max_run_length: None,
             storage: ColumnStorage::Dictionary {
                 codes: PackedBuffer::upload(gpu, codes, max)?,
                 dictionary,
@@ -382,6 +443,9 @@ impl Column {
             storage: ColumnStorage::VariableWidth { offsets, values },
             domain: None,
             ordered: false,
+            unique: false,
+            constant_bits: 0,
+            max_run_length: None,
         })
     }
 
@@ -532,6 +596,15 @@ mod tests {
             name: name.into(),
             data_type,
         }
+    }
+
+    #[test]
+    fn ordered_key_statistics_measure_the_longest_run() {
+        assert_eq!(key_statistics(&[], true).2, Some(0));
+        assert_eq!(key_statistics(&[1, 2, 3], true).2, Some(1));
+        assert_eq!(key_statistics(&[0, 0, 1, 1, 1, 2], true).2, Some(3));
+        assert_eq!(key_statistics(&[4; 513], true).2, Some(513));
+        assert_eq!(key_statistics(&[2, 1, 2], false).2, None);
     }
 
     #[test]

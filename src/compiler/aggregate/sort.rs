@@ -1,7 +1,7 @@
 // stable binary radix passes permute row ids only, leaving column buffers untouched
 use crate::{
     compiler::{
-        BufferId, RowCount,
+        BufferId,
         compile::Compiler,
         kernel::{Access, KernelBuilder},
         scan,
@@ -43,20 +43,14 @@ pub(super) fn compile(
         let flags = compiler.scratch(bytes);
         let mut mark = KernelBuilder::new(grid)?;
         let out = mark.bind(flags, Access::ReadWrite)?;
-        // Prefix scans span the allocation. Padding contributes no zero bits.
-        if let RowCount::Computed(_) = rows {
-            let n = mark.live_count(rows)?;
-            mark.emit(format_args!(
-                "if row >= {n} {{ {out}[row] = 0u; continue; }}"
-            ));
-        }
+        mark.guard_rows(rows)?;
         let is_zero = zero_bit(compiler, &mut mark, order, digit)?;
 
         mark.emit(format_args!("{out}[row] = select(0u, 1u, {is_zero});"));
         compiler.dispatches.push(mark.finish()?);
 
         let total = compiler.scratch(4);
-        scan::prefix(compiler, grid, flags, total)?;
+        scan::prefix_live(compiler, grid, flags, total, rows)?;
         let next = compiler.scratch(bytes);
         let mut scatter = KernelBuilder::new(grid)?;
         scatter.guard_rows(rows)?;
@@ -89,25 +83,21 @@ pub(super) fn compile(
     let n = mark.live_count(rows)?;
     let mut ends = vec![format!("row + 1u >= {n}")];
     for &key in keys {
-        let a = compiler.load_word(&mut mark, key, &current)?;
-        let b = compiler.load_word(&mut mark, key, &next)?;
+        let a = compiler.context.load_word(&mut mark, key, &current)?;
+        let b = compiler.context.load_word(&mut mark, key, &next)?;
         ends.push(format!("{a} != {b}"));
     }
 
     let out = mark.bind(segments, Access::ReadWrite)?;
 
-    if let RowCount::Computed(_) = rows {
-        mark.emit(format_args!(
-            "if row >= {n} {{ {out}[row] = 0u; continue; }}"
-        ));
-    }
+    mark.guard_rows(rows)?;
     mark.emit(format_args!(
         "{out}[row] = select(0u, 1u, {});",
         ends.join(" || ")
     ));
     compiler.dispatches.push(mark.finish()?);
     let total = compiler.scratch(4);
-    scan::prefix(compiler, grid, segments, total)?;
+    scan::prefix_live(compiler, grid, segments, total, rows)?;
 
     Ok(SortedRows { order, segments })
 }
@@ -126,7 +116,7 @@ fn zero_bit(
         None => kernel.emit("let item = row;"),
     }
 
-    let value = compiler.load_word(kernel, digit.key, "item")?;
+    let value = compiler.context.load_word(kernel, digit.key, "item")?;
     let base = kernel.parameter(digit.base);
     let mask = kernel.parameter(1 << digit.bit);
 

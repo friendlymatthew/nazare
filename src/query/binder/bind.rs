@@ -1,10 +1,6 @@
 use std::{ops::ControlFlow, sync::Arc};
 
-use super::{
-    aggregate,
-    expr::{bind_expr, resolve_column},
-    order,
-};
+use super::{aggregate, expr::bind_expr, order};
 use crate::{
     DataType,
     catalog::Catalog,
@@ -40,10 +36,7 @@ impl<'a> Binder<'a> {
 
     fn try_bind_query(&mut self, query: &ast::Query) -> Result<LogicalPlan> {
         ensure!(query.with.is_none(), "with is not supported");
-        ensure!(
-            query.limit_clause.is_none() && query.fetch.is_none(),
-            "limit, offset and fetch are not supported"
-        );
+        ensure!(query.fetch.is_none(), "fetch is not supported");
         ensure!(
             query.locks.is_empty()
                 && query.for_clause.is_none()
@@ -56,16 +49,37 @@ impl<'a> Binder<'a> {
             bail!("expected a simple select query")
         };
 
-        let input = self.try_bind_select(select)?;
-
-        let Some(order) = &query.order_by else {
-            return Ok(input);
+        let limit = match &query.limit_clause {
+            None => None,
+            Some(ast::LimitClause::LimitOffset {
+                limit: Some(ast::Expr::Value(v)),
+                offset: None,
+                limit_by,
+            }) if limit_by.is_empty() => {
+                let ast::Value::Number(n, false) = &v.value else {
+                    bail!("expected integer limit")
+                };
+                Some(
+                    n.parse::<u32>()
+                        .context("expected nonnegative 32-bit limit")?,
+                )
+            }
+            _ => bail!("unsupported limit or offset"),
         };
-
-        Ok(LogicalPlan::OrderBy {
-            keys: order::bind_keys(order, &input)?,
-            input: Box::new(input),
-        })
+        let mut input = self.try_bind_select(select)?;
+        if let Some(order) = &query.order_by {
+            input = LogicalPlan::OrderBy {
+                keys: order::bind_keys(order, &input)?,
+                input: Box::new(input),
+            };
+        }
+        if let Some(count) = limit {
+            input = LogicalPlan::Limit {
+                input: Box::new(input),
+                count,
+            };
+        }
+        Ok(input)
     }
 
     fn try_bind_select(&mut self, select: &ast::Select) -> Result<LogicalPlan> {
@@ -97,11 +111,7 @@ impl<'a> Binder<'a> {
             "unsupported select clause"
         );
 
-        let mut plan = self.try_bind_from(&select.from)?;
-
-        if let Some(predicate) = &select.selection {
-            plan = self.try_bind_filter(plan, predicate)?;
-        }
+        let plan = self.try_bind_from(&select.from, select.selection.as_ref())?;
 
         if !group.is_empty() || aggregate::has_aggregate(&select.projection) {
             return self.try_bind_aggregate(plan, group, &select.projection);
@@ -136,33 +146,68 @@ impl<'a> Binder<'a> {
         })
     }
 
-    fn try_bind_filter(&self, input: LogicalPlan, predicate: &ast::Expr) -> Result<LogicalPlan> {
-        let predicate = bind_expr(predicate, &input)?;
-
-        ensure!(
-            predicate.data_type() == DataType::Boolean,
-            "where requires a boolean predicate"
-        );
-
-        Ok(LogicalPlan::Filter {
-            input: Box::new(input),
-            predicate,
-        })
+    fn try_bind_from(
+        &mut self,
+        from: &[ast::TableWithJoins],
+        selection: Option<&ast::Expr>,
+    ) -> Result<LogicalPlan> {
+        use ast::{JoinConstraint::On, JoinOperator};
+        let mut names = std::collections::HashSet::new();
+        let mut source = |table: &ast::TableFactor| -> Result<_> {
+            let input = self.try_bind_source(table)?;
+            if let LogicalPlan::Scan { qualifier, .. } = &input {
+                ensure!(
+                    names.insert(qualifier.clone()),
+                    "duplicate table name {qualifier}"
+                );
+            }
+            Ok(input)
+        };
+        let mut plan = None;
+        for table in from {
+            // Explicit JOIN binds more tightly than a comma. Its ON clause
+            // can only see the operands of this TableWithJoins.
+            let mut tree = source(&table.relation)?;
+            for join in &table.joins {
+                ensure!(!join.global, "global joins are unsupported");
+                let (JoinOperator::Inner(On(expr)) | JoinOperator::Join(On(expr))) =
+                    &join.join_operator
+                else {
+                    bail!("expected inner join with ON")
+                };
+                tree = super::join::combine(tree, source(&join.relation)?, Some(expr))?;
+            }
+            plan = Some(match plan {
+                None => tree,
+                Some(left) => super::join::combine(left, tree, None)?,
+            });
+        }
+        let mut plan = plan.context("expected a table")?;
+        if let Some(expr) = selection {
+            let predicate = bind_expr(expr, &plan)?;
+            ensure!(
+                predicate.data_type() == DataType::Boolean,
+                "where requires a boolean predicate"
+            );
+            if let LogicalPlan::InnerJoin { predicates, .. } = &mut plan {
+                predicates.push(predicate);
+            } else {
+                plan = LogicalPlan::Filter {
+                    input: Box::new(plan),
+                    predicate,
+                };
+            }
+        }
+        Ok(plan)
     }
 
-    fn try_bind_from(&mut self, from: &[ast::TableWithJoins]) -> Result<LogicalPlan> {
-        let [from] = from else {
-            bail!("expected exactly one table")
-        };
-
-        ensure!(from.joins.is_empty(), "joins are not supported");
-
+    fn try_bind_source(&mut self, source: &ast::TableFactor) -> Result<LogicalPlan> {
         if let ast::TableFactor::Derived {
             lateral: false,
             subquery,
             alias,
             sample: None,
-        } = &from.relation
+        } = source
         {
             ensure!(
                 alias.as_ref().is_none_or(|a| a.columns.is_empty()),
@@ -173,7 +218,7 @@ impl<'a> Binder<'a> {
 
         let ast::TableFactor::Table {
             name,
-            alias: None,
+            alias,
             args: None,
             with_hints,
             version: None,
@@ -183,7 +228,7 @@ impl<'a> Binder<'a> {
             sample: None,
             index_directives,
             inheritance: None,
-        } = &from.relation
+        } = source
         else {
             bail!("unsupported table source")
         };
@@ -198,10 +243,17 @@ impl<'a> Binder<'a> {
 
         let ident = part.as_ident().context("expected table name")?;
 
-        self.try_bind_scan(&ident.value)
+        ensure!(
+            alias.as_ref().is_none_or(|a| a.columns.is_empty()),
+            "table column aliases are unsupported"
+        );
+        self.try_bind_scan(
+            &ident.value,
+            alias.as_ref().map_or(&ident.value, |a| &a.name.value),
+        )
     }
 
-    fn try_bind_scan(&mut self, name: &str) -> Result<LogicalPlan> {
+    fn try_bind_scan(&mut self, name: &str, qualifier: &str) -> Result<LogicalPlan> {
         let table_id = self
             .catalog
             .resolve(name)
@@ -228,6 +280,7 @@ impl<'a> Binder<'a> {
 
         Ok(LogicalPlan::Scan {
             table: table_id,
+            qualifier: qualifier.to_owned(),
             columns,
         })
     }
@@ -241,10 +294,12 @@ impl<'a> Binder<'a> {
 
         for item in projection {
             let (expr, field_ref) = match item {
-                ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(ident)) => {
+                ast::SelectItem::UnnamedExpr(
+                    expr @ (ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)),
+                ) => {
                     // todo: this could probably be optimized rather than linearly searching
                     // for each col
-                    let field = resolve_column(&input, &ident.value)?;
+                    let field = super::expr::column_expr(&input, expr)?;
 
                     (Expr::from(field), Arc::clone(&field.field_ref))
                 }
@@ -334,8 +389,7 @@ mod tests {
         for sql in [
             "select distinct x from t",
             "select x from t having true",
-            "select x from t limit 1",
-            "select x from t join u on t.id = u.id",
+            "select x from t limit 1 offset 1",
             "select x from t tablesample bernoulli (10)",
         ] {
             let error = Binder::new(&catalog).try_bind(&parse(sql)).unwrap_err();
@@ -439,7 +493,7 @@ mod tests {
         catalog.register("places", table)?;
 
         let mut binder = Binder::new(&catalog);
-        let scan = binder.try_bind_scan("places")?;
+        let scan = binder.try_bind_scan("places", "places")?;
 
         let mut assignments = Vec::new();
 

@@ -50,7 +50,8 @@ fn sort_pass(
 
     compare::emit(compiler, &mut kernel, output, pass, grid, ranks)?;
 
-    let count = kernel.live_count(output.row_count())?;
+    kernel.guard_rows(output.row_count())?;
+    let count = kernel.row_limit().to_owned();
     kernel.emit(format_args!("let n = {count};"));
 
     let bytes = grid.rows as u64 * 4;
@@ -75,24 +76,10 @@ fn sort_pass(
     );
 
     // Pad the last block with a sentinel that sorts after every live row.
-    local.emit(format_args!(
-        "
-        var item = select(0xffffffffu, row, row < n);
-        for (var size = 2u; size <= {lanes}u; size *= 2u) {{
-            for (var step = size / 2u; step > 0u; step /= 2u) {{
-                ids[lane] = item;
-                workgroupBarrier();
-                let peer = ids[lane ^ step];
-                workgroupBarrier();
-                let take_min = ((lane & size) == 0u) == ((lane & step) == 0u);
-                if precedes(peer, item) == take_min {{ item = peer; }}
-            }}
-        }}
-        if row < n {{ {write} }}"
-    ));
-
+    local.emit("var item = select(0xffffffffu, row, row < n);");
+    bitonic(&mut local);
+    local.emit(format_args!("if row < n {{ {write} }}"));
     let shared = format!("var<workgroup> ids: array<u32, {lanes}>;");
-
     compiler.dispatches.push(local.finish_blocks(&shared)?);
 
     for &width in &schedule.merge_widths {
@@ -114,7 +101,6 @@ fn sort_pass(
         // Each row keeps its rank in its own run and finds its rank in the other.
         merge.emit(format_args!(
             "
-            if row >= n {{ continue; }}
             let item = {src}[row];
             let width = {width};
             let start = row & ~(width - 1u);
@@ -137,4 +123,24 @@ fn sort_pass(
     }
 
     Ok(order)
+}
+
+// Sort logical row IDs in a workgroup. All lanes participate, including
+// sentinel lanes in the last partial block.
+pub(super) fn bitonic(kernel: &mut KernelBuilder) {
+    let lanes = kernel.lanes();
+    kernel.emit(format_args!(
+        "
+        for (var size = 2u; size <= {lanes}u; size *= 2u) {{
+            for (var step = size / 2u; step > 0u; step /= 2u) {{
+                ids[lane] = item;
+                workgroupBarrier();
+                let peer = ids[lane ^ step];
+                workgroupBarrier();
+                let take_min = ((lane & size) == 0u) == ((lane & step) == 0u);
+                if precedes(peer, item) == take_min {{ item = peer; }}
+            }}
+        }}
+"
+    ));
 }

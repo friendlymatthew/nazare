@@ -2,6 +2,7 @@ mod aggregate;
 mod expr;
 mod group;
 mod order;
+mod ordered_join;
 mod plan;
 mod planner;
 mod projection;

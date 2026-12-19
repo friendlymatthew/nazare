@@ -51,12 +51,16 @@ impl GpuContext {
 
         let mut descriptor = wgpu::DeviceDescriptor::default();
 
+        // Large fact columns and group tables can exceed WebGPU's portable
+        // defaults. Request only limits advertised by this adapter.
+        let limits = adapter.limits();
+        descriptor.required_limits.max_buffer_size = limits.max_buffer_size;
+        descriptor.required_limits.max_storage_buffer_binding_size =
+            limits.max_storage_buffer_binding_size;
         descriptor
             .required_limits
-            .max_storage_buffers_per_shader_stage = adapter
-            .limits()
-            .max_storage_buffers_per_shader_stage
-            .clamp(8, 16);
+            .max_storage_buffers_per_shader_stage =
+            limits.max_storage_buffers_per_shader_stage.clamp(8, 16);
 
         let (device, queue) = adapter
             .request_device(&descriptor)

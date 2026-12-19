@@ -1,5 +1,5 @@
 use super::{
-    BufferId, Dispatch,
+    BufferId, Dispatch, RowCount,
     kernel::{Access, KernelBuilder},
 };
 
@@ -10,28 +10,42 @@ use anyhow::{Result, ensure};
 pub(super) fn prefix(
     compiler: &mut super::compile::Compiler<'_>,
     grid: crate::query::physical::Grid,
-    mut values: BufferId,
+    values: BufferId,
     total: BufferId,
 ) -> Result<()> {
+    prefix_live(compiler, grid, values, total, RowCount::Known(grid.rows))
+}
+
+pub(super) fn prefix_live(
+    compiler: &mut super::compile::Compiler<'_>,
+    grid: crate::query::physical::Grid,
+    mut values: BufferId,
+    total: BufferId,
+    rows: RowCount,
+) -> Result<()> {
     grid.check_shared(compiler.limits, 1, "scan")?;
+    let mut divisor = 1;
     let mut offsets = Vec::new();
     for level in grid.levels() {
+        let mut kernel = KernelBuilder::new(level)?;
+        kernel.guard_prefix(rows, divisor)?;
         let totals = if level.blocks() == 1 {
             total
         } else {
             let buffer = compiler.scratch(level.blocks() as u64 * 4);
-            offsets.push((level, values, buffer));
+            offsets.push((level, values, buffer, divisor));
+            divisor *= level.lanes;
             buffer
         };
-        compiler
-            .dispatches
-            .push(scan(KernelBuilder::new(level)?, values, totals)?);
+        compiler.dispatches.push(scan(kernel, values, totals)?);
         values = totals;
     }
-    for (level, values, totals) in offsets.into_iter().rev() {
+    for (level, values, totals, divisor) in offsets.into_iter().rev() {
+        let mut kernel = KernelBuilder::new(level)?;
+        kernel.guard_prefix(rows, divisor)?;
         compiler
             .dispatches
-            .push(add_offsets(KernelBuilder::new(level)?, values, totals)?);
+            .push(add_offsets(kernel, values, totals)?);
     }
     Ok(())
 }
@@ -46,10 +60,11 @@ fn scan(mut scan: KernelBuilder, values: BufferId, totals: BufferId) -> Result<D
     let data = scan.bind(values, Access::ReadWrite)?;
     let sums = scan.bind(totals, Access::ReadWrite)?;
 
+    let n = scan.row_limit().to_owned();
     scan.emit(format_args!(
         "
         var value = 0u;
-        if row < params[0] {{ value = {data}[row]; }}
+        if row < {n} {{ value = {data}[row]; }}
         prefix[lane] = value;
         workgroupBarrier();
         for (var distance = 1u; distance < {lanes}u; distance *= 2u) {{
@@ -71,7 +86,7 @@ fn scan(mut scan: KernelBuilder, values: BufferId, totals: BufferId) -> Result<D
             }}
             workgroupBarrier();
         }}
-        if row < params[0] {{ {data}[row] = prefix[lane]; }}"
+        if row < {n} {{ {data}[row] = prefix[lane]; }}"
     ));
 
     scan.finish_blocks(&format!("var<workgroup> prefix: array<u32, {lanes}>;"))

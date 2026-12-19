@@ -2,7 +2,9 @@ mod argument;
 mod group;
 #[cfg(test)]
 mod grouped_tests;
+mod ordered;
 mod sort;
+pub(super) use ordered::ordered_join;
 
 use anyhow::{Context, Result, ensure};
 
@@ -124,6 +126,16 @@ pub(super) fn compile(
         }
     };
 
+    finalize(plan, capacity, states, keys, row_count)
+}
+
+fn finalize(
+    plan: &AggregatePlan<'_>,
+    capacity: usize,
+    states: Vec<AggregateState>,
+    keys: Vec<super::AggregateKey>,
+    row_count: RowCount,
+) -> Result<Relation> {
     let mut columns = Vec::with_capacity(plan.outputs.len());
     for output in &plan.outputs {
         let value = if capacity == 0 {
@@ -220,7 +232,7 @@ fn pass(
 }
 
 fn validate_input(compiler: &Compiler<'_>, input: &AggregateInput<'_>) -> Result<()> {
-    expr::validate(compiler, &input.predicates)?;
+    expr::validate(&compiler.context, &input.predicates)?;
     let mut kernel = KernelBuilder::new(Grid { rows: 0, lanes: 1 })?;
     emit_expressions(compiler, &mut kernel, input)
 }
@@ -232,9 +244,9 @@ fn emit_expressions(
 ) -> Result<()> {
     for (id, arg) in input.expressions.iter().enumerate() {
         let word = if arg.data_type().fixed_width_bytes() == Some(8) {
-            expr::wide_integer(arg, compiler, kernel)?
+            expr::wide_integer(arg, &compiler.context, kernel)?
         } else {
-            expr::lower_word(arg, compiler, kernel)?
+            expr::lower_word(arg, &compiler.context, kernel)?
         };
         kernel.emit(format_args!("let expr{id} = {word};"));
     }
@@ -252,7 +264,7 @@ fn load_rows(
     kernel.emit(format_args!("state[lane][0] = 0u; if row < {count} {{"));
     kernel.map_row(compiler.context.input.rows.indices)?;
     if !input.predicates.is_empty() {
-        let filter = expr::condition(compiler, &input.predicates, kernel)?;
+        let filter = expr::condition(&compiler.context, &input.predicates, kernel)?;
         kernel.emit(format_args!("if {filter} {{"));
     }
     kernel.emit("state[lane][0] = 1u;");

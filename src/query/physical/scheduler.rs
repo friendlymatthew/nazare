@@ -155,6 +155,23 @@ impl<'a> SchedulingContext<'a> {
         });
     }
 
+    pub(super) fn join_filter_fits(
+        &self,
+        key: ColumnId,
+        predicates: &[&Expr],
+        build: bool,
+    ) -> Result<bool> {
+        let (_, binding) = self.stored_key(key)?;
+        let mut reads = HashSet::from([binding]);
+        for predicate in predicates {
+            self.reads(predicate, &mut reads);
+        }
+        // Both kernels bind parameters and the lookup. Probing additionally
+        // writes matching IDs, the selection bitmap and per-block totals.
+        let fixed = if build { 2 } else { 5 };
+        Ok(reads.len() + fixed + self.row_bindings() <= self.limits.max_storage_bindings)
+    }
+
     pub(super) fn aggregate_reads(
         &self,
         input: &AggregateInput<'_>,
@@ -173,10 +190,10 @@ impl<'a> SchedulingContext<'a> {
         reads
     }
 
-    pub(super) fn group_key(&self, key: ColumnId) -> Result<(ColumnInfo, usize)> {
-        let source = self.sources.get(&key).context("unknown grouping key")?;
+    pub(super) fn stored_key(&self, key: ColumnId) -> Result<(ColumnInfo, usize)> {
+        let source = self.sources.get(&key).context("unknown key column")?;
         let Some(buffer) = source.binding else {
-            anyhow::bail!("grouping requires a stored fixed-width or packed key")
+            anyhow::bail!("expected a stored fixed-width or packed key")
         };
 
         Ok((source.column, buffer))

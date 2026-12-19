@@ -3,6 +3,7 @@ mod average;
 mod compact;
 mod compile;
 mod expr;
+mod join;
 mod kernel;
 mod order;
 mod project;

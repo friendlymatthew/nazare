@@ -1,7 +1,8 @@
 use std::fmt::{self, Display, Formatter};
 
 use super::plan::{
-    Accumulator, FinalizeExpr, Input, Output, PhysicalPlan, ProjectionSource, ProjectionWrite,
+    Accumulator, AggregatePlan, FinalizeExpr, Input, JoinPlan, Output, PhysicalPlan,
+    ProjectionSource, ProjectionWrite,
 };
 use super::schedule::{
     AggregateSchedule, Grid, GroupExecution, Placement, ProjectionOp, ProjectionRows,
@@ -39,6 +40,15 @@ impl Display for PhysicalPlan<'_> {
             }
 
             match &pipeline.output {
+                Output::Limit(n) => writeln!(f, "  Limit {n}")?,
+                Output::Join(j) => join(f, "Join", j)?,
+                Output::OrderedJoinAggregate {
+                    join: j,
+                    aggregate: plan,
+                } => {
+                    join(f, "OrderedJoinAggregate", j)?;
+                    aggregate(f, plan)?;
+                }
                 Output::Filter { predicates, .. } => {
                     for predicate in predicates {
                         writeln!(f, "  Filter {}", expression(predicate))?;
@@ -73,120 +83,12 @@ impl Display for PhysicalPlan<'_> {
                         }
                     }
                 }
-                Output::Aggregate(plan) => {
-                    if let AggregateSchedule::Grouped { keys, .. } = &plan.schedule {
-                        let labels = keys
-                            .iter()
-                            .map(|k| format!("#{}", k.0))
-                            .collect::<Vec<_>>()
-                            .join(",");
-
-                        writeln!(f, "  GroupedAggregate key={labels}")?;
-                    } else {
-                        writeln!(f, "  GlobalAggregate")?;
-                    }
-
-                    match &plan.schedule {
-                        AggregateSchedule::Metadata { values, .. } => {
-                            write!(f, "    Metadata")?;
-
-                            for (index, value) in values.iter().enumerate() {
-                                match value {
-                                    Some(n) => write!(f, " @{index}={n}")?,
-                                    None => write!(f, " @{index}=NULL")?,
-                                }
-                            }
-
-                            writeln!(f)?;
-                        }
-                        AggregateSchedule::Grouped {
-                            input, execution, ..
-                        } => match execution {
-                            GroupExecution::Empty => writeln!(f, "    Empty groups=0")?,
-                            GroupExecution::Buckets(groups) => {
-                                use super::GroupMethod;
-
-                                match &groups.method {
-                                    GroupMethod::Dense(dims) if dims.len() == 1 => {
-                                        write!(f, "    Dense base={}", dims[0].base)?
-                                    }
-                                    GroupMethod::Dense(dims) => {
-                                        write!(f, "    Dense dimensions={dims:?}")?
-                                    }
-                                    GroupMethod::Hash => write!(f, "    Hash")?,
-                                    GroupMethod::Sort(sort) => write!(
-                                        f,
-                                        "    Sort radix_passes={} scan_levels={}",
-                                        sort.digits.len(),
-                                        groups.aggregate.levels().count()
-                                    )?,
-                                }
-
-                                writeln!(
-                                    f,
-                                    " buckets={} capacity={}",
-                                    groups.buckets(),
-                                    groups.output_capacity()
-                                )?;
-                                stage(
-                                    f,
-                                    groups.aggregate,
-                                    format_args!("{}AggregateRows", filter(&input.predicates)),
-                                )?;
-                                stage(
-                                    f,
-                                    groups.compact,
-                                    format_args!("CompactBuckets {:?}", groups.output),
-                                )?;
-                            }
-                        },
-                        AggregateSchedule::Reduce {
-                            input,
-                            rows,
-                            partials,
-                        } => {
-                            stage(
-                                f,
-                                *rows,
-                                format_args!("{}ReduceRows", filter(&input.predicates)),
-                            )?;
-
-                            for &grid in partials {
-                                stage(f, grid, "ReducePartials")?;
-                            }
-                        }
-                    }
-
-                    expressions(f, &plan.schedule.input().expressions)?;
-                    writeln!(f, "    Accumulators")?;
-
-                    for (id, accumulator) in plan.accumulators.as_slice().iter().enumerate() {
-                        write!(f, "      @{id} = ")?;
-
-                        match accumulator {
-                            Accumulator::CountValid(id) => writeln!(f, "COUNT(#{})", id.0)?,
-                            Accumulator::Count => writeln!(f, "COUNT(*)")?,
-                            Accumulator::Sum(id, _) => writeln!(f, "SUM(${})", id.0)?,
-                            Accumulator::SumProduct { left, right, .. } => {
-                                writeln!(f, "SUM(WideProduct(${}, ${}))", left.0, right.0)?
-                            }
-                            Accumulator::Min(id, _) => writeln!(f, "MIN(${})", id.0)?,
-                            Accumulator::Max(id, _) => writeln!(f, "MAX(${})", id.0)?,
-                        }
-                    }
-
-                    writeln!(f, "    Outputs")?;
-
-                    for output in &plan.outputs {
-                        write!(f, "      {} = ", output.field.field_ref.name)?;
-
-                        match output.value {
-                            FinalizeExpr::Key(id) => writeln!(f, "#{}", id.0)?,
-                            FinalizeExpr::Average { sum, count } => {
-                                writeln!(f, "AVG(@{}, @{})", sum.0, count.0)?
-                            }
-                            FinalizeExpr::State(id) => writeln!(f, "@{}", id.0)?,
-                        }
+                Output::Aggregate(plan) => aggregate(f, plan)?,
+                Output::TopK(top) => {
+                    writeln!(f, "  TopK limit={} width={}", top.limit, top.width())?;
+                    for key in &top.pass.keys {
+                        let direction = if key.descending { "DESC" } else { "ASC" };
+                        writeln!(f, "    #{} {direction}", key.column.0)?;
                     }
                 }
                 Output::Order(order) => {
@@ -228,6 +130,146 @@ fn filter(predicates: &[&Expr]) -> String {
         .join(" AND ");
 
     format!("Filter {condition} + ")
+}
+
+fn join(f: &mut Formatter<'_>, name: &str, j: &JoinPlan<'_>) -> fmt::Result {
+    writeln!(
+        f,
+        "  {name} pipeline {} #{} = #{}",
+        j.build.0, j.build_key.0, j.probe_key.0
+    )?;
+    for predicate in &j.build_predicates {
+        writeln!(f, "    Build filter {}", expression(predicate))?;
+    }
+    for predicate in &j.probe_predicates {
+        writeln!(f, "    Probe filter {}", expression(predicate))?;
+    }
+    Ok(())
+}
+
+fn aggregate(f: &mut Formatter<'_>, plan: &AggregatePlan<'_>) -> fmt::Result {
+    if let AggregateSchedule::Grouped { keys, .. } = &plan.schedule {
+        let labels = keys
+            .iter()
+            .map(|k| format!("#{}", k.0))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        writeln!(f, "  GroupedAggregate key={labels}")?;
+    } else {
+        writeln!(f, "  GlobalAggregate")?;
+    }
+
+    match &plan.schedule {
+        AggregateSchedule::Metadata { values, .. } => {
+            write!(f, "    Metadata")?;
+
+            for (index, value) in values.iter().enumerate() {
+                match value {
+                    Some(n) => write!(f, " @{index}={n}")?,
+                    None => write!(f, " @{index}=NULL")?,
+                }
+            }
+
+            writeln!(f)?;
+        }
+        AggregateSchedule::Grouped {
+            input, execution, ..
+        } => match execution {
+            GroupExecution::OrderedJoin(schedule) => {
+                stage(f, schedule.index, "PrepareRangeIndex")?;
+                stage(
+                    f,
+                    schedule.reduce,
+                    format_args!(
+                        "ReduceRanges capacity={} bindings={}",
+                        schedule.capacity, schedule.bindings
+                    ),
+                )?;
+            }
+            GroupExecution::Empty => writeln!(f, "    Empty groups=0")?,
+            GroupExecution::Buckets(groups) => {
+                use super::GroupMethod;
+
+                match &groups.method {
+                    GroupMethod::Dense(dims) if dims.len() == 1 => {
+                        write!(f, "    Dense base={}", dims[0].base)?
+                    }
+                    GroupMethod::Dense(dims) => write!(f, "    Dense dimensions={dims:?}")?,
+                    GroupMethod::Hash => write!(f, "    Hash")?,
+                    GroupMethod::Sort(sort) => write!(
+                        f,
+                        "    Sort radix_passes={} scan_levels={}",
+                        sort.digits.len(),
+                        groups.aggregate.levels().count()
+                    )?,
+                }
+
+                writeln!(
+                    f,
+                    " buckets={} capacity={}",
+                    groups.buckets(),
+                    groups.output_capacity()
+                )?;
+                stage(
+                    f,
+                    groups.aggregate,
+                    format_args!("{}AggregateRows", filter(&input.predicates)),
+                )?;
+                stage(
+                    f,
+                    groups.compact,
+                    format_args!("CompactBuckets {:?}", groups.output),
+                )?;
+            }
+        },
+        AggregateSchedule::Reduce {
+            input,
+            rows,
+            partials,
+        } => {
+            stage(
+                f,
+                *rows,
+                format_args!("{}ReduceRows", filter(&input.predicates)),
+            )?;
+
+            for &grid in partials {
+                stage(f, grid, "ReducePartials")?;
+            }
+        }
+    }
+
+    expressions(f, &plan.schedule.input().expressions)?;
+    writeln!(f, "    Accumulators")?;
+
+    for (id, accumulator) in plan.accumulators.as_slice().iter().enumerate() {
+        write!(f, "      @{id} = ")?;
+
+        match accumulator {
+            Accumulator::CountValid(id) => writeln!(f, "COUNT(#{})", id.0)?,
+            Accumulator::Count => writeln!(f, "COUNT(*)")?,
+            Accumulator::Sum(id, _) => writeln!(f, "SUM(${})", id.0)?,
+            Accumulator::SumProduct { left, right, .. } => {
+                writeln!(f, "SUM(WideProduct(${}, ${}))", left.0, right.0)?
+            }
+            Accumulator::Min(id, _) => writeln!(f, "MIN(${})", id.0)?,
+            Accumulator::Max(id, _) => writeln!(f, "MAX(${})", id.0)?,
+        }
+    }
+
+    writeln!(f, "    Outputs")?;
+
+    for output in &plan.outputs {
+        write!(f, "      {} = ", output.field.field_ref.name)?;
+
+        match output.value {
+            FinalizeExpr::Key(id) => writeln!(f, "#{}", id.0)?,
+            FinalizeExpr::Average { sum, count } => writeln!(f, "AVG(@{}, @{})", sum.0, count.0)?,
+            FinalizeExpr::State(id) => writeln!(f, "@{}", id.0)?,
+        }
+    }
+    Ok(())
 }
 
 fn stage(f: &mut Formatter<'_>, grid: Grid, op: impl Display) -> fmt::Result {

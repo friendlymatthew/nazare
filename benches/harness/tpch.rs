@@ -7,18 +7,34 @@ use nazare::{
 };
 use tpchgen::{dates::TPCHDate, decimal::TPCHDecimal, generators::*};
 
-pub fn load(gpu: &GpuContext, scale: f64) -> Result<Catalog> {
+pub fn load<'a>(
+    gpu: &GpuContext,
+    scale: f64,
+    queries: impl Iterator<Item = &'a str>,
+) -> Result<Catalog> {
+    // The checked-in TPC-H statements explicitly name their input columns.
+    // Skip unrelated vectors before generation, especially at large scales.
+    let fields: std::collections::HashSet<_> = queries
+        .flat_map(|sql| sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        .collect();
     let mut catalog = Catalog::default();
 
     // Split each generated row into columns in one pass, one table at a time.
     macro_rules! table {
         ($name:literal, $generator:ident, $($field:ident $(.$convert:ident())? => $upload:ident),+ $(,)?) => {{
-            $(let mut $field = Vec::new();)+
-            for row in $generator::new(scale, 1, 1).iter() {
-                $($field.push(row.$field $(.$convert())?);)+
+            $(let mut $field = fields.contains(stringify!($field)).then(Vec::new);)+
+            if [$($field.is_some()),+].contains(&true) {
+                for row in $generator::new(scale, 1, 1).iter() {
+                    $(if let Some(values) = &mut $field {
+                        values.push(row.$field $(.$convert())?);
+                    })+
+                }
+                let mut columns = Vec::new();
+                $(if let Some(values) = $field {
+                    columns.push($upload(gpu, stringify!($field), values)?);
+                })+
+                catalog.register($name, Table::new(columns)?)?;
             }
-            let columns = [$($upload(gpu, stringify!($field), $field)?),+];
-            catalog.register($name, Table::new(columns)?)?;
         }};
     }
 

@@ -3,6 +3,17 @@ use crate::{gpu::GpuLimits, query::logical::OrderKey};
 use anyhow::{Context, Result, ensure};
 
 impl RelationSchema<'_> {
+    pub(super) fn supports_top_k(&self, grid: Grid, limit: u32) -> bool {
+        // At least four candidate lists must fit in the next workgroup.
+        // Variable-length payloads need a separate byte compaction pass.
+        limit > 0
+            && limit as usize <= grid.lanes / 4
+            && self
+                .columns
+                .iter()
+                .all(|c| c.storage != StorageKind::Text || c.info.dictionary)
+    }
+
     pub(super) fn schedule_order(
         &self,
         keys: &[OrderKey],

@@ -118,7 +118,7 @@ fn prepare<'a>(
     for (i, write) in plan.writes.iter().enumerate() {
         let value = match *write {
             ProjectionWrite::Copy(id) => {
-                let mut value = compiler.column(id)?.clone();
+                let mut value = compiler.context.column(id)?.clone();
 
                 if matches!(plan.schedule.rows, ProjectionRows::Empty { .. }) {
                     writes.push(Write::Alias);
@@ -193,7 +193,7 @@ fn emit(
     match *write {
         Write::Alias | Write::Text(_) => anyhow::bail!("expected word write"),
         Write::Compute { expression, dst } => {
-            let word = expr::lower_word(expression, compiler, kernel)?;
+            let word = expr::lower_word(expression, &compiler.context, kernel)?;
             let out = kernel.bind(dst, Access::ReadWrite)?;
             kernel.emit(format_args!("{out}[{index}] = {word};"));
         }
@@ -228,8 +228,8 @@ pub(super) fn compile<'a>(
     let schedule = &plan.schedule;
 
     if let ProjectionRows::Empty { predicates } = &schedule.rows {
-        expr::validate(compiler, predicates)?;
-        expr::validate(compiler, &plan.expressions)?;
+        expr::validate(&compiler.context, predicates)?;
+        expr::validate(&compiler.context, &plan.expressions)?;
     }
 
     let mut temps = Vec::with_capacity(schedule.temps.len());
@@ -250,7 +250,7 @@ pub(super) fn compile<'a>(
                 ref predicates,
             } => {
                 let mut kernel = KernelBuilder::new(*grid)?;
-                let predicate = expr::condition(compiler, predicates, &mut kernel)?;
+                let predicate = expr::condition(&compiler.context, predicates, &mut kernel)?;
 
                 compact::select(
                     kernel,
@@ -290,7 +290,8 @@ pub(super) fn compile<'a>(
                         local,
                         predicates,
                     } => {
-                        let predicate = expr::condition(compiler, predicates, &mut kernel)?;
+                        let predicate =
+                            expr::condition(&compiler.context, predicates, &mut kernel)?;
                         compact::reserve(&mut kernel, buffer(*count), &predicate, *local)?;
                         "dst"
                     }

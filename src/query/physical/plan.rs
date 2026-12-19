@@ -47,6 +47,14 @@ pub struct PhysicalColumn<'a> {
 
 #[derive(Debug)]
 pub enum Output<'a> {
+    Limit(u32),
+    TopK(super::TopKSchedule),
+    /// The pipeline input is the probe side. The build side has unique keys.
+    Join(JoinPlan<'a>),
+    OrderedJoinAggregate {
+        join: JoinPlan<'a>,
+        aggregate: Box<AggregatePlan<'a>>,
+    },
     Aggregate(AggregatePlan<'a>),
     Materialize(ProjectionPlan<'a>),
     /// Preserve column storage and compact matching physical row IDs in logical order.
@@ -56,6 +64,60 @@ pub enum Output<'a> {
     },
     /// Preserve the input buffers and produce a permutation of their row IDs.
     Order(super::OrderSchedule),
+}
+
+#[derive(Debug)]
+pub struct JoinPlan<'a> {
+    pub build: PipelineId,
+    pub build_key: ColumnId,
+    pub probe_key: ColumnId,
+    /// Evaluated against original input rows before inserting or probing.
+    pub build_predicates: Vec<&'a Expr>,
+    pub probe_predicates: Vec<&'a Expr>,
+    pub columns: &'a [ColumnId],
+    pub lookup: JoinLookup,
+}
+
+/// Drop one contiguous run of constant bits so addressing stays cheap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JoinLookup {
+    pub buckets: usize,
+    pub base: u32,
+    pub removed: u32,
+    pub expected: u32,
+}
+
+impl JoinLookup {
+    pub(super) fn new(min: u32, max: u32, constant_bits: u32) -> Option<Self> {
+        let mut best_span = max.wrapping_sub(min);
+        let mut best = Self {
+            base: min,
+            ..Self::default()
+        };
+        // Leading constant bits do not shrink the span. Keep the highest
+        // varying bit so shifts never reach the word width.
+        let varying = !constant_bits;
+        let mut runs = constant_bits & u32::MAX.checked_shr(varying.leading_zeros()).unwrap_or(0);
+        while runs != 0 {
+            let low = runs.trailing_zeros();
+            let width = (runs >> low).trailing_ones();
+            let removed = ((1 << width) - 1) << low;
+            runs &= !removed;
+            let keep = (1 << low) - 1;
+            let pack = |word: u32| (word & keep) | ((word >> width) & !keep);
+            let base = pack(min);
+            // Signed ranges crossing zero wrap at the packed word width.
+            let span = pack(max).wrapping_sub(base) & (u32::MAX >> width);
+            if span < best_span {
+                best_span = span;
+                best.base = base;
+                best.removed = removed;
+                best.expected = min & removed;
+            }
+        }
+        best.buckets = best_span.checked_add(1)? as usize;
+        Some(best)
+    }
 }
 
 #[derive(Debug)]

@@ -32,10 +32,39 @@ pub(super) fn resolve_column<'a>(input: &'a LogicalPlan, name: &str) -> Result<&
     found.with_context(|| format!("unknown column {name}"))
 }
 
+pub(super) fn column_expr<'a>(
+    input: &'a LogicalPlan,
+    expr: &ast::Expr,
+) -> Result<&'a LogicalField> {
+    match expr {
+        ast::Expr::Identifier(name) => resolve_column(input, &name.value),
+        ast::Expr::CompoundIdentifier(parts) => {
+            let [table, name] = parts.as_slice() else {
+                bail!("expected table.column")
+            };
+            fn find<'a>(input: &'a LogicalPlan, table: &str) -> Option<&'a LogicalPlan> {
+                match input {
+                    LogicalPlan::Scan { qualifier, .. } if qualifier == table => Some(input),
+                    LogicalPlan::InnerJoin { left, right, .. } => {
+                        find(left, table).or_else(|| find(right, table))
+                    }
+                    LogicalPlan::Filter { input, .. } => find(input, table),
+                    _ => None,
+                }
+            }
+            resolve_column(
+                find(input, &table.value).context("unknown table qualifier")?,
+                &name.value,
+            )
+        }
+        _ => bail!("expected a column"),
+    }
+}
+
 pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
     match expr {
-        ast::Expr::Identifier(ident) => {
-            let field = resolve_column(input, &ident.value)?;
+        ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => {
+            let field = column_expr(input, expr)?;
             Ok(Expr::from(field))
         }
 

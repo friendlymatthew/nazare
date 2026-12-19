@@ -15,12 +15,24 @@ use crate::{
     storage::{Column, ColumnDomain, ColumnStorage},
 };
 
+/// Columns determined by the same unique build key have at most one
+/// distinct tuple per build row, even if a probe repeats the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyDependency {
+    pub key: ColumnId,
+    pub max_distinct: usize,
+}
+
 /// Physical properties needed for key selection, independent of the producer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ColumnInfo {
     pub ty: DataType,
     pub domain: Option<ColumnDomain>,
     pub ordered: bool,
+    pub unique: bool,
+    pub constant_bits: u32,
+    pub max_run_length: Option<usize>,
+    pub(super) dependency: Option<KeyDependency>,
     pub dictionary: bool,
     pub nullable: bool,
     pub total: bool,
@@ -32,6 +44,10 @@ impl ColumnInfo {
             ty,
             domain: None,
             ordered: false,
+            unique: false,
+            constant_bits: 0,
+            max_run_length: None,
+            dependency: None,
             dictionary: false,
             nullable: false,
             total: false,
@@ -42,9 +58,23 @@ impl ColumnInfo {
         Self {
             domain: column.domain(),
             ordered: column.ordered(),
+            unique: column.unique,
+            constant_bits: column.constant_bits,
+            max_run_length: column.max_run_length,
             dictionary: matches!(column.storage(), ColumnStorage::Dictionary { .. }),
             ..Self::new(column.field().data_type)
         }
+    }
+}
+
+/// The input grid must still process every row. Only the group table and
+/// its output can use this bound. Unrelated probe columns may split a group.
+pub(super) fn group_bound(columns: &[ColumnInfo], rows: usize) -> usize {
+    match columns.first().and_then(|c| c.dependency) {
+        Some(dep) if columns.iter().all(|c| c.dependency == Some(dep)) => {
+            rows.min(dep.max_distinct)
+        }
+        _ => rows,
     }
 }
 
@@ -73,7 +103,7 @@ impl<'a> GroupPlanner<'a> {
         let mut key_reads = HashSet::new();
 
         for &id in keys {
-            let (column, buffer) = context.group_key(id)?;
+            let (column, buffer) = context.stored_key(id)?;
             check_key(column)?;
             columns.push(column);
             reads.insert(buffer);
@@ -111,7 +141,9 @@ impl<'a> GroupPlanner<'a> {
     fn choose(&self) -> Result<GroupSchedule> {
         // tolerate one workgroup of gaps, otherwise compare against the hash table size
         let dense = self.candidate(GroupStrategy::Dense);
-        let threshold = self.context.rows.saturating_mul(2).max(BLOCK);
+        let threshold = group_bound(&self.columns, self.context.rows)
+            .saturating_mul(2)
+            .max(BLOCK);
 
         if matches!(&dense, Ok(plan) if plan.buckets() <= threshold) {
             return dense;
@@ -132,7 +164,8 @@ impl<'a> GroupPlanner<'a> {
 
     fn candidate(&self, strategy: GroupStrategy) -> Result<GroupSchedule> {
         let aggregate = Grid::block(self.context.rows);
-        let (method, buckets) = schedule_method(strategy, self.keys, &self.columns, aggregate)?;
+        let max_groups = group_bound(&self.columns, aggregate.rows);
+        let (method, buckets) = schedule_method(strategy, self.keys, &self.columns, max_groups)?;
         let words = buckets
             .checked_mul(self.state_words + method.header_words())
             .context("group table size overflow")?;
@@ -147,18 +180,20 @@ impl<'a> GroupPlanner<'a> {
         self.context
             .check_words(words)
             .with_context(|| format!("{name} group table exceeds storage buffer limit"))?;
-        self.check_bindings(&method, name)?;
+        let dynamic_hash = self.plan_bindings(&method, name)?;
 
         Ok(GroupSchedule {
+            dynamic_hash,
             method,
             aggregate,
             compact: Grid::block(buckets),
+            max_groups,
             output: self.output,
             projected: self.projected.clone(),
         })
     }
 
-    fn check_bindings(&self, method: &GroupMethod, name: &str) -> Result<()> {
+    fn plan_bindings(&self, method: &GroupMethod, name: &str) -> Result<bool> {
         let limits = self.context.limits;
 
         // accumulation binds the table and parameters alongside the input buffers
@@ -189,12 +224,16 @@ impl<'a> GroupPlanner<'a> {
 
         let writes = self.projected.len() + usize::from(self.output != GroupOutput::Keys);
 
+        let compact = 3 + writes + reads;
         ensure!(
-            3 + writes + reads <= limits.max_storage_bindings,
+            compact <= limits.max_storage_bindings,
             "insufficient storage bindings for group compaction"
         );
 
-        Ok(())
+        // A GPU-computed bucket count takes one additional binding in both passes.
+        Ok(matches!(method, GroupMethod::Hash)
+            && self.context.computed
+            && bindings.max(compact) < limits.max_storage_bindings)
     }
 }
 
@@ -217,8 +256,9 @@ pub(super) fn check_key(column: ColumnInfo) -> Result<()> {
                 kind: IntegerType::I32 | IntegerType::U32,
                 ..
             }
-        ) || column.dictionary,
-        "grouping requires a 32-bit integer key or dictionary codes"
+        ) || column.ty == DataType::Date
+            || column.dictionary,
+        "grouping requires a 32-bit integer key, date or dictionary codes"
     );
 
     Ok(())
@@ -261,7 +301,7 @@ pub(super) fn schedule_method(
     strategy: GroupStrategy,
     keys: &[ColumnId],
     columns: &[ColumnInfo],
-    grid: Grid,
+    max_groups: usize,
 ) -> Result<(GroupMethod, usize)> {
     match strategy {
         GroupStrategy::Dense => {
@@ -294,7 +334,7 @@ pub(super) fn schedule_method(
         // one slot per possible distinct tuple plus room for linear probing
         GroupStrategy::Hash => Ok((
             GroupMethod::Hash,
-            grid.rows.checked_mul(2).context("hash size overflow")?,
+            max_groups.checked_mul(2).context("hash size overflow")?,
         )),
         GroupStrategy::Sort => {
             let mut digits = Vec::new();
@@ -311,7 +351,7 @@ pub(super) fn schedule_method(
                 }
             }
 
-            Ok((GroupMethod::Sort(SortSchedule { digits }), grid.rows))
+            Ok((GroupMethod::Sort(SortSchedule { digits }), max_groups))
         }
         GroupStrategy::Auto => anyhow::bail!("expected a concrete grouping strategy"),
     }

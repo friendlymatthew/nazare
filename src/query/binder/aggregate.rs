@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::expr::{bind_expr, resolve_column};
+use super::expr::{bind_expr, column_expr};
 use crate::{
     DataType, IntegerType,
     query::logical::{AggregateFunction, AggregateValue, ColumnId, LogicalPlan},
@@ -16,12 +16,7 @@ pub(super) fn has_aggregate(items: &[ast::SelectItem]) -> bool {
 pub(super) fn bind_keys(group: &[ast::Expr], input: &LogicalPlan) -> Result<Vec<ColumnId>> {
     let mut keys = Vec::new();
     for expression in group {
-        let ast::Expr::Identifier(key) = expression else {
-            bail!("expected a group by column")
-        };
-
-        let id = resolve_column(input, &key.value)?.id;
-
+        let id = column_expr(input, expression)?.id;
         if !keys.contains(&id) {
             keys.push(id);
         }
@@ -49,15 +44,17 @@ pub(super) fn bind_output(
     );
 
     let (column, alias) = match item {
-        ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(id)) => (id, None),
+        ast::SelectItem::UnnamedExpr(
+            id @ (ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)),
+        ) => (id, None),
         ast::SelectItem::ExprWithAlias {
-            expr: ast::Expr::Identifier(id),
+            expr: id @ (ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)),
             alias,
         } => (id, Some(alias)),
         _ => bail!("expected a grouping column or aggregate function"),
     };
 
-    let key = resolve_column(input, &column.value)?;
+    let key = column_expr(input, column)?;
 
     ensure!(keys.contains(&key.id), "column {column} is not grouped");
 
@@ -87,9 +84,9 @@ fn aggregate_call(item: &ast::SelectItem) -> Option<(&ast::Function, Option<&ast
 // be reduced again without introducing a wider input domain.
 fn aggregate_source(input: &LogicalPlan, id: ColumnId) -> Option<&AggregateFunction> {
     match input {
-        LogicalPlan::OrderBy { input, .. } | LogicalPlan::Filter { input, .. } => {
-            aggregate_source(input, id)
-        }
+        LogicalPlan::Limit { input, .. }
+        | LogicalPlan::OrderBy { input, .. }
+        | LogicalPlan::Filter { input, .. } => aggregate_source(input, id),
         LogicalPlan::Projection { input, assignments } => {
             let assignment = assignments.iter().find(|a| a.output.id == id)?;
             let crate::query::expr::Expr::Column { id, .. } = assignment.expr else {
@@ -104,7 +101,7 @@ fn aggregate_source(input: &LogicalPlan, id: ColumnId) -> Option<&AggregateFunct
                 _ => None,
             }
         }
-        LogicalPlan::Scan { .. } => None,
+        LogicalPlan::InnerJoin { .. } | LogicalPlan::Scan { .. } => None,
     }
 }
 
@@ -112,9 +109,10 @@ fn aggregate_source(input: &LogicalPlan, id: ColumnId) -> Option<&AggregateFunct
 // across intervening projections until the planner can inspect its inputs.
 fn has_global_input(input: &LogicalPlan) -> bool {
     match input {
-        LogicalPlan::Scan { .. } => false,
+        LogicalPlan::InnerJoin { .. } | LogicalPlan::Scan { .. } => false,
         LogicalPlan::Aggregate { keys, .. } => keys.is_empty(),
         LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Limit { input, .. }
         | LogicalPlan::OrderBy { input, .. }
         | LogicalPlan::Projection { input, .. } => has_global_input(input),
     }
@@ -153,8 +151,8 @@ fn bind_aggregate(
     if name == "count" {
         let count = match arg {
             Arg::Wildcard => AggregateFunction::Count,
-            Arg::Expr(ast::Expr::Identifier(id)) => {
-                let field = resolve_column(input, &id.value)?;
+            Arg::Expr(id @ (ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_))) => {
+                let field = column_expr(input, id)?;
                 if has_global_input(input) {
                     AggregateFunction::CountValid(field.into())
                 } else {

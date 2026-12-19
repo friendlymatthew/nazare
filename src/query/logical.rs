@@ -91,11 +91,24 @@ pub struct OrderKey {
 
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
+    Limit {
+        input: Box<LogicalPlan>,
+        count: u32,
+    },
+    InnerJoin {
+        left: Box<LogicalPlan>,
+        right: Box<LogicalPlan>,
+        /// Bound conditions, then residual predicates after key extraction.
+        predicates: Vec<Expr>,
+        keys: Vec<(ColumnId, ColumnId)>,
+        columns: Vec<ColumnId>,
+    },
     OrderBy {
         input: Box<LogicalPlan>,
         keys: Vec<OrderKey>,
     },
     Scan {
+        qualifier: String,
         table: TableId,
         columns: Vec<ScanColumn>,
     },
@@ -118,12 +131,28 @@ impl LogicalPlan {
     /// visit output fields in order until the visitor breaks
     pub fn visit_outputs<'a, B>(
         &'a self,
-        visitor: &mut impl FnMut(&'a LogicalField) -> ControlFlow<B>,
+        visitor: &mut dyn FnMut(&'a LogicalField) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         match self {
-            Self::Filter { input, .. } | Self::OrderBy { input, .. } => {
-                input.visit_outputs(visitor)
+            Self::InnerJoin {
+                left,
+                right,
+                columns,
+                ..
+            } => {
+                let mut visit = |field: &'a LogicalField| {
+                    if columns.contains(&field.id) {
+                        visitor(field)
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                };
+                left.visit_outputs(&mut visit)?;
+                right.visit_outputs(&mut visit)
             }
+            Self::Limit { input, .. }
+            | Self::Filter { input, .. }
+            | Self::OrderBy { input, .. } => input.visit_outputs(visitor),
             Self::Scan { columns, .. } => columns
                 .iter()
                 .try_for_each(|column| visitor(&column.output)),

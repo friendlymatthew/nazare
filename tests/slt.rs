@@ -123,3 +123,180 @@ fn slt() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a GPU or software adapter"]
+fn integer_joins_and_limits() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let integer = |name: &str| Field {
+        name: name.into(),
+        data_type: DataType::integer(IntegerType::I32, 0),
+    };
+    catalog.register(
+        "customers",
+        Table::new([
+            Column::upload_fixed(&gpu, integer("id"), &[4i32, -2, 1])?,
+            Column::upload_dictionary(&gpu, "segment", &["A", "A", "B"])?,
+            Column::upload_packed(
+                &gpu,
+                Field {
+                    name: "packed".into(),
+                    data_type: DataType::integer(IntegerType::U64, 0),
+                },
+                &[77, 88, 99],
+            )?,
+            Column::upload_fixed(
+                &gpu,
+                Field {
+                    name: "wide".into(),
+                    data_type: DataType::integer(IntegerType::I64, 0),
+                },
+                &[-9_000_000_000i64, 6, 7],
+            )?,
+        ])?,
+    )?;
+    catalog.register(
+        "sales",
+        Table::new([
+            Column::upload_packed(&gpu, integer("id"), &[1, 2, 3, 4, 5, 6, 7])?,
+            Column::upload_fixed(&gpu, integer("customer"), &[-3i32, -2, 0, 1, 4, 4, 5])?,
+        ])?,
+    )?;
+    catalog.register(
+        "items",
+        Table::new([
+            Column::upload_packed(&gpu, integer("sale"), &[2, 2, 3, 4, 5, 6, 6, 7])?,
+            Column::upload_packed(&gpu, integer("price"), &[2, 4, 20, 21, 9, 1, 2, 22])?,
+        ])?,
+    )?;
+    catalog.register(
+        "empty_keys",
+        Table::new([Column::upload_fixed(&gpu, integer("id"), &[] as &[i32])?])?,
+    )?;
+    for (sql, expected) in [
+        (
+            "select s.id, sum(i.price) from items i, customers c join sales s
+             on c.id = s.customer and c.segment = 'A'
+             where i.sale = s.id group by s.id order by s.id",
+            "2 6\n5 9\n6 3",
+        ),
+        (
+            "select s.id, sum(i.price) as revenue from customers c, sales s, items i
+          where c.segment = 'A' and c.id = s.customer and i.sale = s.id and i.price > 0
+          group by s.id order by revenue desc, s.id limit 2",
+            "5 9\n2 6",
+        ),
+        (
+            "select c.segment, s.id from sales s inner join customers c on c.id = s.customer
+          order by s.id limit 100",
+            "A 2\nB 4\nA 5\nA 6",
+        ),
+        (
+            "select s.id, c.segment from sales s join customers c on c.id = s.customer
+             where c.segment = 'A' and s.id > 2 and s.id < 6 and s.customer > 0",
+            "5 A",
+        ),
+        (
+            "select count(*) from sales s join customers c on c.id = s.customer
+             where s.id > 99 and c.segment <> 'B'",
+            "0",
+        ),
+        (
+            "select count(*) from customers c join sales s on c.id = s.customer",
+            "4",
+        ),
+        (
+            "select s.id from customers c, sales s where c.id = s.customer and 'missing' = segment",
+            "",
+        ),
+        (
+            "select s.id from empty_keys e join sales s on s.customer = e.id",
+            "",
+        ),
+        (
+            "select s.id, c.packed, c.wide from customers c join sales s on c.id = s.customer
+             where c.segment <> 'B' order by s.id",
+            "2 88 6\n5 77 -9000000000\n6 77 -9000000000",
+        ),
+        ("select id from sales order by id desc limit 0", ""),
+        ("select id from sales where id < 6 limit 0", ""),
+        (
+            "select count(*) from (select id from sales order by id desc limit 2) t",
+            "2",
+        ),
+        ("select id from sales limit 2", "1\n2"),
+        ("select id from sales where id > 3 limit 2", "4\n5"),
+        (
+            "select sum(id) from (select id from sales order by id desc limit 2) t",
+            "13",
+        ),
+        (
+            "select id + 1 as x from (select id from sales order by id desc limit 2) t",
+            "8\n7",
+        ),
+    ] {
+        let mut query = prepare(&gpu, &catalog, sql)?;
+        for _ in 0..2 {
+            let rows = query.execute()?.rows;
+            let actual = rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a gpu"]
+fn compressed_joins_reject_aliases_and_preserve_original_keys() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let field = || Field {
+        name: "id".into(),
+        data_type: DataType::integer(IntegerType::I32, 0),
+    };
+    for (keys, probes, expected) in [
+        (
+            vec![8, 9, 10, 11, 40, 41, 42, 43],
+            vec![0, 8, 9, 12, 16, 32, 40, 41, 41, 44],
+            vec![8, 9, 40, 41, 41],
+        ),
+        (
+            vec![-7, -3, 1, 5],
+            vec![-11, -7, -6, -3, -1, 0, 1, 2, 5, 9],
+            vec![-7, -3, 1, 5],
+        ),
+        (
+            vec![i32::MIN, 0],
+            vec![i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX],
+            vec![i32::MIN, 0],
+        ),
+    ] {
+        let mut catalog = Catalog::default();
+        for (name, values) in [("keys", keys), ("facts", probes)] {
+            catalog.register(
+                name,
+                Table::new([Column::upload_fixed(&gpu, field(), &values)?])?,
+            )?;
+        }
+        let mut query = prepare(
+            &gpu,
+            &catalog,
+            "select k.id, f.id from keys k join facts f on k.id = f.id order by k.id",
+        )?;
+        let rows = expected
+            .into_iter()
+            .map(|v| vec![nazare::ScalarValue::from(v); 2])
+            .collect::<Vec<_>>();
+        assert_eq!(query.execute()?.rows, rows);
+    }
+    Ok(())
+}
