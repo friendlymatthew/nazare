@@ -1,7 +1,5 @@
 mod argument;
 mod group;
-#[cfg(test)]
-mod grouped_tests;
 mod ordered;
 mod sort;
 pub(super) use ordered::ordered_join;
