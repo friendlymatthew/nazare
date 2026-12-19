@@ -299,7 +299,14 @@ mod tests {
         ScalarValue,
         execution::prepare,
         gpu::GpuContext,
-        query::{binder::Binder, optimizer::optimizer, physical::PhysicalPlanner},
+        query::{
+            binder::Binder,
+            optimizer::optimizer,
+            physical::{
+                JoinStrategy::{Direct, Ordered},
+                Output, PhysicalPlanner,
+            },
+        },
         storage::{Field, Table},
     };
     use anyhow::Result;
@@ -381,7 +388,7 @@ mod tests {
             Table::new([
                 col(
                     "l_orderkey",
-                    &(1..=64).cycle().take(256).collect::<Vec<_>>(),
+                    &(1..=64).flat_map(|id| [id; 4]).collect::<Vec<_>>(),
                 )?,
                 col("l_suppkey", &[1, 2, 3, 4].repeat(64))?,
                 col("l_extendedprice", &[10; 256])?,
@@ -429,9 +436,23 @@ mod tests {
         assert_eq!(graph.inputs[0].rows, 1.);
         assert!((graph.inputs[3].rows - 64. * 365. / 2001.).abs() < 1e-9);
         assert!(reorder_joins(&reordered, &catalog).is_none());
-        PhysicalPlanner::new(&catalog)
-            .plan(&reordered)?
-            .validate()?;
+
+        let mut limits = gpu.limits();
+        limits.max_storage_bindings = 16;
+        let plan = PhysicalPlanner::new(&catalog)
+            .with_limits(limits)
+            .plan(&reordered)?;
+        plan.validate()?;
+        let strategies = plan
+            .pipelines
+            .iter()
+            .filter_map(|p| match &p.output {
+                Output::Join(join) => Some(join.strategy),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // Only lineitem has an ordered probe and a selective build.
+        assert_eq!(strategies, [Direct, Direct, Direct, Ordered, Direct]);
         Ok(())
     }
 

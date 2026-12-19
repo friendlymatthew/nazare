@@ -1,8 +1,8 @@
 use std::fmt::{self, Display, Formatter};
 
 use super::plan::{
-    Accumulator, AggregatePlan, FinalizeExpr, Input, JoinPlan, JoinResiduals, Output, PhysicalPlan,
-    ProjectionSource, ProjectionWrite,
+    Accumulator, AggregatePlan, FinalizeExpr, Input, JoinPlan, JoinResiduals, JoinStrategy, Output,
+    PhysicalPlan, ProjectionSource, ProjectionWrite,
 };
 use super::schedule::{
     AggregateSchedule, Grid, GroupExecution, Placement, ProjectionOp, ProjectionRows,
@@ -41,7 +41,13 @@ impl Display for PhysicalPlan<'_> {
 
             match &pipeline.output {
                 Output::Limit(n) => writeln!(f, "  Limit {n}")?,
-                Output::Join(j) => join(f, "Join", j)?,
+                Output::Join(j) => {
+                    let name = match j.strategy {
+                        JoinStrategy::Direct => "Join",
+                        JoinStrategy::Ordered => "OrderedJoin",
+                    };
+                    join(f, name, j)?;
+                }
                 Output::OrderedJoinAggregate {
                     join: j,
                     aggregate: plan,

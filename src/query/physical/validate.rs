@@ -20,6 +20,20 @@ impl<'a> PhysicalPlan<'a> {
         for pipeline in &self.pipelines {
             schemas.push(pipeline.schema(&schemas)?);
         }
+        if self
+            .pipelines
+            .iter()
+            .any(|p| matches!(&p.output, Output::Join(j) if j.strategy == JoinStrategy::Ordered))
+        {
+            for (pipeline, required) in self.pipelines.iter().zip(self.required_order()) {
+                if let Output::Join(join) = &pipeline.output {
+                    ensure!(
+                        !required || join.strategy == JoinStrategy::Direct,
+                        "range expansion cannot preserve row order"
+                    );
+                }
+            }
+        }
         Ok(schemas)
     }
 }
@@ -49,6 +63,17 @@ impl<'a> Pipeline<'a> {
                         let build = schemas
                             .get(join.build.0)
                             .context("invalid join dependency")?;
+                        if join.strategy == JoinStrategy::Ordered {
+                            let candidate = super::ordered_join::Candidate {
+                                join,
+                                build,
+                                probe: input,
+                            };
+                            ensure!(
+                                candidate.expansion_run().is_some(),
+                                "invalid ordered join expansion"
+                            );
+                        }
                         input.join(build, join)?
                     }
                     Output::OrderedJoinAggregate { join, aggregate } => {

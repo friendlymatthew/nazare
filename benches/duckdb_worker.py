@@ -8,6 +8,7 @@ import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
+from time import perf_counter_ns
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from duckdb_native import database
@@ -169,7 +170,9 @@ def main(suite, source):
         if suite == "ingest":
             return ingest(db, Path(source))
 
+        start = perf_counter_ns()
         load(db, suite, source)
+        load_ns = perf_counter_ns() - start
 
         request = sys.stdin.readline()
         if request.strip() == "config":
@@ -178,11 +181,17 @@ def main(suite, source):
 
         while request:
             q, sql, rows = json.loads(request)
+            start = perf_counter_ns()
             with db.prepared(sql) as plan:
+                if suite == "tpch":
+                    first_ns = (perf_counter_ns() - start) + plan.elapsed_ns()
                 verify(q if suite == "tpch" else None, rows, plan.rows())
                 print("ok", flush=True)
                 # The next query starts with a JSON array. Numbers are sample sizes.
                 while (request := sys.stdin.readline()) and not request.startswith("["):
+                    if suite == "tpch" and request.strip() == "timings":
+                        print(json.dumps([load_ns, first_ns]), flush=True)
+                        continue
                     elapsed = sum(plan.elapsed_ns() for _ in range(int(request)))
                     print(elapsed, flush=True)
 

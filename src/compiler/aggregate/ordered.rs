@@ -2,13 +2,14 @@
 //! Index the immutable ranges once and reduce each matched range in one lane.
 use super::{AccumulatorLayout, emit_expressions, finalize};
 use crate::compiler::{
-    AggregateKey, BufferId, BufferLayout, OutputColumn, Relation, Resource, RowCount,
+    AggregateKey, BufferLayout, OutputColumn, Relation, RowCount,
     compile::{Compiler, PipelineContext},
-    expr, join,
+    expr,
     kernel::{Access, KernelBuilder},
+    range,
 };
 use crate::query::physical::{
-    Accumulator, AggregatePlan, AggregateSchedule, Grid, GroupExecution, GroupOutput, JoinPlan,
+    Accumulator, AggregatePlan, AggregateSchedule, GroupExecution, GroupOutput, JoinPlan,
 };
 use anyhow::{Result, ensure};
 
@@ -28,42 +29,17 @@ pub(in crate::compiler) fn ordered_join(
     };
     let probe = compiler.context.input;
     let capacity = group.capacity;
-    ensure!(
-        join.lookup.buckets as u64 * 4 <= compiler.limits.max_storage_buffer_bytes,
-        "join index exceeds buffer limit"
-    );
-    let BufferLayout::Words { values, .. } = compiler.context.column(join.probe_key)?.layout else {
-        anyhow::bail!("expected stored range key")
-    };
-    ensure!(
-        matches!(compiler.resources[values.0], Resource::Existing(_)),
-        "range index requires immutable input"
-    );
     let layout = AccumulatorLayout::new(plan);
-    let index = range_index(compiler, join, group.index)?;
-    let mut kernel = KernelBuilder::new(group.reduce)?;
-    kernel.guard_rows(build.rows.count)?;
+    let (mut kernel, range::Run { end, current, key }) =
+        range::lookup(compiler, build, join, group.index, group.reduce)?;
     let context = PipelineContext {
         input: build,
         build: None,
         definitions: compiler.context.definitions,
     };
-    if !join.build_predicates.is_empty() {
-        let keep = expr::condition(&context, &join.build_predicates, &mut kernel)?;
-        kernel.emit(format_args!("if !({keep}) {{ continue; }}"));
-    }
-    let slot = join::key(&mut kernel, build, join.build_key, join.lookup, false)?;
-    let directory = kernel.bind(index, Access::Read)?;
-    let key = context.load_word(&mut kernel, join.build_key, "row")?;
-    let current = compiler
-        .context
-        .load_word(&mut kernel, join.probe_key, "fact")?;
-    let end = kernel.parameter(u32::try_from(probe.rows.capacity)?);
     let width = layout.width;
     kernel.emit(format_args!(
-        "let entry = {directory}[{slot}];
-        if entry == 0u {{ continue; }}
-        var acc: array<u32, {width}>;
+        "        var acc: array<u32, {width}>;
         for (var fact = entry - 1u; fact < {end}; fact++) {{
             if {current} != {key} {{ break; }}"
     ));
@@ -164,31 +140,4 @@ fn accumulate(
         }
     }
     Ok(())
-}
-
-fn range_index(compiler: &mut Compiler<'_>, join: &JoinPlan<'_>, grid: Grid) -> Result<BufferId> {
-    let probe = compiler.context.input;
-    let mut kernel = KernelBuilder::new(grid)?;
-    let current = compiler
-        .context
-        .load_word(&mut kernel, join.probe_key, "row")?;
-    let prior = compiler
-        .context
-        .load_word(&mut kernel, join.probe_key, "(row - 1u)")?;
-    kernel.emit(format_args!(
-        "if row > 0u && {current} == {prior} {{ continue; }}"
-    ));
-    let slot = join::key(&mut kernel, probe, join.probe_key, join.lookup, true)?;
-    let n = kernel.parameter(u32::try_from(join.lookup.buckets)?);
-    let index = BufferId(compiler.resources.len());
-    let out = kernel.bind(index, Access::ReadWrite)?;
-    kernel.emit(format_args!(
-        "let slot = {slot};
-        if slot < {n} {{ {out}[slot] = row + 1u; }}"
-    ));
-    compiler.resources.push(Resource::Index {
-        byte_len: join.lookup.buckets as u64 * 4,
-        build: kernel.finish()?,
-    });
-    Ok(index)
 }

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// Estimate filtered rows assuming uniform values within an observed domain.
 /// Intersect bounds on the same column before combining independent filters.
-pub(super) fn estimate(
+pub(in crate::query) fn estimate(
     rows: usize,
     columns: &BTreeMap<ColumnId, &Column>,
     filters: &[&Expr],

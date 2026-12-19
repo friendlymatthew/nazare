@@ -341,10 +341,12 @@ impl<'a> PhysicalPlanner<'a> {
             schemas.push(pipeline.schema(&schemas)?);
             pipelines.push(pipeline);
         }
-        Ok(PhysicalPlan {
+        let mut plan = PhysicalPlan {
             root: PipelineId(pipelines.len() - 1),
             pipelines,
-        })
+        };
+        plan.schedule_range_joins(&schemas, self.limits);
+        Ok(plan)
     }
 
     fn plan_join_tree(
@@ -424,6 +426,7 @@ impl<'a> PhysicalPlanner<'a> {
             input: Input::Intermediate { pipeline: probe },
             definitions: BTreeMap::new(),
             output: Output::Join(JoinPlan {
+                strategy: JoinStrategy::Direct,
                 build,
                 build_key,
                 probe_key,

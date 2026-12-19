@@ -1,7 +1,7 @@
 mod equality;
 mod join;
 mod join_order;
-mod selectivity;
+pub(super) mod selectivity;
 
 pub use join_order::reorder_joins;
 

@@ -1,24 +1,33 @@
 use super::{
-    BufferLayout, ColumnValue, MaterializedColumn, Relation, RelationColumn, RowCount, Rows,
-    compact,
+    BufferId, BufferLayout, ColumnValue, MaterializedColumn, Relation, RelationColumn, RowCount,
+    Rows, compact,
     compile::{Compiler, PipelineContext},
     expr,
     kernel::{Access, KernelBuilder},
-    scan,
+    range, scan,
 };
-use crate::query::{
-    logical::ColumnId,
-    physical::{Grid, JoinLookup, JoinPlan, JoinResiduals},
+use crate::{
+    DataType,
+    query::physical::{Grid, JoinPlan, JoinResiduals, JoinStrategy},
 };
 use anyhow::{Context, Result, ensure};
+
+pub(super) enum Side {
+    Build,
+    Probe,
+}
 
 pub(super) fn key(
     kernel: &mut KernelBuilder,
     input: &Relation,
-    id: ColumnId,
-    lookup: JoinLookup,
-    probe: bool,
+    plan: &JoinPlan<'_>,
+    side: Side,
 ) -> Result<String> {
+    let lookup = plan.lookup;
+    let id = match side {
+        Side::Build => plan.build_key,
+        Side::Probe => plan.probe_key,
+    };
     let column = input.column(id)?;
     let layout = column.value.stored().context("expected stored key")?.layout;
     let (word, width) = kernel.load_fixed(layout, column.field.data_type, kernel.source_row)?;
@@ -36,7 +45,7 @@ pub(super) fn key(
          let packed_key = (raw_key & {low}) | ((raw_key >> {shift}) & ~{low});"
     ));
     let bucket = format!("((packed_key - {base}) & {mask})");
-    if probe {
+    if matches!(side, Side::Probe) {
         // Otherwise two distinct probe keys could alias a single build slot.
         let removed = kernel.parameter(lookup.removed);
         let expected = kernel.parameter(lookup.expected);
@@ -46,6 +55,69 @@ pub(super) fn key(
     } else {
         Ok(bucket)
     }
+}
+
+struct Payload {
+    side: Side,
+    layout: BufferLayout,
+    data_type: DataType,
+    values: BufferId,
+}
+
+impl Payload {
+    fn write(&self, kernel: &mut KernelBuilder, probe_row: &str, build_row: &str) -> Result<()> {
+        let row = match self.side {
+            Side::Build => build_row,
+            Side::Probe => probe_row,
+        };
+        let (word, width) = kernel.load_fixed(self.layout, self.data_type, row)?;
+        let dst = kernel.bind(self.values, Access::ReadWrite)?;
+        if width == 1 {
+            kernel.emit(format_args!("{dst}[dst] = {word};"));
+        } else {
+            kernel.emit(format_args!(
+                "{dst}[2u*dst] = ({word}).x; {dst}[2u*dst+1u] = ({word}).y;"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Each build key owns a disjoint run, so the probe capacity bounds the
+/// result even when reservations complete in arbitrary order.
+fn expand(
+    compiler: &mut Compiler<'_>,
+    build: &Relation,
+    plan: &JoinPlan<'_>,
+    grid: Grid,
+    payloads: &[Payload],
+) -> Result<RowCount> {
+    let (mut kernel, range::Run { end, current, key }) = range::lookup(
+        compiler,
+        build,
+        plan,
+        grid,
+        Grid::block(build.rows.capacity),
+    )?;
+    let count = compiler.zeroed_scratch(4);
+    let counter = kernel.bind(count, Access::Atomic)?;
+    kernel.emit(format_args!(
+        "let first = entry - 1u;
+         let range_key = {key};
+         var fact = first;
+         while fact < {end} && {current} == range_key {{ fact++; }}
+         if fact == first {{ continue; }}
+         let stop = fact;
+         let base = atomicAdd(&{counter}[0], stop - first);
+         for (fact = first; fact < stop; fact++) {{
+             let dst = base + (fact - first);"
+    ));
+    for payload in payloads {
+        payload.write(&mut kernel, "fact", "row")?;
+    }
+    kernel.emit(format_args!("}}"));
+    compiler.dispatches.push(kernel.finish()?);
+    Ok(RowCount::Computed(count))
 }
 
 /// Direct addressing is safe because the planner proves uniqueness before
@@ -71,9 +143,9 @@ pub(super) fn compile(
     let mut columns = Vec::new();
     let mut payloads = Vec::new();
     for &id in plan.columns {
-        let (column, row) = match probe.column(id) {
-            Ok(c) => (c, "row"),
-            Err(_) => (build.column(id)?, "build_row"),
+        let (column, side) = match probe.column(id) {
+            Ok(c) => (c, Side::Probe),
+            Err(_) => (build.column(id)?, Side::Build),
         };
         let value = column
             .value
@@ -95,7 +167,12 @@ pub(super) fn compile(
             BufferLayout::Constant(None)
         } else {
             let values = compiler.scratch(bytes);
-            payloads.push((column, row, value.layout, values));
+            payloads.push(Payload {
+                side,
+                layout: value.layout,
+                data_type: column.field.data_type,
+                values,
+            });
             BufferLayout::Words { values, bits }
         };
         columns.push(RelationColumn {
@@ -137,6 +214,10 @@ pub(super) fn compile(
         probe.rows.indices.is_none() && build.rows.indices.is_none(),
         "expected materialized join inputs"
     );
+    if plan.strategy == JoinStrategy::Ordered {
+        output.rows.count = expand(compiler, build, plan, grid, &payloads)?;
+        return Ok(output);
+    }
     let table = compiler.zeroed_scratch(plan.lookup.buckets as u64 * 4);
     let mut insert = KernelBuilder::new(Grid::block(build.rows.capacity))?;
     insert.guard_rows(build.rows.count)?;
@@ -144,7 +225,7 @@ pub(super) fn compile(
         let keep = expr::condition(&build_context, &plan.build_predicates, &mut insert)?;
         insert.emit(format_args!("if !({keep}) {{ continue; }}"));
     }
-    let bucket = key(&mut insert, build, plan.build_key, plan.lookup, false)?;
+    let bucket = key(&mut insert, build, plan, Side::Build)?;
     let lookup = insert.bind(table, Access::ReadWrite)?;
     insert.emit(format_args!("{lookup}[{bucket}] = row + 1u;"));
     compiler.dispatches.push(insert.finish()?);
@@ -166,7 +247,7 @@ pub(super) fn compile(
         format!("row < {n} && ({condition})")
     };
     mark.emit(format_args!("var hit = 0u; if {keep} {{"));
-    let bucket = key(&mut mark, probe, plan.probe_key, plan.lookup, true)?;
+    let bucket = key(&mut mark, probe, plan, Side::Probe)?;
     let lookup = mark.bind(table, Access::Read)?;
     let ids = mark.bind(matches, Access::ReadWrite)?;
     let size = mark.parameter(u32::try_from(plan.lookup.buckets)?);
@@ -239,16 +320,8 @@ pub(super) fn compile(
         compact::selected(&mut gather, grid.lanes, bitmap, offsets)?;
         let ids = gather.bind(matches, Access::Read)?;
         gather.emit(format_args!("let build_row = {ids}[row];"));
-        for &(column, row, layout, values) in chunk {
-            let (word, width) = gather.load_fixed(layout, column.field.data_type, row)?;
-            let dst = gather.bind(values, Access::ReadWrite)?;
-            if width == 1 {
-                gather.emit(format_args!("{dst}[dst] = {word};"));
-            } else {
-                gather.emit(format_args!(
-                    "{dst}[2u*dst] = ({word}).x; {dst}[2u*dst+1u] = ({word}).y;"
-                ));
-            }
+        for payload in chunk {
+            payload.write(&mut gather, "row", "build_row")?;
         }
         compiler.dispatches.push(gather.finish()?);
     }
@@ -267,7 +340,7 @@ mod tests {
         query::{
             binder::Binder,
             optimizer::optimizer,
-            physical::{JoinResiduals, Output, PhysicalPlanner},
+            physical::{JoinResiduals, JoinStrategy, Output, PhysicalPlanner},
         },
         storage::{Column, Field, Table},
     };
@@ -437,6 +510,125 @@ mod tests {
                         "{live} rows, {bindings} bindings"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn runs(gpu: &GpuContext, keys: &[u32]) -> Result<Catalog> {
+        let mut catalog = Catalog::default();
+        let field = |name: &str| Field {
+            name: name.into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        // Keys 9..12 would collide with 1..4 if compressed slots were
+        // accepted without checking the constant bits.
+        catalog.register(
+            "dim",
+            Table::new([
+                Column::upload_packed(gpu, field("id"), &[33, 34, 35, 36, 1, 2, 3, 4])?,
+                Column::upload_fixed(gpu, field("weight"), &[10i32, 20, 30, 40, 50, 60, 70, 80])?,
+            ])?,
+        )?;
+        catalog.register(
+            "facts",
+            Table::new([
+                Column::upload_packed(gpu, field("fk"), keys)?,
+                Column::upload_fixed(gpu, field("v"), &vec![1i32; keys.len()])?,
+            ])?,
+        )?;
+        Ok(catalog)
+    }
+
+    const SUM: &str = "select sum(v + weight) from dim join facts on id=fk where id>=33";
+
+    fn join_plan(
+        gpu: &GpuContext,
+        catalog: &Catalog,
+        sql: &str,
+        bindings: usize,
+        expected: JoinStrategy,
+    ) -> Result<CompiledPlan> {
+        let stmt = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+        let logical = optimizer(Binder::new(catalog).try_bind(&stmt)?);
+        let mut limits = gpu.limits();
+        limits.max_storage_bindings = bindings;
+        let plan = PhysicalPlanner::new(catalog)
+            .with_limits(limits)
+            .plan(&logical)?;
+        let Output::Join(join) = &plan.pipelines[2].output else {
+            panic!("expected ordinary join")
+        };
+        assert_eq!(join.strategy, expected, "{sql}");
+        let compiled = compiler::compile(&plan, limits)?;
+        assert_eq!(
+            compiled
+                .resources
+                .iter()
+                .any(|r| matches!(r, compiler::Resource::Index { .. })),
+            expected == JoinStrategy::Ordered
+        );
+        Ok(compiled)
+    }
+
+    #[test]
+    fn expansion_requires_short_sorted_runs_and_an_unordered_consumer() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut sorted = (1..=36).flat_map(|id| [id, id]).collect::<Vec<_>>();
+        let catalog = runs(&gpu, &sorted)?;
+        snapshot::render(&join_plan(&gpu, &catalog, SUM, 16, JoinStrategy::Ordered)?);
+        join_plan(&gpu, &catalog, SUM, 8, JoinStrategy::Direct)?;
+        for sql in [
+            "select v from dim join facts on id=fk where id>=33 limit 2",
+            "select weight from dim join facts on id=fk where id>=33",
+            "select sum(v) from dim join facts on id=fk and v<weight where id>=33",
+            "select sum(v) from dim join facts on id=fk where id>=33 and v>0",
+        ] {
+            join_plan(&gpu, &catalog, sql, 16, JoinStrategy::Direct)?;
+        }
+        sorted.swap(0, 2);
+        join_plan(&gpu, &runs(&gpu, &sorted)?, SUM, 16, JoinStrategy::Direct)?;
+        join_plan(
+            &gpu,
+            &runs(&gpu, &[36; 257])?,
+            SUM,
+            16,
+            JoinStrategy::Direct,
+        )?;
+        let dense = (1..=4)
+            .chain(33..=36)
+            .flat_map(|id| [id, id])
+            .collect::<Vec<_>>();
+        join_plan(
+            &gpu,
+            &runs(&gpu, &dense)?,
+            "select sum(v) from dim join facts on id=fk",
+            16,
+            JoinStrategy::Direct,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn expansion_matches_direct_for_gaps_aliases_and_empty_results() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let keys = (1..=36)
+            .filter(|&i| i != 34)
+            .flat_map(|i| [i, i])
+            .collect::<Vec<_>>();
+        let catalog = runs(&gpu, &keys)?;
+        for sql in [
+            SUM,
+            "select sum(v + weight) from dim join facts on id=fk where id<=4",
+            "select sum(v + weight) from dim join facts on id=fk where id=34",
+        ] {
+            let direct = join_plan(&gpu, &catalog, sql, 8, JoinStrategy::Direct)?;
+            let ordered = join_plan(&gpu, &catalog, sql, 16, JoinStrategy::Ordered)?;
+            let expected = PreparedQuery::new(&gpu, direct)?.execute()?.rows;
+            let mut query = PreparedQuery::new(&gpu, ordered)?;
+            for _ in 0..3 {
+                assert_eq!(query.execute()?.rows, expected, "{sql}");
             }
         }
         Ok(())

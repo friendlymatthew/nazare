@@ -7,6 +7,7 @@ mod join;
 mod kernel;
 mod order;
 mod project;
+mod range;
 mod relation;
 mod scan;
 

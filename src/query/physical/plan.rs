@@ -66,8 +66,16 @@ pub enum Output<'a> {
     Order(super::OrderSchedule),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinStrategy {
+    Direct,
+    /// Expand contiguous probe ranges in parallel, in unspecified order.
+    Ordered,
+}
+
 #[derive(Debug)]
 pub struct JoinPlan<'a> {
+    pub strategy: JoinStrategy,
     pub build: PipelineId,
     pub build_key: ColumnId,
     pub probe_key: ColumnId,
