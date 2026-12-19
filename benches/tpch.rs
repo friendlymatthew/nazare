@@ -64,7 +64,7 @@ fn main() -> Result<()> {
 fn run_nazare(name: &str, sf: u32, number: u32, sql: &str, input: &str) -> Result<Value> {
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let start = Instant::now();
-    let catalog = tpch::load(&gpu, f64::from(sf), std::iter::once(sql))?;
+    let catalog = tpch::load(&gpu, f64::from(sf))?;
     let load = start.elapsed();
 
     let start = Instant::now();

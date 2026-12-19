@@ -13,7 +13,6 @@ from time import perf_counter_ns
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from duckdb_native import database
 from generate_clickbench import HITS, COHORT
-from generate_tpch import TABLES
 
 
 def create_table(table, schema, folder):
@@ -51,13 +50,6 @@ def ingest(db, folder):
 def load_tpch(db, sf):
     db.sql("INSTALL tpch; LOAD tpch")
     db.sql(f"CALL dbgen(sf={sf})")
-
-    # Match the benchmark projection and decimal widths before compression.
-    for table, schema in TABLES.items():
-        fields = ", ".join(
-            f"{name}::{dtype} AS {name}" for name, dtype in schema.items()
-        )
-        db.sql(f"CREATE OR REPLACE TABLE {table} AS SELECT {fields} FROM {table}")
 
 
 def load(db, suite, source):
@@ -150,7 +142,7 @@ def configuration(db, suite, source):
     optimizer = "Default optimizers" if not disabled else "Custom optimizers"
 
     if suite == "tpch":
-        workload = f"TPC-H SF{source}"
+        workload = f"TPC-H SF{source} (native dbgen schema)"
     else:
         rows = db.sql("SELECT count(*) FROM hits")[0][0]
         workload = f"ClickBench-derived ({rows:,} hits)"
