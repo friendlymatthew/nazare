@@ -3,7 +3,11 @@ use crate::{
     catalog::Catalog,
     compiler::compile,
     gpu::GpuContext,
-    query::{binder::Binder, optimizer::optimizer, physical::PhysicalPlanner},
+    query::{
+        binder::Binder,
+        optimizer::{optimizer, reorder_joins},
+        physical::PhysicalPlanner,
+    },
 };
 use anyhow::{Result, bail};
 use sqlparser::{dialect::GenericDialect, parser::Parser};
@@ -15,9 +19,14 @@ pub fn prepare<'a>(gpu: &'a GpuContext, catalog: &Catalog, sql: &str) -> Result<
     };
 
     let logical = optimizer(Binder::new(catalog).try_bind(statement)?);
-    let physical = PhysicalPlanner::new(catalog)
-        .with_limits(gpu.limits())
-        .plan(&logical)?;
+    let planner = PhysicalPlanner::new(catalog).with_limits(gpu.limits());
+    let lower = |plan| compile(&planner.plan(plan)?, gpu.limits());
+    // Estimates cannot guarantee a direct-address lookup or a legal binding
+    // layout. Retry the written order before allocating any GPU resources.
+    let compiled = match reorder_joins(&logical, catalog).as_ref().map(lower) {
+        Some(Ok(compiled)) => compiled,
+        _ => lower(&logical)?,
+    };
 
-    PreparedQuery::new(gpu, compile(&physical, gpu.limits())?)
+    PreparedQuery::new(gpu, compiled)
 }
