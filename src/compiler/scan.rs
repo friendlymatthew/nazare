@@ -16,15 +16,41 @@ pub(super) fn prefix(
     prefix_live(compiler, grid, values, total, RowCount::Known(grid.rows))
 }
 
+/// Selection produces one count per input block. Keep the original row count
+/// on the GPU and round it up to blocks at the first scan level.
+pub(super) fn prefix_blocks(
+    compiler: &mut super::compile::Compiler<'_>,
+    grid: crate::query::physical::Grid,
+    values: BufferId,
+    total: BufferId,
+    rows: RowCount,
+) -> Result<()> {
+    let blocks = crate::query::physical::Grid {
+        rows: grid.blocks(),
+        ..grid
+    };
+    prefix_levels(compiler, blocks, values, total, rows, grid.lanes)
+}
+
 pub(super) fn prefix_live(
+    compiler: &mut super::compile::Compiler<'_>,
+    grid: crate::query::physical::Grid,
+    values: BufferId,
+    total: BufferId,
+    rows: RowCount,
+) -> Result<()> {
+    prefix_levels(compiler, grid, values, total, rows, 1)
+}
+
+fn prefix_levels(
     compiler: &mut super::compile::Compiler<'_>,
     grid: crate::query::physical::Grid,
     mut values: BufferId,
     total: BufferId,
     rows: RowCount,
+    mut divisor: usize,
 ) -> Result<()> {
     grid.check_shared(compiler.limits, 1, "scan")?;
-    let mut divisor = 1;
     let mut offsets = Vec::new();
     for level in grid.levels() {
         let mut kernel = KernelBuilder::new(level)?;

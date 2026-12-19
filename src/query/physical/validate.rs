@@ -187,6 +187,33 @@ impl<'a> RelationSchema<'a> {
     }
 
     fn join(&self, build: &Self, join: &JoinPlan<'_>) -> Result<Self> {
+        let validate = |predicates: &[&crate::query::expr::Expr]| -> Result<()> {
+            for predicate in predicates {
+                ensure!(
+                    predicate.data_type() == crate::DataType::Boolean,
+                    "expected boolean join residual"
+                );
+                let mut valid = true;
+                predicate.visit_columns(&mut |id| {
+                    valid &= match (self.column(id), build.column(id)) {
+                        (Some(c), None) | (None, Some(c)) => !c.info.nullable,
+                        _ => false,
+                    };
+                });
+                ensure!(valid, "unknown or nullable join residual operand");
+            }
+            Ok(())
+        };
+        match &join.residuals {
+            JoinResiduals::Probe(predicates) => validate(predicates)?,
+            JoinResiduals::Filter(passes) => {
+                ensure!(!passes.is_empty(), "missing join residual passes");
+                for predicates in passes {
+                    ensure!(!predicates.is_empty(), "empty join residual pass");
+                    validate(predicates)?;
+                }
+            }
+        }
         build.validate_join_predicates(&join.build_predicates)?;
         self.validate_join_predicates(&join.probe_predicates)?;
         let build_key = build

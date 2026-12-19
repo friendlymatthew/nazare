@@ -64,10 +64,12 @@ pub(super) fn wide_integer(
                 return wide_integer(definition, context, kernel);
             }
             let layout = context.column(*id)?.layout;
-            if context.input.rows.capacity == 0 {
+            let (source, row) = context.source(*id);
+            if source.rows.capacity == 0 {
                 return Ok("vec2u(0u)".into());
             }
-            let (value, width) = kernel.load_fixed(layout, *data_type, kernel.source_row)?;
+            let (value, width) =
+                kernel.load_fixed(layout, *data_type, row.unwrap_or(kernel.source_row))?;
             return Ok(if width == 1 {
                 format!("vec2u({value}, 0u)")
             } else {

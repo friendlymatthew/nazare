@@ -1,6 +1,6 @@
 use crate::query::{
     expr::{BinaryOp, Expr},
-    logical::{ColumnId, LogicalPlan},
+    logical::{JoinKey, LogicalPlan},
 };
 use std::{collections::HashSet, ops::ControlFlow};
 
@@ -22,7 +22,7 @@ pub(super) fn normalize(
     mut left: LogicalPlan,
     mut right: LogicalPlan,
     mut pending: Vec<Expr>,
-    keys: &mut Vec<(ColumnId, ColumnId)>,
+    keys: &mut Vec<JoinKey>,
 ) -> (LogicalPlan, LogicalPlan, Vec<Expr>) {
     let mut rhs = HashSet::new();
     let _ = right.visit_outputs(&mut |field| {
@@ -62,7 +62,12 @@ pub(super) fn normalize(
         } = &predicate
             && let (Expr::Column { id: a, .. }, Expr::Column { id: b, .. }) = (&**a, &**b)
         {
-            keys.push(if rhs.contains(a) { (*b, *a) } else { (*a, *b) });
+            let (left, right) = if rhs.contains(a) { (*b, *a) } else { (*a, *b) };
+            keys.push(JoinKey {
+                left,
+                right,
+                predicate,
+            });
         } else {
             residual.push(predicate);
         }

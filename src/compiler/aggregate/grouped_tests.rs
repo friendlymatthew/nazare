@@ -690,6 +690,7 @@ fn range_join_requires_short_sorted_runs_and_one_group_per_key() -> Result<()> {
         "select label, count(*) from orders join lines on id=fk group by label",
         "select fk, v, count(*) from orders join lines on id=fk group by fk,v",
         "select fk, sum(id) from orders join lines on id=fk group by fk",
+        "select fk, count(*) from orders join lines on id=fk and id > v group by fk",
     ] {
         let plan = compile(&gpu, &catalog, GroupStrategy::Auto, sql)?;
         assert!(!has_index(&plan), "{sql}");

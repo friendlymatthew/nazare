@@ -74,8 +74,16 @@ pub struct JoinPlan<'a> {
     /// Evaluated against original input rows before inserting or probing.
     pub build_predicates: Vec<&'a Expr>,
     pub probe_predicates: Vec<&'a Expr>,
+    pub residuals: JoinResiduals<'a>,
     pub columns: &'a [ColumnId],
     pub lookup: JoinLookup,
+}
+
+/// Conditions evaluated on a matched pair, before output compaction.
+#[derive(Debug)]
+pub enum JoinResiduals<'a> {
+    Probe(Vec<&'a Expr>),
+    Filter(Vec<Vec<&'a Expr>>),
 }
 
 /// Drop one contiguous run of constant bits so addressing stays cheap.

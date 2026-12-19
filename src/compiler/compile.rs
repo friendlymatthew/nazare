@@ -172,6 +172,7 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
             limits,
             context: PipelineContext {
                 input,
+                build: None,
                 definitions: &pipeline.definitions,
             },
             averages: &mut averages,
@@ -220,12 +221,24 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
 
 pub(super) struct PipelineContext<'a> {
     pub(super) input: &'a Relation,
+    /// A matched build row is available only while evaluating join residuals.
+    pub(super) build: Option<(&'a Relation, &'static str)>,
     pub(super) definitions: &'a BTreeMap<ColumnId, &'a Expr>,
 }
 
 impl PipelineContext<'_> {
+    pub(super) fn source(&self, id: ColumnId) -> (&Relation, Option<&'static str>) {
+        if let Some((build, build_row)) = self.build
+            && build.columns.iter().any(|c| c.id == id)
+        {
+            return (build, Some(build_row));
+        }
+        (self.input, None)
+    }
+
     pub(super) fn column(&self, id: ColumnId) -> Result<&MaterializedColumn> {
-        self.input
+        self.source(id)
+            .0
             .column(id)?
             .value
             .stored()
@@ -238,9 +251,11 @@ impl PipelineContext<'_> {
         id: ColumnId,
         row: &str,
     ) -> Result<String> {
-        let column = self.input.column(id)?;
+        let (input, matched_row) = self.source(id);
+        let row = matched_row.unwrap_or(row);
+        let column = input.column(id)?;
         let value = column.value.stored().context("expected stored column")?;
-        if self.input.rows.capacity == 0 && matches!(value.layout, BufferLayout::Constant(None)) {
+        if input.rows.capacity == 0 && matches!(value.layout, BufferLayout::Constant(None)) {
             // Empty grouped results carry only the type during expression validation.
             return Ok("0u".into());
         }

@@ -19,6 +19,7 @@ mod worker;
 const QUERIES: &[(u32, &str, &str)] = &[
     (1, include_str!("queries/tpch/q1.sql"), "lineitem"),
     (3, include_str!("queries/tpch/q3.sql"), "lineitem"),
+    (5, include_str!("queries/tpch/q5.sql"), "lineitem"),
     (6, include_str!("queries/tpch/q6.sql"), "lineitem"),
 ];
 

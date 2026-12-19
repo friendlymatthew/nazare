@@ -45,6 +45,7 @@ pub(in crate::compiler) fn ordered_join(
     kernel.guard_rows(build.rows.count)?;
     let context = PipelineContext {
         input: build,
+        build: None,
         definitions: compiler.context.definitions,
     };
     if !join.build_predicates.is_empty() {

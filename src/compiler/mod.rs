@@ -4,6 +4,8 @@ mod compact;
 mod compile;
 mod expr;
 mod join;
+#[cfg(test)]
+mod join_tests;
 mod kernel;
 mod order;
 mod project;

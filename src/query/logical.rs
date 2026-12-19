@@ -89,6 +89,15 @@ pub struct OrderKey {
     pub descending: bool,
 }
 
+/// An equality is a lookup candidate. Keep its typed expression so a
+/// different key can drive the lookup without losing this condition.
+#[derive(Debug, Clone)]
+pub struct JoinKey {
+    pub left: ColumnId,
+    pub right: ColumnId,
+    pub predicate: Expr,
+}
+
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
     Limit {
@@ -100,7 +109,7 @@ pub enum LogicalPlan {
         right: Box<LogicalPlan>,
         /// Bound conditions, then residual predicates after key extraction.
         predicates: Vec<Expr>,
-        keys: Vec<(ColumnId, ColumnId)>,
+        keys: Vec<JoinKey>,
         columns: Vec<ColumnId>,
     },
     OrderBy {

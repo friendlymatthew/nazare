@@ -1,0 +1,101 @@
+use super::{JoinLookup, JoinResiduals, RelationSchema, scheduler::SchedulingContext};
+use crate::{
+    gpu::GpuLimits,
+    query::{
+        expr::Expr,
+        logical::{ColumnId, JoinKey},
+    },
+};
+use anyhow::{Context, Result, ensure};
+use std::collections::HashSet;
+
+/// Prefer a smaller direct-address table. Ties retain predicate and FROM order.
+pub(super) fn choose_lookup(
+    left: &SchedulingContext<'_>,
+    right: &SchedulingContext<'_>,
+    keys: &[JoinKey],
+) -> Result<(usize, bool, JoinLookup)> {
+    ensure!(!keys.is_empty(), "equijoin requires at least one equality");
+    let mut best: Option<(usize, bool, JoinLookup)> = None;
+    let mut failure = None;
+    for (i, key) in keys.iter().enumerate() {
+        ensure!(
+            left.stored_key(key.left)?.0.ty != crate::DataType::Utf8,
+            "text join equalities are unsupported"
+        );
+        for (context, id, build_left) in [(left, key.left, true), (right, key.right, false)] {
+            let candidate = context.stored_key(id).and_then(|(info, _)| {
+                let lookup = info.join_domain(context.rows)?;
+                ensure!(
+                    lookup.buckets as u64 <= context.limits.max_storage_buffer_bytes / 4,
+                    "join lookup exceeds storage buffer limit"
+                );
+                Ok(lookup)
+            });
+            match candidate {
+                Ok(lookup) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, _, old)| lookup.buckets < old.buckets)
+                    {
+                        best = Some((i, build_left, lookup));
+                    }
+                }
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+    }
+    best.ok_or_else(|| failure.expect("at least one join key"))
+        .context("no feasible join build side")
+}
+
+pub(super) fn schedule_residuals<'a>(
+    probe: &RelationSchema<'_>,
+    key: ColumnId,
+    filters: &[&Expr],
+    residuals: Vec<&'a Expr>,
+    limits: GpuLimits,
+) -> Result<JoinResiduals<'a>> {
+    let mut reads = HashSet::from([key]);
+    for expr in filters.iter().chain(&residuals) {
+        expr.visit_columns(&mut |id| {
+            reads.insert(id);
+        });
+    }
+    // Lookup, matches, bitmap, offsets, parameters and optional live count.
+    let fixed = 5 + usize::from(probe.computed);
+    ensure!(
+        fixed < limits.max_storage_bindings,
+        "insufficient join probe bindings"
+    );
+    if residuals.is_empty() || reads.len() + fixed <= limits.max_storage_bindings {
+        return Ok(JoinResiduals::Probe(residuals));
+    }
+
+    // Separate filters update the match IDs in place. Reserve parameters,
+    // the match buffer and the live count for intermediate probes.
+    let budget = limits.max_storage_bindings - 2 - usize::from(probe.computed);
+    let mut passes = Vec::new();
+    let mut batch = Vec::new();
+    reads.clear();
+    for expr in residuals {
+        let mut columns = HashSet::new();
+        expr.visit_columns(&mut |id| {
+            columns.insert(id);
+        });
+        ensure!(
+            columns.len() <= budget,
+            "join residual exceeds storage binding limit"
+        );
+        if reads.union(&columns).count() > budget {
+            passes.push(std::mem::take(&mut batch));
+            reads.clear();
+        }
+        reads.extend(columns);
+        batch.push(expr);
+    }
+    passes.push(batch);
+    Ok(JoinResiduals::Filter(passes))
+}

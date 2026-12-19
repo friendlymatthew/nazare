@@ -364,34 +364,21 @@ impl<'a> PhysicalPlanner<'a> {
             // Keep filters pending until we know which kernel will consume them.
             return self.plan_rows(node);
         };
-        ensure!(
-            predicates.is_empty(),
-            "expected equijoin without residual conditions"
-        );
-        let &[(a, b)] = keys.as_slice() else {
-            anyhow::bail!("expected one equality per join")
-        };
         let left = self.plan_join_tree(left, pipelines, schemas)?;
         let right = self.plan_join_tree(right, pipelines, schemas)?;
-        let lookup = |rows: &Rows<'_>, key| -> Result<_> {
-            let context = rows.context(self.limits)?;
-            let (info, _) = context.stored_key(key)?;
-            let lookup = info.join_domain(context.rows)?;
-            ensure!(
-                lookup.buckets as u64 <= self.limits.max_storage_buffer_bytes / 4,
-                "join lookup exceeds storage buffer limit"
-            );
-            Ok(lookup)
-        };
-        // Prefer the written order, but either side can supply the lookup.
-        let (build_left, lookup) = match lookup(&left, a) {
-            Ok(domain) => (true, domain),
-            Err(left_error) => (
-                false,
-                lookup(&right, b)
-                    .with_context(|| format!("no feasible join build side (left: {left_error})"))?,
-            ),
-        };
+        let (chosen, build_left, lookup) = super::join::choose_lookup(
+            &left.context(self.limits)?,
+            &right.context(self.limits)?,
+            keys,
+        )?;
+        let key = &keys[chosen];
+        let residuals = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != chosen)
+            .map(|(_, k)| &k.predicate)
+            .chain(predicates)
+            .collect::<Vec<_>>();
         let mut finish = |mut rows: Rows<'a>, key, build| -> Result<_> {
             if let Input::Intermediate { pipeline } = rows.input {
                 return Ok((pipeline, key, Vec::new()));
@@ -413,10 +400,26 @@ impl<'a> PhysicalPlanner<'a> {
             pipelines.push(pipeline);
             Ok((id, key, filters))
         };
-        let l = finish(left, a, build_left)?;
-        let r = finish(right, b, !build_left)?;
+        let l = finish(left, key.left, build_left)?;
+        let r = finish(right, key.right, !build_left)?;
         let ((build, build_key, build_predicates), (probe, probe_key, probe_predicates)) =
             if build_left { (l, r) } else { (r, l) };
+        // Apply the same arithmetic range checks as single-input filters.
+        if !predicates.is_empty() {
+            let mut pair = Rows::intermediate(probe, &schemas[probe.0]);
+            pair.columns
+                .extend(Rows::intermediate(build, &schemas[build.0]).columns);
+            for predicate in predicates {
+                pair.resolve(predicate)?;
+            }
+        }
+        let residuals = super::join::schedule_residuals(
+            &schemas[probe.0],
+            probe_key,
+            &probe_predicates,
+            residuals,
+            self.limits,
+        )?;
         let pipeline = Pipeline {
             input: Input::Intermediate { pipeline: probe },
             definitions: BTreeMap::new(),
@@ -426,6 +429,7 @@ impl<'a> PhysicalPlanner<'a> {
                 probe_key,
                 build_predicates,
                 probe_predicates,
+                residuals,
                 columns,
                 lookup,
             }),
@@ -970,12 +974,24 @@ mod tests {
         join.build = PipelineId(4);
         assert!(plan.validate().is_err());
 
+        // A unique but sparse first equality must not hide a usable second key.
+        let logical = optimize(
+            &catalog,
+            "select a.id from facts a join facts b on a.sparse=b.sparse and a.id=b.fk",
+        )?;
+        let plan = planner.plan(&logical)?;
+        let Output::Join(join) = &plan.pipelines[2].output else {
+            panic!("expected join")
+        };
+        assert_eq!(join.build, PipelineId(0));
+        assert!(matches!(&join.residuals, JoinResiduals::Probe(exprs) if exprs.len() == 1));
+
         for (sql, reason) in [
             (
                 "select id from keys k join facts f on k.id = f.fk",
                 "ambiguous",
             ),
-            ("select * from keys, facts", "expected one equality"),
+            ("select * from keys, facts", "at least one equality"),
             (
                 "select * from facts a join facts b on a.fk = b.fk",
                 "unique",
@@ -986,7 +1002,7 @@ mod tests {
             ),
             (
                 "select * from keys a join keys b on a.id = b.id where a.label = b.label",
-                "one equality",
+                "text join",
             ),
             (
                 "select * from facts a join facts b on a.sparse = b.sparse",

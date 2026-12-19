@@ -1,7 +1,7 @@
 use std::fmt::{self, Display, Formatter};
 
 use super::plan::{
-    Accumulator, AggregatePlan, FinalizeExpr, Input, JoinPlan, Output, PhysicalPlan,
+    Accumulator, AggregatePlan, FinalizeExpr, Input, JoinPlan, JoinResiduals, Output, PhysicalPlan,
     ProjectionSource, ProjectionWrite,
 };
 use super::schedule::{
@@ -143,6 +143,18 @@ fn join(f: &mut Formatter<'_>, name: &str, j: &JoinPlan<'_>) -> fmt::Result {
     }
     for predicate in &j.probe_predicates {
         writeln!(f, "    Probe filter {}", expression(predicate))?;
+    }
+    match &j.residuals {
+        JoinResiduals::Probe(predicates) => {
+            for p in predicates {
+                writeln!(f, "    Match filter {}", expression(p))?;
+            }
+        }
+        JoinResiduals::Filter(passes) => {
+            for (i, predicates) in passes.iter().enumerate() {
+                writeln!(f, "    Match pass {i} {}", filter(predicates))?;
+            }
+        }
     }
     Ok(())
 }

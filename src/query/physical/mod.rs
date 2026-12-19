@@ -1,6 +1,7 @@
 mod aggregate;
 mod expr;
 mod group;
+mod join;
 mod order;
 mod ordered_join;
 mod plan;

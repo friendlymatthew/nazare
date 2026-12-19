@@ -8,7 +8,7 @@ use super::{
 };
 use crate::query::{
     logical::ColumnId,
-    physical::{Grid, JoinLookup, JoinPlan},
+    physical::{Grid, JoinLookup, JoinPlan, JoinResiduals},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -59,6 +59,12 @@ pub(super) fn compile(
     let probe = compiler.context.input;
     let build_context = PipelineContext {
         input: build,
+        build: None,
+        definitions: compiler.context.definitions,
+    };
+    let pair = PipelineContext {
+        input: probe,
+        build: Some((build, "build_row")),
         definitions: compiler.context.definitions,
     };
     let grid = Grid::block(capacity);
@@ -113,6 +119,14 @@ pub(super) fn compile(
     if capacity == 0 {
         expr::validate(&build_context, &plan.build_predicates)?;
         expr::validate(&compiler.context, &plan.probe_predicates)?;
+        match &plan.residuals {
+            JoinResiduals::Probe(predicates) => expr::validate(&pair, predicates)?,
+            JoinResiduals::Filter(passes) => {
+                for predicates in passes {
+                    expr::validate(&pair, predicates)?;
+                }
+            }
+        }
         return Ok(output);
     }
     ensure!(
@@ -141,7 +155,9 @@ pub(super) fn compile(
     let matches = compiler.scratch(capacity as u64 * 4);
     let count = compiler.scratch(4);
     let mut mark = KernelBuilder::new(grid)?;
-    let n = mark.live_count(probe.rows.count)?;
+    let rows = probe.rows.count;
+    mark.guard_rows(rows)?;
+    let n = mark.row_limit().to_owned();
     // Keep rejected lanes participating in the selection barriers.
     let keep = if plan.probe_predicates.is_empty() {
         format!("row < {n}")
@@ -156,28 +172,70 @@ pub(super) fn compile(
     let size = mark.parameter(u32::try_from(plan.lookup.buckets)?);
     mark.emit(format_args!(
         "let bucket = {bucket};
-            if bucket < {size} {{ hit = {lookup}[bucket]; }}
-            if hit != 0u {{ {ids}[row] = hit - 1u; }}
-        }}"
+            if bucket < {size} {{ hit = {lookup}[bucket]; }}"
     ));
-    compiler
-        .dispatches
-        .push(compact::select(mark, "hit != 0u", bitmap, offsets)?);
-    scan::prefix(
-        compiler,
-        Grid {
-            rows: grid.blocks(),
-            ..grid
-        },
-        offsets,
-        count,
-    )?;
+    match &plan.residuals {
+        JoinResiduals::Probe(predicates) => {
+            if !predicates.is_empty() {
+                let keep = expr::condition(&pair, predicates, &mut mark)?;
+                mark.emit(format_args!(
+                    "if hit != 0u {{
+                        let build_row = hit - 1u;
+                        if !({keep}) {{ hit = 0u; }}
+                    }}"
+                ));
+            }
+            mark.emit(format_args!(
+                "            if hit != 0u {{ {ids}[row] = hit - 1u; }}
+        }}"
+            ));
+            compiler
+                .dispatches
+                .push(compact::select(mark, "hit != 0u", bitmap, offsets)?);
+        }
+        JoinResiduals::Filter(passes) => {
+            // Record every lane, including misses. Keep the one-based lookup
+            // encoding until all predicates have had a chance to reject it.
+            mark.emit(format_args!("}} {ids}[row] = hit;"));
+            compiler.dispatches.push(mark.finish()?);
+            for predicates in passes {
+                let mut filter = KernelBuilder::new(grid)?;
+                filter.guard_rows(rows)?;
+                let ids = filter.bind(matches, Access::ReadWrite)?;
+                let keep = expr::condition(&pair, predicates, &mut filter)?;
+                filter.emit(format_args!(
+                    "let hit = {ids}[row];
+                    if hit == 0u {{ continue; }}
+                    let build_row = hit - 1u;
+                    if !({keep}) {{ {ids}[row] = 0u; }}"
+                ));
+                compiler.dispatches.push(filter.finish()?);
+            }
+            let mut select = KernelBuilder::new(grid)?;
+            select.guard_rows(rows)?;
+            let ids = select.bind(matches, Access::ReadWrite)?;
+            select.emit(format_args!(
+                "var hit = 0u;
+                if row < {} {{
+                    hit = {ids}[row];
+                    if hit != 0u {{ {ids}[row] = hit - 1u; }}
+                }}",
+                select.row_limit().to_owned()
+            ));
+            compiler
+                .dispatches
+                .push(compact::select(select, "hit != 0u", bitmap, offsets)?);
+        }
+    }
+    scan::prefix_blocks(compiler, grid, offsets, count, rows)?;
 
-    // Each payload can require a source and a destination binding.
-    let batch = compiler.limits.max_storage_bindings.saturating_sub(4) / 2;
+    // Bitmap, offsets, match IDs, parameters and an optional live count.
+    let fixed = 4 + usize::from(matches!(rows, RowCount::Computed(_)));
+    let batch = compiler.limits.max_storage_bindings.saturating_sub(fixed) / 2;
     ensure!(batch > 0, "insufficient join bindings");
     for chunk in payloads.chunks(batch) {
         let mut gather = KernelBuilder::new(grid)?;
+        gather.guard_rows(rows)?;
         compact::selected(&mut gather, grid.lanes, bitmap, offsets)?;
         let ids = gather.bind(matches, Access::Read)?;
         gather.emit(format_args!("let build_row = {ids}[row];"));

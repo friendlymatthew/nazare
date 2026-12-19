@@ -219,6 +219,10 @@ fn integer_joins_and_limits() -> Result<()> {
              where c.segment <> 'B' order by s.id",
             "2 88 6\n5 77 -9000000000\n6 77 -9000000000",
         ),
+        (
+            "select count(*) from empty_keys e join sales s on e.id=s.id and e.id=s.customer",
+            "0",
+        ),
         ("select id from sales order by id desc limit 0", ""),
         ("select id from sales where id < 6 limit 0", ""),
         (

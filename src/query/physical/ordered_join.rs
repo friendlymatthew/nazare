@@ -30,7 +30,8 @@ impl Candidate<'_, '_> {
         };
         // The grouping tuple identifies a unique build row, and no other
         // probe attribute can split that row into multiple groups.
-        if build.capacity == 0
+        if !matches!(&join.residuals, super::JoinResiduals::Probe(filters) if filters.is_empty())
+            || build.capacity == 0
             || probe.capacity == 0
             || probe.computed
             || probe.indexed

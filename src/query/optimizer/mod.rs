@@ -168,13 +168,14 @@ fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: boo
             mut columns,
         } => {
             let (left, right, predicates) = join::normalize(*left, *right, predicates, &mut keys);
+            // Match-only inputs are needed by the children, not the join output.
+            columns.retain(|&id| required.contains(id));
             for predicate in &predicates {
                 predicate.visit_columns(&mut |id| required.insert(id));
             }
-            columns.retain(|&id| required.contains(id));
-            for &(a, b) in &keys {
-                required.insert(a);
-                required.insert(b);
+            for key in &keys {
+                required.insert(key.left);
+                required.insert(key.right);
             }
             InnerJoin {
                 left: Box::new(prune_columns(left, required, false)),
