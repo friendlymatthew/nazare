@@ -5,7 +5,7 @@ use super::{
     plan::{AccumulatorSet, FinalizeExpr, GroupStrategy, PhysicalAggregateOutput},
     schedule::{
         AggregateInput, DenseKey, Grid, GroupExecution, GroupMethod, GroupOutput, GroupSchedule,
-        RadixDigit, SortSchedule,
+        LocalGroups, RadixDigit, SortSchedule,
     },
     scheduler::{BLOCK, SchedulingContext},
 };
@@ -130,11 +130,20 @@ impl<'a> GroupPlanner<'a> {
             return Ok(GroupExecution::Empty);
         }
 
-        let plan = match strategy {
+        let mut plan = match strategy {
             GroupStrategy::Auto => self.choose()?,
             explicit => self.candidate(explicit)?,
         };
 
+        // Keep explicitly selected strategies as direct execution controls.
+        if strategy == GroupStrategy::Auto && matches!(plan.method, GroupMethod::Dense(_)) {
+            plan.local = LocalGroups::choose(
+                plan.aggregate,
+                plan.buckets(),
+                self.state_words,
+                self.context.limits.max_workgroup_storage_bytes,
+            );
+        }
         Ok(GroupExecution::Buckets(plan))
     }
 
@@ -183,6 +192,7 @@ impl<'a> GroupPlanner<'a> {
         let dynamic_hash = self.plan_bindings(&method, name)?;
 
         Ok(GroupSchedule {
+            local: None,
             dynamic_hash,
             method,
             aggregate,
@@ -234,6 +244,28 @@ impl<'a> GroupPlanner<'a> {
         Ok(matches!(method, GroupMethod::Hash)
             && self.context.computed
             && bindings.max(compact) < limits.max_storage_bindings)
+    }
+}
+
+impl LocalGroups {
+    fn choose(grid: Grid, buckets: usize, words: usize, shared_bytes: usize) -> Option<Self> {
+        // Amortize initialization and the final merge over at least 16
+        // grid-stride iterations, with enough workgroups for parallelism.
+        let workgroups = (grid.blocks() / 16).min(2048);
+        if workgroups < 64 || buckets > 64 {
+            return None;
+        }
+        // Bound both shared memory and merge work (one lane per partial
+        // bucket). Powers of two keep lane selection cheap.
+        let table_bytes = buckets.checked_mul(words)?.checked_mul(4)?;
+        let capacity = shared_bytes.min(16 * 1024).checked_div(table_bytes)?;
+        let stripes = [32, 16, 8, 4, 2, 1]
+            .into_iter()
+            .find(|&n| n <= capacity && n * buckets <= grid.lanes)?;
+        Some(Self {
+            stripes,
+            workgroups: workgroups as u32,
+        })
     }
 }
 
@@ -354,5 +386,24 @@ pub(super) fn schedule_method(
             Ok((GroupMethod::Sort(SortSchedule { digits }), max_groups))
         }
         GroupStrategy::Auto => anyhow::bail!("expected a concrete grouping strategy"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_groups_bound_the_merge_and_shared_storage() {
+        let grid = Grid::block(100_000_000);
+        let plan = LocalGroups::choose(grid, 6, 11, 16384).unwrap();
+        assert_eq!(plan.stripes, 32);
+        assert_eq!(plan.workgroups, 2048);
+        assert_eq!(LocalGroups::choose(grid, 6, 11, 528).unwrap().stripes, 2);
+        assert!(LocalGroups::choose(grid, 6, 11, 263).is_none());
+        assert!(LocalGroups::choose(grid, 65, 1, 16384).is_none());
+        assert!(LocalGroups::choose(Grid::block(1024), 2, 3, 16384).is_none());
+        let plan = LocalGroups::choose(grid, 17, 3, 16384).unwrap();
+        assert!(plan.stripes * 17 <= grid.lanes);
     }
 }

@@ -471,6 +471,17 @@ impl AggregatePlan<'_> {
                     }
                     GroupExecution::Buckets(plan) => {
                         plan.aggregate.validate(row_count)?;
+                        if let Some(local) = plan.local {
+                            ensure!(
+                                matches!(plan.method, GroupMethod::Dense(_))
+                                    && local.stripes.is_power_of_two()
+                                    && local.stripes <= plan.aggregate.lanes
+                                    && plan.buckets() <= plan.aggregate.lanes / local.stripes
+                                    && (1..=plan.aggregate.workgroups())
+                                        .contains(&local.workgroups),
+                                "invalid workgroup-local aggregation"
+                            );
+                        }
                         ensure!(
                             !plan.dynamic_hash || matches!(plan.method, GroupMethod::Hash),
                             "dynamic sizing requires hash grouping"

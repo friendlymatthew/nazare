@@ -264,6 +264,11 @@ fn main(@builtin(local_invocation_index) lane: u32,
     }
 
     pub fn finish(self) -> Result<Dispatch> {
+        self.finish_with_epilogue("")
+    }
+
+    /// Every lane reaches the epilogue, including lanes with no live rows.
+    pub fn finish_with_epilogue(self, epilogue: &str) -> Result<Dispatch> {
         let rows = self.row_limit();
         let lanes = self.grid.lanes;
         let entry = format!(
@@ -280,7 +285,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) grou
             break if row < stride;
         }}
     }}
-}}",
+{epilogue}}}",
             self.body
         );
 

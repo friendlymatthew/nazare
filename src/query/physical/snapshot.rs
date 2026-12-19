@@ -229,11 +229,23 @@ fn aggregate(f: &mut Formatter<'_>, plan: &AggregatePlan<'_>) -> fmt::Result {
                     groups.buckets(),
                     groups.output_capacity()
                 )?;
-                stage(
-                    f,
-                    groups.aggregate,
-                    format_args!("{}AggregateRows", filter(&input.predicates)),
-                )?;
+                if let Some(local) = groups.local {
+                    writeln!(
+                        f,
+                        "    {}AggregateRows rows={} lanes={} groups={} stripes={}",
+                        filter(&input.predicates),
+                        groups.aggregate.rows,
+                        groups.aggregate.lanes,
+                        local.workgroups,
+                        local.stripes
+                    )?;
+                } else {
+                    stage(
+                        f,
+                        groups.aggregate,
+                        format_args!("{}AggregateRows", filter(&input.predicates)),
+                    )?;
+                }
                 stage(
                     f,
                     groups.compact,

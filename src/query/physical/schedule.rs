@@ -147,8 +147,16 @@ pub struct SortSchedule {
     pub digits: Vec<RadixDigit>,
 }
 
+/// One dense table per stripe, shared by the lanes of a workgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalGroups {
+    pub stripes: usize,
+    pub workgroups: u32,
+}
+
 #[derive(Debug)]
 pub struct GroupSchedule {
+    pub local: Option<LocalGroups>,
     /// Restrict clearing, probing and compaction to a GPU-sized prefix.
     pub dynamic_hash: bool,
     pub max_groups: usize,

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use std::fmt::Write;
 
 use super::{AccumulatorLayout, Reduction, emit_expressions, sort};
 use crate::compiler::{
@@ -129,7 +130,21 @@ impl BucketTable<'_> {
         emit_expressions(compiler, &mut kernel, input)?;
 
         let stride = self.stride;
-        let table = kernel.bind(self.buffer, Access::Atomic)?;
+        let global = kernel.bind(self.buffer, Access::Atomic)?;
+        let table = if let Some(local) = self.schedule.local {
+            let words = self.schedule.buckets() * stride * local.stripes;
+            ensure!(
+                words * 4 <= compiler.limits.max_workgroup_storage_bytes,
+                "local group tables exceed workgroup memory"
+            );
+            // WGSL initializes workgroup variables to zero before invocation.
+            kernel.include(&format!(
+                "var<workgroup> partial: array<atomic<u32>, {words}>;"
+            ));
+            "partial"
+        } else {
+            &global
+        };
 
         match &self.schedule.method {
             GroupMethod::Dense(dimensions) => {
@@ -148,9 +163,16 @@ impl BucketTable<'_> {
                     }
                 }
 
+                if let Some(local) = self.schedule.local {
+                    kernel.emit(format_args!(
+                        "slot += (gid.x % {}u) * {}u;",
+                        local.stripes,
+                        self.schedule.buckets()
+                    ));
+                }
                 kernel.emit(format_args!("let start = slot * {stride}u;"));
             }
-            GroupMethod::Hash => self.probe(compiler, &mut kernel, &table)?,
+            GroupMethod::Hash => self.probe(compiler, &mut kernel, table)?,
             GroupMethod::Sort(_) => {
                 let source = kernel.source_row;
 
@@ -164,12 +186,56 @@ impl BucketTable<'_> {
         kernel.emit(format_args!("atomicAdd(&{table}[start], 1u);"));
 
         for reduction in &self.layout.reductions {
-            reduction.update_bucket(compiler, &mut kernel, &table)?;
+            reduction.update_bucket(compiler, &mut kernel, table)?;
         }
 
-        compiler.dispatches.push(kernel.finish()?);
-
+        let dispatch = if let Some(local) = self.schedule.local {
+            let epilogue = self.merge_partials(&global, local.stripes)?;
+            let mut dispatch = kernel.finish_with_epilogue(&epilogue)?;
+            dispatch.workgroups = local.workgroups;
+            dispatch
+        } else {
+            kernel.finish()?
+        };
+        compiler.dispatches.push(dispatch);
         Ok(())
+    }
+
+    fn merge_partials(&self, table: &str, stripes: usize) -> Result<String> {
+        let buckets = self.schedule.buckets();
+        let stride = self.stride;
+        let lanes = self.schedule.aggregate.lanes;
+        let records = buckets * stripes;
+        // The barrier must be outside the grid-stride loop: filters and
+        // partial blocks can give lanes different iteration counts.
+        let mut code = format!(
+            "workgroupBarrier();
+            let lane = gid.x % {lanes}u;
+            if lane < {records}u {{
+                let src = lane * {stride}u;
+                let dst = (lane % {buckets}u) * {stride}u;
+                let count = atomicLoad(&partial[src]);
+                if count != 0u {{
+                    atomicAdd(&{table}[dst], count);"
+        );
+        for r in &self.layout.reductions {
+            let i = r.offset;
+            let lo = format!("atomicLoad(&partial[src + {i}u])");
+            if r.op.is_sum() {
+                let hi = i + 1;
+                writeln!(code, "let lo{i} = {lo};
+                    let old{i} = atomicAdd(&{table}[dst + {i}u], lo{i});
+                    let carry{i} = u32(old{i} + lo{i} < old{i});
+                    atomicAdd(&{table}[dst + {hi}u], atomicLoad(&partial[src + {hi}u]) + carry{i});")?;
+            } else if r.op.is_count() {
+                writeln!(code, "atomicAdd(&{table}[dst + {i}u], {lo});")?;
+            } else {
+                // Partial extrema already have the unsigned order mask applied.
+                writeln!(code, "atomicMax(&{table}[dst + {i}u], {lo});")?;
+            }
+        }
+        code.push_str("}}\n");
+        Ok(code)
     }
 
     // publish a single immutable row reference, so competing lanes never wait for a key copy
@@ -452,6 +518,43 @@ mod tests {
             .plan(&logical)?;
 
         compiler::compile(&physical, gpu.limits())
+    }
+
+    #[test]
+    fn local_group_shader_handles_mixed_states() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let catalog = items(&gpu, 44_001)?;
+        let plan = compile(&gpu, &catalog, GroupStrategy::Auto, QUERY)?;
+        snapshot::render(&plan);
+        assert!(plan.dispatches[0].source.contains("workgroupBarrier()"));
+        assert_eq!(plan.dispatches[0].workgroups, 64);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn local_groups_match_direct_groups_across_repeated_executions() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        // Non-multiple of the lane count, composite keys with gaps, and
+        // positive and negative values that require low-word carries.
+        let catalog = items(&gpu, 44_001)?;
+        for sql in [
+            format!("{QUERY} order by k, label"),
+            "select k, sum(v * -65.53), avg(v * -65.53) from items group by k order by k".into(),
+            "select k, count(*) from items group by k order by k".into(),
+            "select label, sum(v) from items where k = 9 group by label".into(),
+        ] {
+            let direct = compile(&gpu, &catalog, GroupStrategy::Dense, &sql)?;
+            let local = compile(&gpu, &catalog, GroupStrategy::Auto, &sql)?;
+            assert!(!direct.dispatches[0].source.contains("workgroupBarrier()"));
+            assert!(local.dispatches[0].source.contains("workgroupBarrier()"));
+            let expected = PreparedQuery::new(&gpu, direct)?.execute()?.rows;
+            let mut query = PreparedQuery::new(&gpu, local)?;
+            for _ in 0..3 {
+                assert_eq!(query.execute()?.rows, expected, "{sql}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
