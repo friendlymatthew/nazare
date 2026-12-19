@@ -63,6 +63,31 @@ pub(super) fn bind_arithmetic(left: Expr, op: BinaryOp, right: Expr) -> Result<E
 
     let left = at_scale(left, kind, left_scale)?;
 
+    // Both constants now have the same representation the GPU would use.
+    // Keep the result literal so an enclosing comparison can still rescale it.
+    if let (
+        Expr::Literal(ScalarValue::I32 { units: x, .. }),
+        Expr::Literal(ScalarValue::I32 { units: y, .. }),
+    ) = (&left, &right)
+    {
+        let units = match op {
+            BinaryOp::Add => x.checked_add(*y),
+            BinaryOp::Subtract => x.checked_sub(*y),
+            BinaryOp::Multiply => x.checked_mul(*y),
+            BinaryOp::Divide => x.checked_div(*y),
+            BinaryOp::Modulo => x.checked_rem(*y),
+            _ => unreachable!("expected arithmetic operator"),
+        };
+        // Leave overflow to the planner. A scaled product can be widened
+        // inside an aggregate, while unscaled integers can wrap.
+        if let Some(units) = units {
+            return Ok(Expr::Literal(ScalarValue::I32 {
+                units,
+                scale: result_scale,
+            }));
+        }
+    }
+
     Ok(Expr::binary(
         left,
         op,
@@ -98,6 +123,7 @@ fn at_scale(mut expr: Expr, kind: IntegerType, scale: u8) -> Result<Expr> {
 // match the other operand's type without rounding the literal or rescaling the column
 pub(super) fn coerce_integer_literal(expr: &mut Expr, target: DataType) -> Result<()> {
     let (mut units, literal_scale) = match expr {
+        Expr::Literal(ScalarValue::I32 { units, scale }) => (i128::from(*units), *scale),
         Expr::Literal(ScalarValue::U64 { units, scale }) => (i128::from(*units), *scale),
         Expr::Literal(ScalarValue::I64 { units, scale }) => (i128::from(*units), *scale),
         _ => return Ok(()),
@@ -214,6 +240,39 @@ mod tests {
             assert!(bind(sql).is_err(), "{sql}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn constant_arithmetic_preserves_scale_and_comparison_coercion() -> Result<()> {
+        let catalog = numeric_catalog()?;
+        let bind = |sql: &str| bind_order_expr(&catalog, sql);
+
+        for (expr, expected) in [
+            ("price <= 1 + 10", "price <= 11"),
+            ("(1.2 - 0.05) * 2 = discount", "2.30 = discount"),
+            ("price in (-1, 10 + 10)", "price = -1 or price = 20"),
+            ("quantity = -(9 % 4)", "quantity = -1"),
+            ("price = 1.25 / 2", "price = 0.62"),
+        ] {
+            assert_eq!(bind(expr)?, bind(expected)?, "{expr}");
+        }
+        for sql in [
+            "price in (1, 0.001)",
+            "quantity / (1 - 1)",
+            "1 % 0",
+            "discount = 1 - 2",
+        ] {
+            assert!(bind(sql).is_err(), "{sql}");
+        }
+        // The planner may widen the final product of a SUM.
+        assert!(matches!(
+            bind("21474836.47 * 2")?,
+            Expr::Binary {
+                op: BinaryOp::Multiply,
+                ..
+            }
+        ));
         Ok(())
     }
 

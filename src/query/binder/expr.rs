@@ -100,14 +100,14 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             op: ast::UnaryOperator::Minus,
             expr,
         } => {
-            let Expr::Literal(ScalarValue::U64 { units, scale }) = bind_expr(expr, input)? else {
-                bail!("unary minus requires a numeric literal")
+            let (units, scale) = match bind_expr(expr, input)? {
+                Expr::Literal(ScalarValue::U64 { units, scale }) => (i128::from(units), scale),
+                Expr::Literal(ScalarValue::I32 { units, scale }) => (i128::from(units), scale),
+                _ => bail!("unary minus requires a numeric literal"),
             };
 
             Ok(Expr::Literal(ScalarValue::I64 {
-                units: (-i128::from(units))
-                    .try_into()
-                    .context("literal overflow")?,
+                units: (-units).try_into().context("literal overflow")?,
                 scale,
             }))
         }
@@ -130,6 +130,16 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
         ast::Expr::BinaryOp { left, op, right } => {
             bind_binary(op, bind_expr(left, input)?, bind_expr(right, input)?)
         }
+        ast::Expr::In {
+            expr,
+            global: false,
+            target: ast::InTarget::List(list),
+            negated,
+        } => {
+            let value = bind_expr(expr, input)?;
+            bind_list(&value, list, *negated, input)
+        }
+        ast::Expr::In { .. } => bail!("IN requires a literal list"),
         ast::Expr::Between {
             expr,
             negated,
@@ -152,6 +162,26 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
         }
         _ => bail!("unsupported expression: {expr}"),
     }
+}
+
+fn bind_list(value: &Expr, list: &[ast::Expr], negated: bool, input: &LogicalPlan) -> Result<Expr> {
+    use ast::BinaryOperator as Sql;
+
+    let (comparison, combine) = if negated {
+        (Sql::NotEq, BinaryOp::And)
+    } else {
+        (Sql::Eq, BinaryOp::Or)
+    };
+    let mut terms = Vec::with_capacity(list.len());
+    for item in list {
+        let literal = bind_expr(item, input)?;
+        ensure!(
+            matches!(&literal, Expr::Literal(v) if !v.is_null()),
+            "IN requires non-null literals"
+        );
+        terms.push(bind_binary(&comparison, value.clone(), literal)?);
+    }
+    Expr::combine(combine, terms).context("IN requires a nonempty list")
 }
 
 fn bind_date(text: &str) -> Result<Expr> {
@@ -278,6 +308,31 @@ mod tests {
             assert!(bind_order_expr(&catalog, expr).is_err(), "{expr}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn literal_lists_reuse_comparison_rules() -> Result<()> {
+        let catalog = date_catalog()?;
+        let bind = |sql: &str| bind_order_expr(&catalog, sql);
+
+        assert_eq!(
+            bind("label in ('a', 'b')")?,
+            bind("label = 'a' or label = 'b'")?
+        );
+        assert_eq!(
+            bind("label not in ('a', 'b')")?,
+            bind("label <> 'a' and label <> 'b'")?
+        );
+        assert_eq!(bind("label in ('a')")?, bind("label = 'a'")?);
+        for sql in [
+            "label in ('a', 1)",
+            "label not in ('a', null)",
+            "label in (label)",
+            "label in (select label from orders)",
+        ] {
+            assert!(bind(sql).is_err(), "{sql}");
+        }
         Ok(())
     }
 

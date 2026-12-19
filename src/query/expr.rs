@@ -66,6 +66,21 @@ impl Expr {
         }
     }
 
+    /// Keep generated predicates shallow even for long literal lists.
+    pub(super) fn combine(op: BinaryOp, terms: Vec<Self>) -> Option<Self> {
+        debug_assert!(matches!(op, BinaryOp::And | BinaryOp::Or));
+        fn build(op: BinaryOp, terms: &mut impl Iterator<Item = Expr>, n: usize) -> Option<Expr> {
+            if n <= 1 {
+                return terms.next();
+            }
+            let left = build(op, terms, n / 2)?;
+            let right = build(op, terms, n - n / 2)?;
+            Some(Expr::binary(left, op, right, DataType::Boolean))
+        }
+        let n = terms.len();
+        build(op, &mut terms.into_iter(), n)
+    }
+
     pub fn data_type(&self) -> DataType {
         match self {
             Self::Column { data_type, .. } => *data_type,
