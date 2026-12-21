@@ -13,7 +13,8 @@ pub enum StorageKind {
     Text,
     /// All such fields in this relation share one record buffer.
     Shared,
-    Deferred,
+    DeferredAverage,
+    DeferredSumRatio,
 }
 
 #[derive(Clone, Debug)]
@@ -148,9 +149,13 @@ fn aggregate_schema<'a>(
                 info.total = state.is_count() || state.is_sum();
                 StorageKind::Shared
             }
-            FinalizeExpr::Average { .. } | FinalizeExpr::SumRatio { .. } => {
+            FinalizeExpr::Average { .. } => {
                 info.nullable = nullable;
-                StorageKind::Deferred
+                StorageKind::DeferredAverage
+            }
+            FinalizeExpr::SumRatio { .. } => {
+                info.nullable = nullable;
+                StorageKind::DeferredSumRatio
             }
         };
         columns.push(ColumnSpec {
