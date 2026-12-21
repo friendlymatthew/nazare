@@ -30,16 +30,11 @@ pub(in crate::compiler) fn ordered_join(
     let probe = compiler.context.input;
     let capacity = group.capacity;
     let layout = AccumulatorLayout::new(plan);
-    let (mut kernel, range::Run { end, current, key }) =
-        range::lookup(compiler, build, join, group.index, group.reduce)?;
+    let (mut kernel, run) = range::lookup(compiler, build, join, group.index, group.reduce)?;
     let context = PipelineContext::new(build, compiler.context.definitions);
     let width = layout.width;
-    kernel.emit(format_args!(
-        "        var acc: array<u32, {width}>;
-        for (var fact = entry - 1u; fact < {end}; fact++) {{
-            if {current} != {key} {{ break; }}"
-    ));
-    kernel.source_row = "fact";
+    kernel.emit(format_args!("var acc: array<u32, {width}>;"));
+    run.begin(&mut kernel);
     for predicates in [&join.probe_predicates, &input.predicates] {
         if !predicates.is_empty() {
             let keep = expr::condition(&compiler.context, predicates, &mut kernel)?;

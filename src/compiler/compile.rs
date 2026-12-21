@@ -12,7 +12,10 @@ use crate::{
     query::{
         expr::Expr,
         logical::ColumnId,
-        physical::{Grid, Input, Output, PhysicalColumn, PhysicalPlan, Pipeline, PipelineId},
+        physical::{
+            Grid, Input, JoinPlan, Output, PhysicalColumn, PhysicalPlan, Pipeline, PipelineId,
+            RelationSchema,
+        },
     },
     storage::{Column, ColumnBuffers, ColumnStorage, Dictionary, FieldRef},
 };
@@ -133,6 +136,65 @@ impl BufferLayout {
     }
 }
 
+struct PipelineInput<'a> {
+    input: &'a Input<'a>,
+    expansion: Option<&'a JoinPlan<'a>>,
+}
+
+fn pipeline_inputs<'a>(
+    plan: &'a PhysicalPlan<'_>,
+    schemas: &[RelationSchema<'_>],
+    limits: GpuLimits,
+) -> Vec<Option<PipelineInput<'a>>> {
+    // Count only reachable edges. A shared producer must stay materialized.
+    let mut uses = vec![0usize; plan.pipelines.len()];
+    uses[plan.root.0] = 1;
+    for (i, pipeline) in plan.pipelines.iter().enumerate().rev() {
+        if uses[i] != 0
+            && let Input::Intermediate { pipeline: source } = pipeline.input
+        {
+            uses[source.0] += 1;
+            if let Output::Join(join)
+            | Output::DirectJoinAggregate { join, .. }
+            | Output::OrderedJoinAggregate { join, .. } = &pipeline.output
+            {
+                uses[join.build.0] += 1;
+            }
+        }
+    }
+    let mut inputs = Vec::with_capacity(plan.pipelines.len());
+    for (i, pipeline) in plan.pipelines.iter().enumerate() {
+        if uses[i] == 0 {
+            inputs.push(None);
+            continue;
+        }
+        let next = if let Output::DirectJoinAggregate { join, aggregate } = &pipeline.output
+            && let Input::Intermediate { pipeline: source } = pipeline.input
+            && uses[source.0] == 1
+            && let Pipeline {
+                input,
+                output: Output::Join(range),
+                ..
+            } = &plan.pipelines[source.0]
+            && range.can_stream_into(join, aggregate, schemas[range.build.0].computed, limits)
+        {
+            // Read both original inputs directly in the consuming dispatch.
+            inputs[source.0] = None;
+            PipelineInput {
+                input,
+                expansion: Some(range),
+            }
+        } else {
+            PipelineInput {
+                input: &pipeline.input,
+                expansion: None,
+            }
+        };
+        inputs.push(Some(next));
+    }
+    inputs
+}
+
 pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPlan> {
     let schemas = plan.schemas()?;
     let mut resources = Vec::new();
@@ -140,36 +202,22 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
     let mut scans = ScanBuffers::default();
     let mut averages = HashMap::new();
     let mut relations: Vec<Option<Relation>> = vec![None; plan.pipelines.len()];
-    // Validate the whole graph, but only dispatch producers needed by the root.
-    let mut needed = vec![false; plan.pipelines.len()];
-    needed[plan.root.0] = true;
-    for (i, pipeline) in plan.pipelines.iter().enumerate().rev() {
-        if needed[i]
-            && let Input::Intermediate { pipeline: source } = pipeline.input
-        {
-            needed[source.0] = true;
-            if let Output::Join(join)
-            | Output::DirectJoinAggregate { join, .. }
-            | Output::OrderedJoinAggregate { join, .. } = &pipeline.output
-            {
-                needed[join.build.0] = true;
-            }
-        }
-    }
+    let sources = pipeline_inputs(plan, &schemas, limits);
     for (i, (pipeline, schema)) in plan.pipelines.iter().zip(schemas).enumerate() {
-        if !needed[i] {
-            continue;
-        }
+        let Some(source) = &sources[i] else { continue };
         let relation = |id: PipelineId| relations[id.0].as_ref().context("missing input relation");
         let scan;
-        let input = match &pipeline.input {
+        let input = match source.input {
             Input::Scan { columns, row_count } => {
                 scan = scans.relation(columns, *row_count, &mut resources)?;
                 &scan
             }
             Input::Intermediate { pipeline } => relation(*pipeline)?,
         };
-        let context = PipelineContext::new(input, &pipeline.definitions);
+        let mut context = PipelineContext::new(input, &pipeline.definitions);
+        if let Some(range) = source.expansion {
+            context.expansion = Some((relation(range.build)?, range));
+        }
         let mut compiler = Compiler {
             limits,
             context,
@@ -217,6 +265,9 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
 
 pub(super) struct PipelineContext<'a> {
     pub(super) input: &'a Relation,
+    /// During streamed expansion, row addresses the outer build and fact
+    /// addresses the immutable input. The next lookup has its own build_row.
+    pub(super) expansion: Option<(&'a Relation, &'a JoinPlan<'a>)>,
     /// A matched build row is available for residuals and fused aggregates.
     pub(super) build: Option<&'a Relation>,
     pub(super) definitions: &'a BTreeMap<ColumnId, &'a Expr>,
@@ -228,6 +279,7 @@ impl<'a> PipelineContext<'a> {
             input,
             definitions,
             build: None,
+            expansion: None,
         }
     }
 
@@ -236,6 +288,11 @@ impl<'a> PipelineContext<'a> {
             && build.columns.iter().any(|c| c.id == id)
         {
             return (build, Some("build_row"));
+        }
+        if let Some((outer, _)) = self.expansion
+            && outer.columns.iter().any(|c| c.id == id)
+        {
+            return (outer, Some("row"));
         }
         (self.input, None)
     }

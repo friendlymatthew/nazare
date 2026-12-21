@@ -693,6 +693,57 @@ mod tests {
         Ok(catalog)
     }
 
+    fn chained_groups(gpu: &GpuContext, bindings: usize, empty: bool) -> Result<CompiledPlan> {
+        let keys = (1..=36)
+            .filter(|&i| i != 34)
+            .flat_map(|i| [i, i])
+            .collect::<Vec<_>>();
+        let catalog = runs(gpu, &keys)?;
+        let sql = format!(
+            "select f.v, count(*), sum(d.weight), sum(e.id), sum(e.weight)
+            from dim d join facts f on d.id=f.fk
+            join dim e on f.v=e.id and d.weight <= e.weight
+            where d.id >= {} group by f.v",
+            if empty { 37 } else { 33 }
+        );
+        let mut limits = gpu.limits();
+        limits.max_storage_bindings = bindings;
+        let compiled = aggregate_plan(&catalog, &sql, limits, true)?;
+        assert!(
+            compiled
+                .resources
+                .iter()
+                .any(|r| matches!(r, compiler::Resource::Index { .. }))
+        );
+        Ok(compiled)
+    }
+
+    #[test]
+    fn streamed_expansion_respects_the_combined_binding_budget() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let separate = chained_groups(&gpu, 9, false)?;
+        let streamed = chained_groups(&gpu, 10, false)?;
+        assert_eq!(streamed.dispatches.len() + 1, separate.dispatches.len());
+        assert!(streamed.resources.len() < separate.resources.len());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn streamed_expansion_handles_missing_runs_and_empty_groups() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        for empty in [false, true] {
+            let separate = chained_groups(&gpu, 9, empty)?;
+            let expected = PreparedQuery::new(&gpu, separate)?.execute()?.rows;
+            assert_eq!(expected.is_empty(), empty);
+            let mut query = PreparedQuery::new(&gpu, chained_groups(&gpu, 16, empty)?)?;
+            for _ in 0..3 {
+                assert_eq!(query.execute()?.rows, expected);
+            }
+        }
+        Ok(())
+    }
+
     const SUM: &str = "select sum(v + weight) from dim join facts on id=fk where id>=33";
 
     fn join_plan(

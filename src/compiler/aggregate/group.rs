@@ -7,11 +7,12 @@ use crate::compiler::{
     compile::Compiler,
     expr,
     kernel::{Access, KernelBuilder},
+    range,
 };
 use crate::query::{
     logical::ColumnId,
     physical::{
-        Accumulator, AggregateInput, GroupExecution, GroupMethod, GroupOutput, GroupSchedule,
+        Accumulator, AggregateInput, Grid, GroupExecution, GroupMethod, GroupOutput, GroupSchedule,
     },
 };
 
@@ -112,8 +113,20 @@ struct BucketTable<'a> {
 
 impl BucketTable<'_> {
     fn accumulate(&self, compiler: &mut Compiler<'_>, input: &AggregateInput<'_>) -> Result<()> {
-        let mut kernel = KernelBuilder::new(self.schedule.aggregate)?;
-        kernel.guard_rows(compiler.context.input.rows.count)?;
+        let mut kernel = if let Some((build, join)) = compiler.context.expansion {
+            let index = Grid::block(compiler.context.input.rows.capacity);
+            let grid = Grid {
+                rows: build.rows.capacity,
+                lanes: self.schedule.aggregate.lanes,
+            };
+            let (mut kernel, run) = range::lookup(compiler, build, join, index, grid)?;
+            run.begin(&mut kernel);
+            kernel
+        } else {
+            let mut kernel = KernelBuilder::new(self.schedule.aggregate)?;
+            kernel.guard_rows(compiler.context.input.rows.count)?;
+            kernel
+        };
 
         if let GroupMethod::Sort(plan) = &self.schedule.method {
             let sorted = sort::compile(compiler, self.keys, plan, self.schedule.aggregate)?;
@@ -194,6 +207,9 @@ impl BucketTable<'_> {
             reduction.update_bucket(compiler, &mut kernel, table)?;
         }
 
+        if compiler.context.expansion.is_some() {
+            kernel.emit("}");
+        }
         let dispatch = if let Some(local) = self.schedule.local {
             let epilogue = self.merge_partials(&global, local.stripes)?;
             let mut dispatch = kernel.finish_with_epilogue(&epilogue)?;

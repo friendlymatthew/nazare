@@ -18,6 +18,18 @@ pub(super) struct Run {
     pub key: String,
 }
 
+impl Run {
+    /// Continue advances the fact row. Workgroup barriers belong outside this loop.
+    pub fn begin(self, kernel: &mut KernelBuilder) {
+        let Self { end, current, key } = self;
+        kernel.emit(format_args!(
+            "for (var fact = entry - 1u; fact < {end}; fact++) {{
+                if {current} != {key} {{ break; }}"
+        ));
+        kernel.source_row = "fact";
+    }
+}
+
 /// Skip empty slots and expose the one-based entry to the probe loop.
 pub(super) fn lookup(
     compiler: &mut Compiler<'_>,

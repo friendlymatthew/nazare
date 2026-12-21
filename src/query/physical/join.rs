@@ -67,6 +67,34 @@ impl JoinPlan<'_> {
         }
         Some(reads)
     }
+
+    /// When the ordered join feeds only a dense join-aggregate, its run can
+    /// be visited directly inside the bucket update. Scalar reductions use
+    /// block barriers and require a different per-lane accumulation schedule.
+    pub(crate) fn can_stream_into(
+        &self,
+        join: &JoinPlan<'_>,
+        aggregate: &AggregatePlan<'_>,
+        computed_build: bool,
+        limits: GpuLimits,
+    ) -> bool {
+        if self.strategy != JoinStrategy::Ordered
+            || !matches!(aggregate.schedule, AggregateSchedule::Grouped { .. })
+        {
+            return false;
+        }
+        let Some(mut reads) = join.aggregate_reads(aggregate) else {
+            return false;
+        };
+        reads.extend([self.probe_key, self.build_key]);
+        for predicate in &self.build_predicates {
+            predicate.visit_columns(&mut |id| {
+                reads.insert(id);
+            });
+        }
+        // Directory, direct lookup table, group table, parameters and live build count.
+        reads.len() + 4 + usize::from(computed_build) <= limits.max_storage_bindings
+    }
 }
 
 /// Prefer a smaller direct-address table. Ties retain predicate and FROM order.
