@@ -57,19 +57,19 @@ pub struct OrderPass {
     pub keys: Vec<OrderColumn>,
 }
 
-/// Each block retains a power-of-two prefix of candidates. Later levels
-/// compare the same original row IDs, preserving stable ties.
-#[derive(Debug)]
-pub struct TopKSchedule {
-    pub grid: Grid,
-    pub pass: OrderPass,
-    pub limit: u32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopKStrategy {
+    /// Retain power-of-two lists that can be reduced in shared memory.
+    Block { width: usize },
+    /// Merge sorted runs in parallel, retaining at most K IDs per run.
+    Merge,
 }
 
-impl TopKSchedule {
-    pub fn width(&self) -> usize {
-        (self.limit as usize).next_power_of_two()
-    }
+#[derive(Debug)]
+pub struct TopKSchedule {
+    pub order: OrderSchedule,
+    pub strategy: TopKStrategy,
+    pub limit: u32,
 }
 
 /// Sort a block of row ids in shared memory, then merge pairs of sorted runs.

@@ -529,7 +529,7 @@ fn grouped_text_follows_winning_source_keys() -> Result<()> {
     let sql = "select name as label, id, sum(amount) as total, note
                from customers, sales where id=buyer
                group by id, note, name order by total desc limit";
-    for limit in [1, 2, 8] {
+    for limit in [0, 1, 2, 5, 8] {
         let mut query = prepare(&gpu, &catalog, &format!("{sql} {limit}"))?;
         for _ in 0..2 {
             let result = query.execute()?;

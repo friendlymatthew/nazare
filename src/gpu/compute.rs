@@ -187,4 +187,34 @@ mod tests {
         );
         assert!(result.is_err());
     }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn reused_pipeline_keeps_bindings_and_dispatch_sizes_separate() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let source = "
+            @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+            @compute @workgroup_size(1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                result[id.x] = id.x + 1u;
+            }
+        ";
+        let buffers = [
+            gpu.upload_buffer(&[0u32; 2])?.into_raw(),
+            gpu.upload_buffer(&[0u32; 2])?.into_raw(),
+        ];
+        let pipelines = Pipelines::new(&gpu, [source]);
+        let kernels = [
+            pipelines.bind(source, &[&buffers[0]], 1)?,
+            pipelines.bind(source, &[&buffers[1]], 2)?,
+        ];
+        assert_eq!(kernels[0].pipeline, kernels[1].pipeline);
+        let readback = Readback::new(&gpu, &buffers, [(0, None), (1, None)].into_iter())?;
+        let index = submit(&gpu, &kernels, &[], &readback);
+        readback.map(&gpu, index, |data| {
+            assert_eq!(readback.words(data, 0), [1, 0]);
+            assert_eq!(readback.words(data, 1), [1, 2]);
+            Ok(())
+        })
+    }
 }

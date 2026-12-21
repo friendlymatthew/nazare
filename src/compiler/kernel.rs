@@ -120,6 +120,20 @@ impl KernelBuilder {
         Ok(())
     }
 
+    /// A bounded merge packs each sorted run down to its retained prefix.
+    /// Only the last run can contribute fewer than `keep` live rows.
+    pub fn guard_runs(&mut self, rows: RowCount, width: u32, keep: u32) -> Result<()> {
+        if let RowCount::Computed(_) = rows {
+            let n = self.live_count(rows)?;
+            let width = self.parameter(width);
+            let keep = self.parameter(keep);
+            self.live_limit = Some(format!(
+                "(({n} / {width}) * {keep} + min({n} % {width}, {keep}))"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn row_limit(&self) -> &str {
         self.live_limit.as_deref().unwrap_or("params[0]")
     }

@@ -3,15 +3,27 @@ use crate::{gpu::GpuLimits, query::logical::OrderKey};
 use anyhow::{Context, Result, ensure};
 
 impl RelationSchema<'_> {
-    pub(super) fn supports_top_k(&self, grid: Grid, limit: u32) -> bool {
-        // At least four candidate lists must fit in the next workgroup.
-        // Variable-length payloads need a separate byte compaction pass.
-        limit > 0
-            && limit as usize <= grid.lanes / 4
-            && self
+    pub(super) fn top_k_strategy(&self, order: &OrderSchedule, limit: u32) -> Option<TopKStrategy> {
+        let k = limit as usize;
+        // A full sort avoids copying the payload when most rows survive.
+        // Raw text needs a separate byte compaction pass.
+        if k == 0
+            || k > self.capacity / 2
+            || order.passes.len() != 1
+            || self
                 .columns
                 .iter()
-                .all(|c| c.storage != StorageKind::Text || c.info.dictionary)
+                .any(|c| c.storage == StorageKind::Text && !c.info.dictionary)
+        {
+            return None;
+        }
+        if k <= order.grid.lanes / 2 {
+            Some(TopKStrategy::Block {
+                width: k.next_power_of_two(),
+            })
+        } else {
+            Some(TopKStrategy::Merge)
+        }
     }
 
     pub(super) fn schedule_order(

@@ -483,7 +483,8 @@ mod tests {
         }
         for sql in [
             format!("{ORDER} limit 10"),
-            "select * from t order by a limit 65".into(),
+            "select * from t order by a limit 60000".into(),
+            "select * from t where b = 1 order by a limit 0".into(),
         ] {
             let plan = compile(&catalog, &sql, 8)?;
             assert!(plan.output.rows.indices.is_some());
@@ -514,6 +515,14 @@ mod tests {
                 Column::upload_fixed(&gpu, field("k", 0), &keys)?,
             ])?,
         )?;
+        // Known counts use the exact packed tail on every merge level.
+        let dense = compile(&catalog, "select id from t order by id limit 1000", 8)?;
+        assert_eq!(dense.output.rows.count, compiler::RowCount::Known(1000));
+        let result = PreparedQuery::new(&gpu, dense)?.execute()?;
+        assert_eq!(result.rows.len(), 1000);
+        for (i, row) in result.rows.iter().enumerate() {
+            assert_eq!(row[0], ScalarValue::from(i as i32));
+        }
         for (n, limit) in [
             (0, 10),
             (1, 10),
@@ -523,6 +532,22 @@ mod tests {
             (256, 10),
             (257, 1),
             (4097, 64),
+            (0, 100),
+            (99, 100),
+            (100, 100),
+            (101, 100),
+            (257, 65),
+            (4097, 100),
+            (65537, 128),
+            (65537, 129),
+            (513, 256),
+            (4097, 257),
+            (0, 1000),
+            (999, 1000),
+            (1000, 1000),
+            (1001, 1000),
+            (70003, 1000),
+            (70003, 16385),
             (65537, 10),
         ] {
             for order in ["k desc", "id"] {
@@ -546,6 +571,84 @@ mod tests {
 
     #[test]
     #[ignore = "requires a gpu"]
+    fn full_sort_gathers_late_text_in_result_order_only() -> Result<()> {
+        use crate::query::physical::LateText;
+        use compiler::BufferLayout;
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut catalog = Catalog::default();
+        let ids: Vec<i32> = (0..1025).collect();
+        let tags: Vec<_> = ids
+            .iter()
+            .map(|i| if i % 2 == 0 { "a" } else { "b" })
+            .collect();
+        let notes: Vec<_> = ids
+            .iter()
+            .map(|i| ["", "李", "café"][*i as usize % 3])
+            .collect();
+        catalog.register(
+            "t",
+            Table::new([
+                Column::upload_fixed(&gpu, field("id", 0), &ids)?,
+                Column::upload_utf8(&gpu, "tag", &tags)?,
+                Column::upload_utf8(&gpu, "note", &notes)?,
+            ])?,
+        )?;
+        // The raw text order key forces full sorting even for a tiny limit.
+        for limit in [0usize, 3, 129, 1000, 1200] {
+            let sql = format!(
+                "select id, tag, note, note as copy from t order by tag, id desc limit {limit}"
+            );
+            let statement = Parser::parse_sql(&GenericDialect, &sql)?.remove(0);
+            let mut logical = Binder::new(&catalog).try_bind(&statement)?;
+            let text = LateText::extract(&mut logical, &catalog);
+            assert_eq!(text.len(), 2);
+            let logical = optimizer(logical);
+            let mut plan = PhysicalPlanner::new(&catalog)
+                .with_limits(gpu.limits())
+                .plan(&logical)?;
+            plan.late_text = text;
+            let compiled = compiler::compile(&plan, gpu.limits())?;
+            assert!(compiled.output.rows.indices.is_some());
+            let count = limit.min(ids.len());
+            if count > 0 {
+                let layout = compiled.output.columns[2].value.stored().unwrap().layout;
+                let BufferLayout::Utf8 {
+                    offsets,
+                    values,
+                    in_result_order: true,
+                    ..
+                } = layout
+                else {
+                    panic!("expected late text");
+                };
+                for (id, bytes) in [
+                    (offsets, (count + 1) * 4),
+                    (values, (count * 5).next_multiple_of(4)),
+                ] {
+                    assert!(
+                        matches!(compiled.resources[id.0], Resource::Scratch { byte_len, .. } if byte_len == bytes as u64)
+                    );
+                }
+            }
+            let mut query = PreparedQuery::new(&gpu, compiled)?;
+            let mut expected: Vec<_> = (0..ids.len()).rev().collect();
+            expected.sort_by_key(|&i| tags[i]);
+            for _ in 0..2 {
+                let rows = query.execute()?.rows;
+                assert_eq!(rows.len(), count);
+                for (row, &i) in rows.iter().zip(&expected) {
+                    assert_eq!(row[0], ScalarValue::from(ids[i]));
+                    assert_eq!(row[1].to_string(), tags[i]);
+                    assert_eq!(row[2].to_string(), notes[i]);
+                    assert_eq!(row[2], row[3]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
     fn top_k_composes_with_a_prior_permutation_and_downstream_aggregate() -> Result<()> {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         let mut catalog = Catalog::default();
@@ -554,6 +657,20 @@ mod tests {
             "t",
             Table::new([Column::upload_fixed(&gpu, field("id", 0), &ids)?])?,
         )?;
+        // Keep the inner sort as a physical permutation, then gather through
+        // it exactly once for both the block and bounded merge strategies.
+        for k in [10, 129] {
+            let sql = format!(
+                "select id, id as alias_id from (select id from t order by id desc limit 300) ranked order by id limit {k}"
+            );
+            let plan = compile(&catalog, &sql, 8)?;
+            assert!(plan.output.rows.indices.is_none());
+            let actual = PreparedQuery::new(&gpu, plan)?.execute()?;
+            let expected = (212..212 + k)
+                .map(|id| vec![ScalarValue::from(id), ScalarValue::from(id)])
+                .collect::<Vec<_>>();
+            assert_eq!(actual.rows, expected);
+        }
         let sql = "select id from (select id from t order by id desc limit 65) ranked
                order by id limit 10";
         let plan = compile(&catalog, sql, 8)?;

@@ -100,6 +100,7 @@ fn destination(
                     offsets: output.offsets,
                     values: output.values,
                     byte_count: Some(output.byte_count),
+                    in_result_order: false,
                 },
                 Write::Text(output),
             )
@@ -372,13 +373,14 @@ pub(super) fn compile<'a>(
     })
 }
 
-/// After top-k, scan only the lengths of the winning strings. Byte offsets
-/// are in result order while source offsets are indexed by the original key.
+/// Scan the lengths of the surviving strings, using the projected key
+/// to locate each original value.
 pub(super) fn gather_text(
     compiler: &mut Compiler<'_>,
     result: &mut Relation,
     text: &crate::query::physical::LateText<'_>,
     source: BufferLayout,
+    capacity: usize,
 ) -> Result<()> {
     use crate::query::physical::Grid;
     let BufferLayout::Utf8 {
@@ -390,24 +392,21 @@ pub(super) fn gather_text(
         anyhow::bail!("expected UTF-8 source")
     };
     let rows = result.rows;
-    let layout = if rows.capacity == 0 {
+    let layout = if capacity == 0 {
         BufferLayout::Constant(None)
     } else {
-        // A full sort retains a permutation over the original physical rows.
-        // Top-k instead produces a compact relation of just the winners.
-        let count = rows.physical_count();
+        let count = rows.count;
         let key = result.column(text.key)?;
         let layout = key
             .value
             .stored()
             .context("expected stored group key")?
             .layout;
-        let grid = Grid::block(rows.capacity);
-        let bytes = rows
-            .capacity
+        let grid = Grid::block(capacity);
+        let bytes = capacity
             .checked_mul(text.column.max_text_bytes)
             .context("text size overflow")?;
-        let offsets = (rows.capacity as u64 + 1) * 4;
+        let offsets = (capacity as u64 + 1) * 4;
         let size = (bytes as u64).max(4).next_multiple_of(4);
         anyhow::ensure!(
             u32::try_from(bytes).is_ok()
@@ -421,13 +420,28 @@ pub(super) fn gather_text(
             values: compiler.zeroed_scratch(size),
             byte_count: compiler.scratch(4),
         };
-        let lengths = compiler.scratch(rows.capacity as u64 * 4);
+        let lengths = compiler.scratch(capacity as u64 * 4);
         let mut kernel = KernelBuilder::new(grid)?;
         kernel.guard_rows(count)?;
-        let (value, _) = kernel.load_fixed(layout, key.field.data_type, "row")?;
+        // Without a selection, gathering in physical order avoids an
+        // extra ID buffer. The result decoder then applies the permutation.
+        let permutation = rows.indices.filter(|_| rows.source_count.is_some());
+        kernel.map_row(permutation)?;
+        let (value, _) = kernel.load_fixed(layout, key.field.data_type, kernel.source_row)?;
         let base = kernel.parameter(text.base);
         kernel.emit(format_args!("let src_row = {value} - {base};"));
         let mut sizes = kernel.clone();
+        if permutation.is_some() {
+            // Save the resolved IDs so the scatter stays within eight bindings
+            // even with a computed count and an input permutation.
+            let ids = compiler.scratch(capacity as u64 * 4);
+            let dst = sizes.bind(ids, Access::ReadWrite)?;
+            sizes.emit(format_args!("{dst}[row] = src_row;"));
+            kernel = KernelBuilder::new(grid)?;
+            kernel.guard_rows(count)?;
+            let src = kernel.bind(ids, Access::Read)?;
+            kernel.emit(format_args!("let src_row = {src}[row];"));
+        }
         let positions = sizes.bind(src_offsets, Access::Read)?;
         let dest = sizes.bind(lengths, Access::ReadWrite)?;
         sizes.emit(format_args!(
@@ -444,6 +458,7 @@ pub(super) fn gather_text(
             offsets: output.offsets,
             values: output.values,
             byte_count: Some(output.byte_count),
+            in_result_order: permutation.is_some(),
         }
     };
     result.columns.insert(

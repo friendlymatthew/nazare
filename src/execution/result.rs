@@ -34,6 +34,10 @@ pub(super) fn output_ranges(
     output.layouts().flat_map(move |layout| {
         let rows = match layout {
             BufferLayout::Words { values, .. } if Some(values) == output.rows.indices => logical,
+            BufferLayout::Utf8 {
+                in_result_order: true,
+                ..
+            } => logical,
             _ => physical,
         };
         let (first, second) = match layout {
@@ -49,6 +53,7 @@ pub(super) fn output_ranges(
                 offsets,
                 values,
                 byte_count,
+                ..
             } => (
                 Some((offsets.0, Some((rows + 1) * 4))),
                 Some((values.0, byte_count.and_then(|id| bytes(id.0)))),
@@ -70,7 +75,7 @@ pub(super) fn decode_rows<'a>(
     let fields = layout.columns.iter().map(|c| c.field.clone()).collect();
     let mut rows = Vec::with_capacity(count);
     let mut cache = Vec::<(AggregateState, ScalarValue)>::new();
-    for row in indices {
+    for (position, row) in indices.enumerate() {
         cache.clear();
         let mut state = |state: AggregateState| -> Result<ScalarValue> {
             if let Some((_, v)) = cache.iter().find(|(s, _)| *s == state) {
@@ -95,7 +100,14 @@ pub(super) fn decode_rows<'a>(
                         })
                     }
                     ColumnValue::Stored(value) => {
-                        decode_value(value.layout, ty, value.dictionary.as_deref(), row, &words)
+                        let index = match value.layout {
+                            BufferLayout::Utf8 {
+                                in_result_order: true,
+                                ..
+                            } => position,
+                            _ => row,
+                        };
+                        decode_value(value.layout, ty, value.dictionary.as_deref(), index, &words)
                     }
                     ColumnValue::SumRatio {
                         numerator,

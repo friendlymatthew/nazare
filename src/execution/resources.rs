@@ -205,6 +205,7 @@ mod tests {
                             offsets: BufferId(0),
                             values: BufferId(2),
                             byte_count: Some(BufferId(3)),
+                            in_result_order: false,
                         },
                         dictionary: None,
                     }),

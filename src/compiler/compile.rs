@@ -118,6 +118,8 @@ pub enum BufferLayout {
         offsets: BufferId,
         values: BufferId,
         byte_count: Option<BufferId>,
+        /// Late strings gathered through a permutation already follow result order.
+        in_result_order: bool,
     },
 }
 
@@ -131,6 +133,7 @@ impl BufferLayout {
                 offsets,
                 values,
                 byte_count,
+                ..
             } => [Some(offsets), Some(values), byte_count],
         };
 
@@ -287,9 +290,21 @@ fn compile_into(
             _ => compiler.compile_pipeline(pipeline, schema.capacity)?,
         };
         if i == plan.root.0 {
+            // An indexed LIMIT retains physical capacity for the other columns.
+            // Deferred text only needs space for the logical result prefix.
+            let text_rows = match pipeline.output {
+                Output::Limit(n) => result.rows.capacity.min(n as usize),
+                _ => result.rows.capacity,
+            };
             for text in &plan.late_text {
                 let source = scans.register(text.column, compiler.resources)?;
-                super::project::gather_text(&mut compiler, &mut result, text, source.layout)?;
+                super::project::gather_text(
+                    &mut compiler,
+                    &mut result,
+                    text,
+                    source.layout,
+                    text_rows,
+                )?;
             }
             result
                 .columns
@@ -429,7 +444,7 @@ impl<'a> Compiler<'a> {
             Output::Materialize(plan) => project::compile(self, input.rows.capacity, plan),
             Output::Filter { grid, predicates } => super::compact::filter(self, *grid, predicates),
             Output::Order(schedule) => {
-                let indices = order::compile(self, input, schedule)?;
+                let indices = order::compile(self, input, schedule, None)?;
                 Ok(Relation {
                     columns: input.columns.clone(),
                     rows: Rows {
@@ -573,6 +588,7 @@ impl<'a> ScanBuffers<'a> {
                 offsets,
                 values,
                 byte_count: None,
+                in_result_order: false,
             },
         };
 
@@ -839,7 +855,7 @@ mod tests {
 
         rows: Computed(BufferId(9))
         qty Integer { kind: I32, scale: 0 }: Words { values: BufferId(3), bits: 4 }
-        note Utf8: Utf8 { offsets: BufferId(4), values: BufferId(5), byte_count: Some(BufferId(6)) }
+        note Utf8: Utf8 { offsets: BufferId(4), values: BufferId(5), byte_count: Some(BufferId(6)), in_result_order: false }
         ");
         crate::compiler::snapshot::assert_filtered_orders_wgsl(&wgsl);
 
@@ -925,7 +941,7 @@ mod tests {
 
         rows: Known(2)
         country Utf8: dictionary Words { values: BufferId(0), bits: 1 }
-        city Utf8: Utf8 { offsets: BufferId(1), values: BufferId(2), byte_count: None }
+        city Utf8: Utf8 { offsets: BufferId(1), values: BufferId(2), byte_count: None, in_result_order: false }
         population Integer { kind: I32, scale: 0 }: Words { values: BufferId(3), bits: 4 }
         id Integer { kind: I32, scale: 0 }: Words { values: BufferId(4), bits: 32 }
         label Utf8: dictionary Words { values: BufferId(0), bits: 1 }

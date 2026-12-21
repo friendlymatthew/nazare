@@ -136,13 +136,11 @@ impl<'a> Pipeline<'a> {
                     }
                     Output::Filter { grid, predicates } => input.filtered(*grid, predicates)?,
                     Output::TopK(top) => {
-                        top.grid.validate(input.capacity)?;
+                        top.order.validate(input)?;
                         ensure!(
-                            top.grid.lanes.is_power_of_two()
-                                && input.supports_top_k(top.grid, top.limit),
+                            input.top_k_strategy(&top.order, top.limit) == Some(top.strategy),
                             "invalid top-k schedule"
                         );
-                        top.pass.validate(input)?;
                         let mut columns = input.columns.clone();
                         for column in &mut columns {
                             column.info.ordered = false;

@@ -11,13 +11,14 @@ pub(in crate::compiler) fn compile(
     compiler: &mut Compiler<'_>,
     output: &Relation,
     schedule: &OrderSchedule,
+    limit: Option<u32>,
 ) -> Result<BufferId> {
     let mut ranks = None;
     for (index, pass) in schedule.passes.iter().enumerate() {
         let final_pass = index + 1 == schedule.passes.len();
 
         ranks = Some(sort_pass(
-            compiler, output, schedule, pass, ranks, final_pass,
+            compiler, output, schedule, pass, ranks, final_pass, limit,
         )?);
     }
 
@@ -43,6 +44,7 @@ fn sort_pass(
     pass: &OrderPass,
     ranks: Option<BufferId>,
     final_pass: bool,
+    limit: Option<u32>,
 ) -> Result<BufferId> {
     let grid = schedule.grid;
     grid.check_shared(compiler.limits, 1, "order by")?;
@@ -50,20 +52,19 @@ fn sort_pass(
 
     compare::emit(compiler, &mut kernel, output, pass, grid, ranks)?;
 
-    kernel.guard_rows(output.row_count())?;
-    let count = kernel.row_limit().to_owned();
-    kernel.emit(format_args!("let n = {count};"));
-
     let bytes = grid.rows as u64 * 4;
     let mut order = compiler.scratch(bytes);
     // Comparisons and ranks use logical positions. Compose with the input
-    // permutation only on the final write, after the last merge.
+    // permutation on the final write, or in the top-K gather when bounded.
     let indices = output
         .rows
         .indices
+        .filter(|_| limit.is_none())
         .map(|id| kernel.bind(id, Access::Read))
         .transpose()?;
     let mut local = kernel.clone();
+    local.guard_rows(output.row_count())?;
+    local.emit(format!("let n = {};", local.row_limit()));
     let dst = local.bind(order, Access::ReadWrite)?;
     let lanes = grid.lanes;
     let write = store(
@@ -82,9 +83,22 @@ fn sort_pass(
     let shared = format!("var<workgroup> ids: array<u32, {lanes}>;");
     compiler.dispatches.push(local.finish_blocks(&shared)?);
 
+    let mut rows = grid.rows;
+    let mut stride = grid.lanes as u32;
     for &width in &schedule.merge_widths {
-        let next = compiler.scratch(bytes);
-        let mut merge = kernel.clone();
+        // The first pass reads whole blocks. Subsequent passes see only
+        // the packed winners of each run, including a possibly short tail.
+        let mut merge = kernel.for_rows(rows);
+        if stride == width {
+            merge.guard_rows(output.row_count())?;
+        } else {
+            merge.guard_runs(output.row_count(), width, stride)?;
+        }
+        merge.emit(format!("let n = {};", merge.row_limit()));
+        let span = 2 * width as usize;
+        let keep = span.min(limit.unwrap_or(u32::MAX) as usize);
+        rows = (grid.rows / span) * keep + (grid.rows % span).min(keep);
+        let next = compiler.scratch(rows as u64 * 4);
         let src = merge.bind(order, Access::Read)?;
         let dst = merge.bind(next, Access::ReadWrite)?;
         let inverse = !final_pass && schedule.merge_widths.last() == Some(&width);
@@ -96,15 +110,32 @@ fn sort_pass(
                 .as_deref()
                 .filter(|_| final_pass && schedule.merge_widths.last() == Some(&width)),
         );
-        let width = merge.parameter(width);
+        let width = merge.parameter(stride);
+        // The first truncated level can have a different output stride
+        // from its input. Later levels merge two K-wide lists into one.
+        let (bounds, write_rank) = if keep < span {
+            let keep = merge.parameter(keep as u32);
+            (
+                format!("let run = row / width;
+                    let start = run * width;
+                    let other = select(start + min(width, n - start), start - width, (run & 1u) != 0u);
+                    let base = (run >> 1u) * {keep};"),
+                format!("if rank < {keep} {{ let position = base + rank; {write} }}"),
+            )
+        } else {
+            (
+                "let start = row & ~(width - 1u); let other = start ^ width;".to_owned(),
+                format!("let position = min(start, other) + rank; {write}"),
+            )
+        };
+        stride = keep as u32;
 
         // Each row keeps its rank in its own run and finds its rank in the other.
         merge.emit(format_args!(
             "
             let item = {src}[row];
             let width = {width};
-            let start = row & ~(width - 1u);
-            let other = start ^ width;
+            {bounds}
             var lo = 0u;
             var hi = min(width, n - min(n, other));
             while lo < hi {{
@@ -115,8 +146,8 @@ fn sort_pass(
                     hi = mid;
                 }}
             }}
-            let position = min(start, other) + (row - start) + lo;
-            {write}"
+            let rank = (row - start) + lo;
+            {write_rank}"
         ));
         compiler.dispatches.push(merge.finish()?);
         order = next;

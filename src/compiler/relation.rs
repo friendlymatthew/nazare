@@ -12,7 +12,7 @@ pub struct Relation {
 pub struct Rows {
     pub capacity: usize,
     pub count: RowCount,
-    /// Maps logical positions to physical rows in every column.
+    /// Maps logical positions to physical rows, except for text already in result order.
     pub indices: Option<BufferId>,
     /// Before the first selection, all physical rows formed a dense prefix.
     pub source_count: Option<RowCount>,

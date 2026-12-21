@@ -99,8 +99,8 @@ impl Display for PhysicalPlan<'_> {
                 }
                 Output::Aggregate(plan) => aggregate(f, plan)?,
                 Output::TopK(top) => {
-                    writeln!(f, "  TopK limit={} width={}", top.limit, top.width())?;
-                    for key in &top.pass.keys {
+                    writeln!(f, "  TopK limit={} {:?}", top.limit, top.strategy)?;
+                    for key in &top.order.passes[0].keys {
                         let direction = if key.descending { "DESC" } else { "ASC" };
                         writeln!(f, "    #{} {direction}", key.column.0)?;
                     }

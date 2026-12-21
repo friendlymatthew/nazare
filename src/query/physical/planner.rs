@@ -414,16 +414,15 @@ impl<'a> PhysicalPlanner<'a> {
                         continue;
                     };
                     if let Some(LogicalPlan::Limit { count, .. }) = stages.peek()
-                        && schedule.passes.len() == 1
-                        && schema.supports_top_k(schedule.grid, *count)
+                        && let Some(strategy) = schema.top_k_strategy(&schedule, *count)
                         // Gather needs parameters, winners and a source/destination pair.
                         && self.limits.max_storage_bindings >= 4 + usize::from(schema.computed) + usize::from(schema.indexed)
                     {
                         let limit = *count;
                         stages.next();
                         Output::TopK(super::TopKSchedule {
-                            grid: schedule.grid,
-                            pass: schedule.passes.into_iter().next().unwrap(),
+                            order: schedule,
+                            strategy,
                             limit,
                         })
                     } else {

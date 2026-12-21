@@ -4,7 +4,7 @@ use crate::compiler::{
     compile::Compiler,
     kernel::{Access, KernelBuilder},
 };
-use crate::query::physical::{Grid, TopKSchedule};
+use crate::query::physical::{Grid, TopKSchedule, TopKStrategy};
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 
@@ -13,13 +13,25 @@ pub(in crate::compiler) fn compile(
     input: &Relation,
     top: &TopKSchedule,
 ) -> Result<Relation> {
-    let grid = top.grid;
+    let winners = match top.strategy {
+        TopKStrategy::Block { width } => block_candidates(compiler, input, top, width)?,
+        TopKStrategy::Merge => sort::compile(compiler, input, &top.order, Some(top.limit))?,
+    };
+    gather(compiler, input, winners, top.limit)
+}
+
+fn block_candidates(
+    compiler: &mut Compiler<'_>,
+    input: &Relation,
+    top: &TopKSchedule,
+    width: usize,
+) -> Result<BufferId> {
+    let grid = top.order.grid;
     grid.check_shared(compiler.limits, 1, "top-k")?;
-    let width = top.width();
     let lanes = grid.lanes;
     let shared = format!("var<workgroup> ids: array<u32, {lanes}>;");
     let mut base = KernelBuilder::new(grid)?;
-    compare::emit(compiler, &mut base, input, &top.pass, grid, None)?;
+    compare::emit(compiler, &mut base, input, &top.order.passes[0], grid, None)?;
 
     // Every discarded row already has at least K better rows in its block.
     // Retain a power-of-two width so each subsequent block consumes whole lists.
@@ -62,7 +74,7 @@ pub(in crate::compiler) fn compile(
         previous = Some(next);
         divisor *= lanes / width;
     };
-    gather(compiler, input, winners, top.limit)
+    Ok(winners)
 }
 
 #[derive(Clone, Copy)]
