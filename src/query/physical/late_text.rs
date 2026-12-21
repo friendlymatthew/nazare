@@ -17,6 +17,9 @@ pub(crate) struct LateText<'a> {
 impl<'a> LateText<'a> {
     /// Run before pruning so the joins never carry unused string payloads.
     pub fn extract(plan: &mut LogicalPlan, catalog: &'a Catalog) -> Vec<Self> {
+        if let LogicalPlan::WithInputs { body, .. } = plan {
+            return Self::extract(body, catalog);
+        }
         let LogicalPlan::Limit { input, .. } = plan else {
             return vec![];
         };

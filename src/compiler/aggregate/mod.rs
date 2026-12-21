@@ -1,4 +1,5 @@
 mod argument;
+pub(super) use argument::WIDE_PRODUCT;
 mod group;
 mod ordered;
 mod sort;

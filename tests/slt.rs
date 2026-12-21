@@ -479,3 +479,59 @@ fn grouped_text_follows_winning_source_keys() -> Result<()> {
     assert!(prepare(&gpu, &catalog, invalid).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a GPU or software adapter"]
+fn having_compares_wide_decimal_products_exactly() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let column = |name: &str, scale, values: &[i32]| {
+        Column::upload_fixed(
+            &gpu,
+            Field {
+                name: name.into(),
+                data_type: DataType::integer(IntegerType::I32, scale),
+            },
+            values,
+        )
+    };
+    // Sums for groups 1 and 2 differ by one stored unit above 2^53.
+    // Scaling by 10,000 also takes the comparison past the 64-bit range.
+    catalog.register(
+        "totals",
+        Table::new([
+            column("k", 0, &[1, 2, 2, 3, 4])?,
+            column("x", 2, &[2_000_000_000, 2_000_000_000, 1, 200_000, 200_000])?,
+            column(
+                "y",
+                0,
+                &[
+                    2_000_000_000,
+                    2_000_000_000,
+                    1,
+                    2_000_000_000,
+                    2_000_000_001,
+                ],
+            )?,
+        ])?,
+    )?;
+    for (factor, expected) in [("1", vec![2]), ("0.0001000000", vec![1, 2, 4])] {
+        let sql = format!(
+            "select k from totals group by k having sum(x*y) >
+            (select sum(x*y) * {factor} from totals where k=1) order by k"
+        );
+        let mut query = prepare(&gpu, &catalog, &sql)?;
+        for _ in 0..2 {
+            let result = query.execute()?;
+            assert_eq!(result.fields.len(), 1);
+            assert_eq!(
+                result.rows,
+                expected
+                    .iter()
+                    .map(|&k| vec![nazare::ScalarValue::from(k)])
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(())
+}

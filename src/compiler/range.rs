@@ -42,7 +42,8 @@ pub(super) fn lookup(
     let index = range_index(compiler, join, index_grid)?;
     let mut kernel = KernelBuilder::new(build_grid)?;
     kernel.guard_rows(build.rows.count)?;
-    let context = PipelineContext::new(build, compiler.context.definitions);
+    let context =
+        PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
     if !join.build_predicates.is_empty() {
         let keep = expr::condition(&context, &join.build_predicates, &mut kernel)?;
         kernel.emit(format_args!("if !({keep}) {{ continue; }}"));

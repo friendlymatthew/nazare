@@ -269,6 +269,7 @@ fn join_root(plan: &mut LogicalPlan) -> Option<&mut LogicalPlan> {
     loop {
         match node {
             LogicalPlan::InnerJoin { .. } => return Some(node),
+            LogicalPlan::WithInputs { body, .. } => node = body,
             LogicalPlan::Scan { .. } => return None,
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::OrderBy { input, .. }

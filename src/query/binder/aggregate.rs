@@ -83,7 +83,7 @@ pub(super) fn bind_output(
     Ok((AggregateValue::Key(key.id), field))
 }
 
-fn unnest(mut expr: &ast::Expr) -> &ast::Expr {
+pub(super) fn unnest(mut expr: &ast::Expr) -> &ast::Expr {
     while let ast::Expr::Nested(inner) = expr {
         expr = inner;
     }
@@ -158,6 +158,7 @@ fn aggregate_call(item: &ast::SelectItem) -> Option<(&ast::Function, Option<&ast
 // be reduced again without introducing a wider input domain.
 fn aggregate_source(input: &LogicalPlan, id: ColumnId) -> Option<&AggregateFunction> {
     match input {
+        LogicalPlan::WithInputs { body, .. } => aggregate_source(body, id),
         LogicalPlan::Limit { input, .. }
         | LogicalPlan::OrderBy { input, .. }
         | LogicalPlan::Filter { input, .. } => aggregate_source(input, id),
@@ -183,6 +184,7 @@ fn aggregate_source(input: &LogicalPlan, id: ColumnId) -> Option<&AggregateFunct
 // across intervening projections until the planner can inspect its inputs.
 fn has_global_input(input: &LogicalPlan) -> bool {
     match input {
+        LogicalPlan::WithInputs { body, .. } => has_global_input(body),
         LogicalPlan::InnerJoin { .. } | LogicalPlan::Scan { .. } => false,
         LogicalPlan::Aggregate { keys, .. } => keys.is_empty(),
         LogicalPlan::Filter { input, .. }

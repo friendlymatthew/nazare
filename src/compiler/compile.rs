@@ -196,9 +196,44 @@ fn pipeline_inputs<'a>(
 }
 
 pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPlan> {
-    let schemas = plan.schemas()?;
     let mut resources = Vec::new();
     let mut dispatches = Vec::new();
+    let mut inputs = Vec::new();
+    for (layout, inner) in &plan.inputs {
+        let relation = compile_into(inner, limits, &inputs, &mut resources, &mut dispatches)?;
+        inputs.push(super::subquery::materialize(
+            *layout,
+            relation,
+            &mut resources,
+            &mut dispatches,
+        )?);
+    }
+    let output = compile_into(plan, limits, &inputs, &mut resources, &mut dispatches)?;
+    for dispatch in &dispatches {
+        let bindings = dispatch.bindings.len() + usize::from(!dispatch.parameters.is_empty());
+        ensure!(
+            bindings <= limits.max_storage_bindings,
+            "kernel requires {bindings} storage bindings, device supports {}",
+            limits.max_storage_bindings
+        );
+    }
+    Ok(CompiledPlan {
+        resources,
+        dispatches,
+        output,
+    })
+}
+
+// Subqueries share the resource namespace and submission with their consumer.
+// Scratch lifetimes extend through the last dispatch reading each result.
+fn compile_into(
+    plan: &PhysicalPlan<'_>,
+    limits: GpuLimits,
+    inputs: &[super::subquery::Input],
+    resources: &mut Vec<Resource>,
+    dispatches: &mut Vec<Dispatch>,
+) -> Result<Relation> {
+    let schemas = plan.schemas()?;
     let mut scans = ScanBuffers::default();
     let mut averages = HashMap::new();
     let mut relations: Vec<Option<Relation>> = vec![None; plan.pipelines.len()];
@@ -209,12 +244,12 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
         let scan;
         let input = match source.input {
             Input::Scan { columns, row_count } => {
-                scan = scans.relation(columns, *row_count, &mut resources)?;
+                scan = scans.relation(columns, *row_count, resources)?;
                 &scan
             }
             Input::Intermediate { pipeline } => relation(*pipeline)?,
         };
-        let mut context = PipelineContext::new(input, &pipeline.definitions);
+        let mut context = PipelineContext::new(input, &pipeline.definitions, inputs);
         if let Some(range) = source.expansion {
             context.expansion = Some((relation(range.build)?, range));
         }
@@ -223,8 +258,8 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
             context,
             probe: None,
             averages: &mut averages,
-            resources: &mut resources,
-            dispatches: &mut dispatches,
+            resources,
+            dispatches,
         };
         let mut result = match &pipeline.output {
             Output::Join(join) => {
@@ -250,28 +285,14 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
         }
         relations[i] = Some(result);
     }
-    let output = relations[plan.root.0]
+    relations[plan.root.0]
         .take()
-        .context("missing result relation")?;
-
-    for dispatch in &dispatches {
-        let bindings = dispatch.bindings.len() + usize::from(!dispatch.parameters.is_empty());
-        ensure!(
-            bindings <= limits.max_storage_bindings,
-            "kernel requires {bindings} storage bindings, device supports {}",
-            limits.max_storage_bindings
-        );
-    }
-
-    Ok(CompiledPlan {
-        resources,
-        dispatches,
-        output,
-    })
+        .context("missing result relation")
 }
 
 pub(super) struct PipelineContext<'a> {
     pub(super) input: &'a Relation,
+    pub(super) inputs: &'a [super::subquery::Input],
     /// During streamed expansion, row addresses the outer build and fact
     /// addresses the immutable input. The next lookup has its own build_row.
     pub(super) expansion: Option<(&'a Relation, &'a JoinPlan<'a>)>,
@@ -281,9 +302,14 @@ pub(super) struct PipelineContext<'a> {
 }
 
 impl<'a> PipelineContext<'a> {
-    pub(super) fn new(input: &'a Relation, definitions: &'a BTreeMap<ColumnId, &'a Expr>) -> Self {
+    pub(super) fn new(
+        input: &'a Relation,
+        definitions: &'a BTreeMap<ColumnId, &'a Expr>,
+        inputs: &'a [super::subquery::Input],
+    ) -> Self {
         Self {
             input,
+            inputs,
             definitions,
             build: None,
             expansion: None,

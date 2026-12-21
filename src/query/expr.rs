@@ -1,4 +1,4 @@
-use super::logical::{ColumnId, LogicalField};
+use super::logical::{ColumnId, LogicalField, SubqueryKind};
 use crate::{DataType, ScalarValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +31,19 @@ pub enum UnaryOp {
     Year,
     IsNull,
     IsNotNull,
+    InSet(usize),
+    CompareScalar {
+        slot: usize,
+        op: BinaryOp,
+        left_factor: u32,
+        right_factor: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Read<T> {
+    Column(T),
+    Input(usize, SubqueryKind),
 }
 
 /// a scalar expression over the input's logical columns
@@ -115,25 +128,43 @@ impl Expr {
     }
 
     pub fn visit_columns(&self, visitor: &mut impl FnMut(ColumnId)) {
+        self.visit_reads(&mut |read| {
+            if let Read::Column(id) = read {
+                visitor(id);
+            }
+        });
+    }
+
+    pub(crate) fn visit_reads(&self, visitor: &mut impl FnMut(Read<ColumnId>)) {
         match self {
-            Self::Column { id, .. } => visitor(*id),
+            Self::Column { id, .. } => visitor(Read::Column(*id)),
             Self::Literal(_) => {}
             Self::Case {
                 branches,
                 otherwise,
             } => {
                 for (condition, result) in branches {
-                    condition.visit_columns(visitor);
-                    result.visit_columns(visitor);
+                    condition.visit_reads(visitor);
+                    result.visit_reads(visitor);
                 }
-                otherwise.visit_columns(visitor);
+                otherwise.visit_reads(visitor);
             }
-            Self::Unary { expr, .. } | Self::Cast { expr, .. } => {
-                expr.visit_columns(visitor);
+            Self::Unary { op, expr, .. } => {
+                match *op {
+                    UnaryOp::InSet(slot) => visitor(Read::Input(slot, SubqueryKind::Membership)),
+                    UnaryOp::CompareScalar { slot, .. } => {
+                        visitor(Read::Input(slot, SubqueryKind::Scalar))
+                    }
+                    _ => {}
+                }
+                expr.visit_reads(visitor);
+            }
+            Self::Cast { expr, .. } => {
+                expr.visit_reads(visitor);
             }
             Self::Binary { left, right, .. } => {
-                left.visit_columns(visitor);
-                right.visit_columns(visitor);
+                left.visit_reads(visitor);
+                right.visit_reads(visitor);
             }
         }
     }

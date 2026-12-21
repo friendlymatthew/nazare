@@ -46,6 +46,7 @@ fn split_selection<'a>(
 pub struct Binder<'a> {
     catalog: &'a Catalog,
     next_column_id: u32,
+    pub(super) inputs: Vec<(crate::query::logical::SubqueryKind, LogicalPlan)>,
 }
 
 impl<'a> Binder<'a> {
@@ -53,17 +54,28 @@ impl<'a> Binder<'a> {
         Self {
             catalog,
             next_column_id: 0,
+            inputs: Vec::new(),
         }
     }
 
     pub fn try_bind(mut self, statement: &ast::Statement) -> Result<LogicalPlan> {
         match statement {
-            Statement::Query(q) => self.try_bind_query(q),
+            Statement::Query(q) => {
+                let body = self.try_bind_query(q)?;
+                Ok(if self.inputs.is_empty() {
+                    body
+                } else {
+                    LogicalPlan::WithInputs {
+                        inputs: self.inputs,
+                        body: Box::new(body),
+                    }
+                })
+            }
             _ => bail!("unsupported statement"),
         }
     }
 
-    fn try_bind_query(&mut self, query: &ast::Query) -> Result<LogicalPlan> {
+    pub(super) fn try_bind_query(&mut self, query: &ast::Query) -> Result<LogicalPlan> {
         ensure!(query.with.is_none(), "with is not supported");
         ensure!(query.fetch.is_none(), "fetch is not supported");
         ensure!(
@@ -119,7 +131,10 @@ impl<'a> Binder<'a> {
             _ => bail!("unsupported group by clause"),
         };
 
-        ensure!(select.having.is_none(), "having is not supported");
+        ensure!(
+            select.having.is_none() || !group.is_empty(),
+            "ungrouped HAVING is not supported"
+        );
         ensure!(
             select.flavor == ast::SelectFlavor::Standard
                 && !select.projection.is_empty()
@@ -143,7 +158,11 @@ impl<'a> Binder<'a> {
         let plan = self.try_bind_from(&select.from, select.selection.as_ref())?;
 
         if !group.is_empty() || aggregate::has_aggregate(&select.projection) {
-            return self.try_bind_aggregate(plan, group, &select.projection);
+            let aggregate = self.try_bind_aggregate(plan, group, &select.projection)?;
+            return match &select.having {
+                Some(condition) => self.bind_having(aggregate, condition),
+                None => Ok(aggregate),
+            };
         }
 
         self.try_bind_projection(plan, &select.projection)
@@ -229,7 +248,24 @@ impl<'a> Binder<'a> {
                 }
                 return self.bind_exists(plan, subquery, filters);
             }
-            let predicate = bind_expr(expr, &plan)?;
+            let predicate = if terms.iter().any(|e| {
+                matches!(
+                    e,
+                    ast::Expr::In {
+                        target: ast::InTarget::Subquery(_),
+                        ..
+                    }
+                )
+            }) {
+                let terms = terms
+                    .into_iter()
+                    .map(|term| self.bind_conjunct(term, &plan))
+                    .collect::<Result<Vec<_>>>()?;
+                Expr::combine(crate::query::expr::BinaryOp::And, terms)
+                    .context("missing predicate")?
+            } else {
+                bind_expr(expr, &plan)?
+            };
             ensure!(
                 predicate.data_type() == DataType::Boolean,
                 "where requires a boolean predicate"
@@ -459,7 +495,7 @@ impl<'a> Binder<'a> {
         })
     }
 
-    fn try_allocate_column_id(&mut self) -> Result<ColumnId> {
+    pub(super) fn try_allocate_column_id(&mut self) -> Result<ColumnId> {
         let id = ColumnId(self.next_column_id);
 
         self.next_column_id = self

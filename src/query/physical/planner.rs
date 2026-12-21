@@ -217,6 +217,34 @@ impl<'a> PhysicalPlanner<'a> {
     where
         'a: 'plan,
     {
+        let mut planned = Vec::new();
+        let mut body = logical;
+        if let LogicalPlan::WithInputs {
+            inputs,
+            body: outer,
+        } = logical
+        {
+            for (kind, input) in inputs {
+                super::subquery::validate_slots(input, &planned)?;
+                let (plan, schema) = self.plan_query(input)?;
+                let layout = super::SubqueryLayout::plan(*kind, &schema, self.limits)?;
+                planned.push((layout, plan));
+            }
+            body = outer;
+        }
+        super::subquery::validate_slots(body, &planned)?;
+        let (mut plan, _) = self.plan_query(body)?;
+        plan.inputs = planned;
+        Ok(plan)
+    }
+
+    fn plan_query<'plan>(
+        &self,
+        logical: &'plan LogicalPlan,
+    ) -> Result<(PhysicalPlan<'plan>, RelationSchema<'plan>)>
+    where
+        'a: 'plan,
+    {
         // Fuse scan-side projections and filters up to the first blocking operator.
         let mut stages = Vec::new();
         let mut node = logical;
@@ -369,11 +397,12 @@ impl<'a> PhysicalPlanner<'a> {
         }
         let mut plan = PhysicalPlan {
             root: PipelineId(pipelines.len() - 1),
+            inputs: Vec::new(),
             late_text: Vec::new(),
             pipelines,
         };
         plan.schedule_range_joins(&expansions);
-        Ok(plan)
+        Ok((plan, schemas.pop().context("missing root schema")?))
     }
 
     fn plan_join_tree(
@@ -511,7 +540,9 @@ impl<'a> PhysicalPlanner<'a> {
 
     fn plan_rows(&self, node: &'a LogicalPlan) -> Result<Rows<'a>> {
         match node {
-            LogicalPlan::Limit { .. } | LogicalPlan::InnerJoin { .. } => {
+            LogicalPlan::WithInputs { .. }
+            | LogicalPlan::Limit { .. }
+            | LogicalPlan::InnerJoin { .. } => {
                 anyhow::bail!("expected pipeline boundary")
             }
             LogicalPlan::Scan { table, columns, .. } => self.plan_scan(*table, columns),
@@ -674,6 +705,100 @@ mod tests {
     fn optimize(catalog: &Catalog, sql: &str) -> Result<LogicalPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         Ok(optimizer(Binder::new(catalog).try_bind(&statement)?))
+    }
+
+    const MEMBERSHIP: &str =
+        "select count(*) from places where population in (select population from places)";
+
+    #[test]
+    fn sparse_membership_must_fit_device() -> Result<()> {
+        let catalog = places()?;
+        let logical = optimize(&catalog, MEMBERSHIP)?;
+        let limits = GpuLimits {
+            max_storage_buffer_bytes: 1024,
+            ..GpuContext::noop().limits()
+        };
+        let error = PhysicalPlanner::new(&catalog)
+            .with_limits(limits)
+            .plan(&logical)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("membership bitmap exceeds"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn membership_build_and_consumer_budget_the_bitmap() -> Result<()> {
+        let catalog = places()?;
+        let logical = optimize(&catalog, MEMBERSHIP)?;
+        let planner = |max_storage_bindings| {
+            PhysicalPlanner::new(&catalog).with_limits(GpuLimits {
+                max_storage_bindings,
+                ..GpuContext::noop().limits()
+            })
+        };
+        // Building needs three bindings. Reduction also needs its own result buffer.
+        for (budget, operation) in [(2, "membership bitmap"), (3, "reduction")] {
+            let error = planner(budget).plan(&logical).unwrap_err();
+            assert!(error.to_string().contains(operation), "{error}");
+        }
+        let plan = planner(4).plan(&logical)?;
+        assert!(matches!(
+            plan.inputs[0].0,
+            crate::query::physical::SubqueryLayout::Bitmap {
+                base: 2_000_000,
+                size: 7_000_001,
+                byte_len: 875_004
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_inputs_require_earlier_slots_of_the_right_kind() -> Result<()> {
+        let catalog = places()?;
+        let mut nested = optimize(
+            &catalog,
+            "select count(*) from places where population in
+            (select population from places where population in (select population from places))",
+        )?;
+        let planner = PhysicalPlanner::new(&catalog);
+        planner.plan(&nested)?;
+        let LogicalPlan::WithInputs { inputs, .. } = &mut nested else {
+            unreachable!()
+        };
+        inputs.swap(0, 1);
+        let error = planner.plan(&nested).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid Membership input slot 0"),
+            "{error}"
+        );
+
+        let scalar = optimize(
+            &catalog,
+            "select population from places group by population
+            having sum(population) > (select sum(population) from places)",
+        )?;
+        let LogicalPlan::WithInputs { mut inputs, .. } = scalar else {
+            unreachable!()
+        };
+        let LogicalPlan::WithInputs { inputs: slots, .. } = &mut nested else {
+            unreachable!()
+        };
+        slots.swap(0, 1);
+        slots[0] = inputs.pop().unwrap();
+        let error = planner.plan(&nested).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid Membership input slot 0"),
+            "{error}"
+        );
+        Ok(())
     }
 
     #[test]

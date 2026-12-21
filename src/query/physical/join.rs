@@ -5,7 +5,7 @@ use super::{
 use crate::{
     gpu::GpuLimits,
     query::{
-        expr::Expr,
+        expr::{Expr, Read},
         logical::{ColumnId, JoinKey},
     },
 };
@@ -37,11 +37,11 @@ impl Candidate<'_, '_> {
 }
 
 impl JoinPlan<'_> {
-    fn aggregate_reads(&self, aggregate: &AggregatePlan<'_>) -> Option<HashSet<ColumnId>> {
+    fn aggregate_reads(&self, aggregate: &AggregatePlan<'_>) -> Option<HashSet<Read<ColumnId>>> {
         let JoinResiduals::Probe(residuals) = &self.residuals else {
             return None;
         };
-        let mut reads = HashSet::from([self.probe_key]);
+        let mut reads = HashSet::from([self.probe_key].map(Read::Column));
         match &aggregate.schedule {
             AggregateSchedule::Reduce { .. } => {}
             AggregateSchedule::Grouped {
@@ -49,7 +49,7 @@ impl JoinPlan<'_> {
                 execution: GroupExecution::Buckets(groups),
                 ..
             } if matches!(groups.method, GroupMethod::Dense(_)) => {
-                reads.extend(keys.iter().copied());
+                reads.extend(keys.iter().copied().map(Read::Column));
             }
             _ => return None,
         }
@@ -61,7 +61,7 @@ impl JoinPlan<'_> {
             .chain(&input.predicates)
             .chain(&input.expressions)
         {
-            expr.visit_columns(&mut |id| {
+            expr.visit_reads(&mut |id| {
                 reads.insert(id);
             });
         }
@@ -86,9 +86,9 @@ impl JoinPlan<'_> {
         let Some(mut reads) = join.aggregate_reads(aggregate) else {
             return false;
         };
-        reads.extend([self.probe_key, self.build_key]);
+        reads.extend([self.probe_key, self.build_key].map(Read::Column));
         for predicate in &self.build_predicates {
-            predicate.visit_columns(&mut |id| {
+            predicate.visit_reads(&mut |id| {
                 reads.insert(id);
             });
         }
@@ -150,9 +150,9 @@ pub(super) fn schedule_residuals<'a>(
     residuals: Vec<&'a Expr>,
     limits: GpuLimits,
 ) -> Result<JoinResiduals<'a>> {
-    let mut reads = HashSet::from([key]);
+    let mut reads = HashSet::from([key].map(Read::Column));
     for expr in filters.iter().chain(&residuals) {
-        expr.visit_columns(&mut |id| {
+        expr.visit_reads(&mut |id| {
             reads.insert(id);
         });
     }
@@ -174,7 +174,7 @@ pub(super) fn schedule_residuals<'a>(
     reads.clear();
     for expr in residuals {
         let mut columns = HashSet::new();
-        expr.visit_columns(&mut |id| {
+        expr.visit_reads(&mut |id| {
             columns.insert(id);
         });
         ensure!(

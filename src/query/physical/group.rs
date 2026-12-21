@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     DataType, IntegerType,
-    query::logical::ColumnId,
+    query::{expr::Read, logical::ColumnId},
     storage::{Column, ColumnDomain, ColumnStorage},
 };
 
@@ -106,7 +106,7 @@ impl<'a> GroupPlanner<'a> {
             let (column, buffer) = context.stored_key(id)?;
             check_key(column)?;
             columns.push(column);
-            reads.insert(buffer);
+            reads.insert(Read::Column(buffer));
 
             if projected.contains(&id) {
                 key_reads.insert(buffer);

@@ -63,7 +63,7 @@ impl Reduction {
 
 // Each cross product plus its carry fits in a u32. For a negative factor,
 // sign extension subtracts the other factor from the high word.
-const WIDE_PRODUCT: &str = "
+pub(in crate::compiler) const WIDE_PRODUCT: &str = "
 fn wide_product(a: u32, b: u32, is_signed: bool) -> vec2u {
     let a0 = a & 0xffffu;
     let a1 = a >> 16u;

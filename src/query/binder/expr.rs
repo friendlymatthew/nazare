@@ -303,7 +303,11 @@ fn bind_date(text: &str) -> Result<Expr> {
     Ok(Expr::Literal(date.into()))
 }
 
-fn bind_binary(op: &ast::BinaryOperator, mut left: Expr, mut right: Expr) -> Result<Expr> {
+pub(super) fn bind_binary(
+    op: &ast::BinaryOperator,
+    mut left: Expr,
+    mut right: Expr,
+) -> Result<Expr> {
     use ast::BinaryOperator as Sql;
 
     let op = match op {

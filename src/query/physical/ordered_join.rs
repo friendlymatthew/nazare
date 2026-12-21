@@ -6,7 +6,11 @@ use super::{
 };
 use crate::{
     gpu::GpuLimits,
-    query::{expr::Expr, logical::ColumnId, optimizer::selectivity},
+    query::{
+        expr::{Expr, Read},
+        logical::ColumnId,
+        optimizer::selectivity,
+    },
 };
 use anyhow::Result;
 use std::collections::HashSet;
@@ -51,10 +55,10 @@ impl Candidate<'_, '_> {
         }
 
         let join = self.join;
-        let mut reads = HashSet::from([join.build_key, join.probe_key]);
-        reads.extend(join.columns.iter().copied());
+        let mut reads = HashSet::from([join.build_key, join.probe_key].map(Read::Column));
+        reads.extend(join.columns.iter().copied().map(Read::Column));
         for expr in &join.build_predicates {
-            expr.visit_columns(&mut |id| {
+            expr.visit_reads(&mut |id| {
                 reads.insert(id);
             });
         }
@@ -89,20 +93,23 @@ impl Candidate<'_, '_> {
             return Ok(None);
         }
 
-        let mut reads = HashSet::from([join.probe_key]);
+        let mut reads = HashSet::from([join.probe_key].map(Read::Column));
         for expr in input.predicates.iter().chain(&input.expressions) {
-            expr.visit_columns(&mut |id| {
+            expr.visit_reads(&mut |id| {
                 reads.insert(id);
             });
         }
-        if reads.iter().any(|&id| probe.column(id).is_none()) {
+        if reads
+            .iter()
+            .any(|&read| matches!(read, Read::Column(id) if probe.column(id).is_none()))
+        {
             return Ok(None);
         }
         let (output, projected) = projection(keys, outputs)?;
-        reads.insert(join.build_key);
-        reads.extend(projected.iter().copied());
+        reads.insert(Read::Column(join.build_key));
+        reads.extend(projected.iter().copied().map(Read::Column));
         for expr in join.probe_predicates.iter().chain(&join.build_predicates) {
-            expr.visit_columns(&mut |id| {
+            expr.visit_reads(&mut |id| {
                 reads.insert(id);
             });
         }

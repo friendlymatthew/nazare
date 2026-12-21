@@ -10,6 +10,7 @@ mod project;
 mod range;
 mod relation;
 mod scan;
+mod subquery;
 
 #[cfg(test)]
 mod snapshot;

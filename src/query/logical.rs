@@ -111,6 +111,11 @@ pub struct JoinKey {
 
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
+    /// Independent inputs, in dependency order. Predicates refer to these by slot.
+    WithInputs {
+        inputs: Vec<(SubqueryKind, LogicalPlan)>,
+        body: Box<LogicalPlan>,
+    },
     Limit {
         input: Box<LogicalPlan>,
         count: u32,
@@ -149,6 +154,12 @@ pub enum LogicalPlan {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubqueryKind {
+    Membership,
+    Scalar,
+}
+
 impl LogicalPlan {
     /// visit output fields in order until the visitor breaks
     pub fn visit_outputs<'a, B>(
@@ -156,6 +167,7 @@ impl LogicalPlan {
         visitor: &mut dyn FnMut(&'a LogicalField) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         match self {
+            Self::WithInputs { body, .. } => body.visit_outputs(visitor),
             Self::InnerJoin {
                 left,
                 right,

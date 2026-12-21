@@ -4,6 +4,7 @@ mod expr;
 mod join;
 mod numeric;
 mod order;
+mod subquery;
 
 pub use bind::Binder;
 

@@ -18,6 +18,7 @@ pub struct PhysicalPlan<'a> {
     pub pipelines: Vec<Pipeline<'a>>,
     /// The pipeline whose relation is returned to the caller.
     pub root: PipelineId,
+    pub(crate) inputs: Vec<(super::SubqueryLayout, PhysicalPlan<'a>)>,
     pub(crate) late_text: Vec<super::LateText<'a>>,
 }
 

@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{
     gpu::{GpuLimits, RawBuffer},
-    query::{expr::Expr, logical::ColumnId},
+    query::{
+        expr::{Expr, Read},
+        logical::ColumnId,
+    },
     storage::ColumnBuffers,
 };
 
@@ -145,12 +148,17 @@ impl<'a> SchedulingContext<'a> {
         Ok(grid)
     }
 
-    fn reads(&self, expr: &Expr, inputs: &mut HashSet<usize>) {
-        expr.visit_columns(&mut |id| {
-            if let Some(definition) = self.definitions.get(&id) {
-                self.reads(definition, inputs);
-            } else if let Some(buffer) = self.sources[&id].binding {
-                inputs.insert(buffer);
+    fn reads(&self, expr: &Expr, inputs: &mut HashSet<Read<usize>>) {
+        expr.visit_reads(&mut |read| match read {
+            Read::Column(id) => {
+                if let Some(definition) = self.definitions.get(&id) {
+                    self.reads(definition, inputs);
+                } else if let Some(buffer) = self.sources[&id].binding {
+                    inputs.insert(Read::Column(buffer));
+                }
+            }
+            Read::Input(slot, kind) => {
+                inputs.insert(Read::Input(slot, kind));
             }
         });
     }
@@ -162,7 +170,7 @@ impl<'a> SchedulingContext<'a> {
         build: bool,
     ) -> Result<bool> {
         let (_, binding) = self.stored_key(key)?;
-        let mut reads = HashSet::from([binding]);
+        let mut reads = HashSet::from([Read::Column(binding)]);
         for predicate in predicates {
             self.reads(predicate, &mut reads);
         }
@@ -176,7 +184,7 @@ impl<'a> SchedulingContext<'a> {
         &self,
         input: &AggregateInput<'_>,
         states: &AccumulatorSet,
-    ) -> HashSet<usize> {
+    ) -> HashSet<Read<usize>> {
         let mut reads = HashSet::new();
         for expr in input.predicates.iter().chain(&input.expressions) {
             self.reads(expr, &mut reads);
@@ -184,7 +192,7 @@ impl<'a> SchedulingContext<'a> {
 
         for state in states.as_slice() {
             if let Accumulator::CountValid(id) = state {
-                reads.extend(self.sources[id].binding);
+                reads.extend(self.sources[id].binding.map(Read::Column));
             }
         }
         reads
@@ -314,7 +322,7 @@ impl SchedulingContext<'_> {
 
                     match source {
                         ColumnBuffers::Words(buffer, _) => {
-                            copies.push((id, HashSet::from([buffer])))
+                            copies.push((id, HashSet::from([Read::Column(buffer)])))
                         }
                         ColumnBuffers::Text(..) => text.push(id),
                     }
@@ -414,7 +422,7 @@ impl<'plan> ProjectionSchedule<'plan> {
         grid: Grid,
         budget: usize,
         selection: Option<Selection>,
-        writes: Vec<(WriteId, HashSet<usize>)>,
+        writes: Vec<(WriteId, HashSet<Read<usize>>)>,
     ) -> Result<()> {
         let fixed = if selection.is_some() { 3 } else { 1 };
         let mut inputs = HashSet::new();

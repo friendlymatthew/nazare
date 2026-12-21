@@ -126,7 +126,8 @@ pub(super) fn build_table(
         plan.lookup.buckets as u64 <= compiler.limits.max_storage_buffer_bytes / 4,
         "join lookup exceeds storage buffer limit"
     );
-    let build_context = PipelineContext::new(build, compiler.context.definitions);
+    let build_context =
+        PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
     let table = compiler.zeroed_scratch(plan.lookup.buckets as u64 * 4);
     let mut insert = KernelBuilder::new(Grid::block(build.rows.capacity))?;
     insert.guard_rows(build.rows.count)?;
@@ -274,7 +275,8 @@ pub(super) fn compile(
         },
     };
     if capacity == 0 {
-        let build_context = PipelineContext::new(build, compiler.context.definitions);
+        let build_context =
+            PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
         expr::validate(&build_context, &plan.build_predicates)?;
         expr::validate(&compiler.context, &plan.probe_predicates)?;
         match &plan.residuals {

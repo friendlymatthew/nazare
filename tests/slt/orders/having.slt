@@ -1,0 +1,74 @@
+# A hidden SUM determines membership but must not become a second IN column.
+# Quantity 10 occurs twice and totals exactly 20.
+query I
+SELECT id FROM orders WHERE quantity IN
+  (SELECT quantity FROM orders GROUP BY quantity HAVING sum(quantity) > 20)
+ORDER BY id;
+----
+6
+
+query I
+SELECT id FROM orders WHERE quantity IN
+  (SELECT quantity FROM orders GROUP BY quantity HAVING sum(quantity) >= 20)
+ORDER BY id;
+----
+3
+4
+6
+7
+
+# Two copies of the key in the inner input must not multiply outer rows.
+query I
+SELECT id FROM orders WHERE quantity IN
+  (SELECT quantity FROM orders WHERE quantity = 10) ORDER BY id;
+----
+4
+7
+
+query I
+SELECT count(*) FROM orders WHERE id IN
+  (SELECT quantity FROM orders GROUP BY quantity HAVING sum(quantity) > 25);
+----
+0
+
+# The threshold is 0.05, so the two 0.05 groups do not pass.
+query IN
+SELECT id, sum(discount) AS amount FROM orders GROUP BY id
+HAVING sum(discount) > (SELECT sum(discount) * 0.1000 FROM orders WHERE id = 10)
+ORDER BY amount DESC, id;
+----
+10 0.50
+9 0.10
+8 0.08
+6 0.07
+7 0.07
+5 0.06
+
+# NULL on an empty scalar input must not be treated as zero.
+query I
+SELECT id FROM orders GROUP BY id
+HAVING sum(quantity) > (SELECT sum(quantity) FROM orders WHERE id > 10);
+----
+
+# Signed products on both sides, including equality with a negative threshold.
+query I
+SELECT id FROM orders GROUP BY id
+HAVING sum(quantity - 10) <= (SELECT sum(quantity - 10) * 0.5 FROM orders WHERE id = 5)
+ORDER BY id;
+----
+1
+5
+8
+
+# The scalar input feeds a grouped membership input. The qualifying
+# quantities are 10 (total 20), 20 and 25, including both threshold ties.
+query I
+SELECT id FROM orders WHERE quantity IN (
+  SELECT quantity FROM orders GROUP BY quantity
+  HAVING sum(quantity) >= (SELECT sum(quantity) FROM orders WHERE id = 3)
+) ORDER BY id;
+----
+3
+4
+6
+7

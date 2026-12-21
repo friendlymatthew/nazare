@@ -115,6 +115,35 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
             return Ok(value);
         }
         Expr::Unary {
+            op: UnaryOp::InSet(slot),
+            expr,
+            ..
+        } => {
+            let value = lower_word(expr, context, kernel)?;
+            return super::subquery::contains(context, kernel, *slot, value);
+        }
+        Expr::Unary {
+            op:
+                UnaryOp::CompareScalar {
+                    slot,
+                    op,
+                    left_factor,
+                    right_factor,
+                },
+            expr,
+            ..
+        } => {
+            let value = wide_integer(expr, context, kernel)?;
+            return super::subquery::compare(
+                context,
+                kernel,
+                *slot,
+                *op,
+                value,
+                [*left_factor, *right_factor],
+            );
+        }
+        Expr::Unary {
             op: UnaryOp::Year,
             expr,
             ..

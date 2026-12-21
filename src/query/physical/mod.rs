@@ -12,6 +12,8 @@ mod projection;
 mod schedule;
 mod scheduler;
 mod schema;
+mod subquery;
+pub(crate) use subquery::SubqueryLayout;
 mod validate;
 
 #[cfg(test)]

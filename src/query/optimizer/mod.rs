@@ -59,6 +59,7 @@ pub fn optimizer(mut plan: LogicalPlan) -> LogicalPlan {
 // fold direct column references into scans from the bottom up
 fn eliminate_projection(plan: &mut LogicalPlan) {
     let (input, assignments) = match plan {
+        LogicalPlan::WithInputs { body, .. } => return eliminate_projection(body),
         LogicalPlan::Scan { .. } => return,
         LogicalPlan::InnerJoin { left, right, .. } => {
             eliminate_projection(left);
@@ -144,6 +145,13 @@ fn eliminate_projection(plan: &mut LogicalPlan) {
 fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: bool) -> LogicalPlan {
     use LogicalPlan::*;
     match plan {
+        WithInputs { inputs, body } => WithInputs {
+            inputs: inputs
+                .into_iter()
+                .map(|(kind, plan)| (kind, optimizer(plan)))
+                .collect(),
+            body: Box::new(prune_columns(*body, required, ordered)),
+        },
         OrderBy { input, keys } => {
             if !ordered {
                 return prune_columns(*input, required, false);
