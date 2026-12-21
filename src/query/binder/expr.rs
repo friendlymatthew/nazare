@@ -32,6 +32,26 @@ pub(super) fn resolve_column<'a>(input: &'a LogicalPlan, name: &str) -> Result<&
     found.with_context(|| format!("unknown column {name}"))
 }
 
+pub(super) fn find_table<'a>(input: &'a LogicalPlan, table: &str) -> Option<&'a LogicalPlan> {
+    match input {
+        LogicalPlan::Scan { qualifier, .. } | LogicalPlan::Cte { qualifier, .. }
+            if qualifier == table =>
+        {
+            Some(input)
+        }
+        LogicalPlan::InnerJoin {
+            left,
+            distinct_right: true,
+            ..
+        } => find_table(left, table),
+        LogicalPlan::InnerJoin { left, right, .. } => {
+            find_table(left, table).or_else(|| find_table(right, table))
+        }
+        LogicalPlan::Filter { input, .. } => find_table(input, table),
+        _ => None,
+    }
+}
+
 pub(super) fn column_expr<'a>(
     input: &'a LogicalPlan,
     expr: &ast::Expr,
@@ -42,27 +62,8 @@ pub(super) fn column_expr<'a>(
             let [table, name] = parts.as_slice() else {
                 bail!("expected table.column")
             };
-            fn find<'a>(input: &'a LogicalPlan, table: &str) -> Option<&'a LogicalPlan> {
-                match input {
-                    LogicalPlan::Scan { qualifier, .. } | LogicalPlan::Cte { qualifier, .. }
-                        if qualifier == table =>
-                    {
-                        Some(input)
-                    }
-                    LogicalPlan::InnerJoin {
-                        left,
-                        distinct_right: true,
-                        ..
-                    } => find(left, table),
-                    LogicalPlan::InnerJoin { left, right, .. } => {
-                        find(left, table).or_else(|| find(right, table))
-                    }
-                    LogicalPlan::Filter { input, .. } => find(input, table),
-                    _ => None,
-                }
-            }
             resolve_column(
-                find(input, &table.value).context("unknown table qualifier")?,
+                find_table(input, &table.value).context("unknown table qualifier")?,
                 &name.value,
             )
         }
@@ -92,16 +93,11 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             let Expr::Literal(ScalarValue::Utf8(pattern)) = bind_expr(pattern, input)? else {
                 bail!("LIKE requires a literal pattern");
             };
-            let literal = pattern.strip_suffix('%').context("expected a trailing %")?;
-            let (op, literal) = match literal.strip_prefix('%') {
-                Some(s) => (BinaryOp::Contains, s),
-                None => (BinaryOp::StartsWith, literal),
-            };
-            ensure!(!literal.contains(['%', '_']), "unsupported LIKE wildcard");
+            ensure!(!pattern.contains('_'), "unsupported LIKE wildcard");
             let test = Expr::binary(
                 Expr::from(column),
-                op,
-                Expr::Literal(ScalarValue::Utf8(literal.into())),
+                BinaryOp::Like,
+                Expr::Literal(ScalarValue::Utf8(pattern)),
                 DataType::Boolean,
             );
             Ok(if *negated {
@@ -428,11 +424,9 @@ mod tests {
     }
 
     #[test]
-    fn like_rejects_non_prefix_patterns_and_non_text_inputs() -> Result<()> {
+    fn like_rejects_unsupported_patterns_and_non_text_inputs() -> Result<()> {
         let catalog = date_catalog()?;
         for expr in [
-            "label LIKE '%suffix'",
-            "label LIKE 'a%b%'",
             "label LIKE 'a_%'",
             "label LIKE label",
             "ship_date LIKE '1994%'",

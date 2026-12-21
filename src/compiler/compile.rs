@@ -290,6 +290,9 @@ fn compile_into(
                 let source = scans.register(text.column, compiler.resources)?;
                 super::project::gather_text(&mut compiler, &mut result, text, source.layout)?;
             }
+            result
+                .columns
+                .retain(|c| !plan.late_text.iter().any(|t| t.hidden_key && t.key == c.id));
         }
         relations[i] = Some(result);
     }

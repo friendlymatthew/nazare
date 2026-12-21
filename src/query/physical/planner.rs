@@ -486,7 +486,14 @@ impl<'a> PhysicalPlanner<'a> {
                 base = input;
             }
             let pipeline = match base {
-                LogicalPlan::Aggregate { .. } => self.plan_node(base)?,
+                LogicalPlan::Aggregate {
+                    input,
+                    keys,
+                    outputs,
+                } => {
+                    let rows = self.plan_join_tree(input, pipelines, schemas, relations)?;
+                    self.plan_aggregate(rows, keys, outputs)?
+                }
                 LogicalPlan::Cte { slot, columns, .. } => {
                     Self::cte_reference(*slot, columns, relations)?
                 }
@@ -611,7 +618,7 @@ impl<'a> PhysicalPlanner<'a> {
                 input,
                 keys,
                 outputs,
-            } => self.plan_aggregate(input, keys, outputs),
+            } => self.plan_aggregate(self.plan_rows(input)?, keys, outputs),
             _ => {
                 let mut rows = self.plan_rows(node)?;
                 let output = self.materialize(&mut rows)?;
@@ -659,11 +666,10 @@ impl<'a> PhysicalPlanner<'a> {
 
     fn plan_aggregate(
         &self,
-        input: &'a LogicalPlan,
+        mut rows: Rows<'a>,
         keys: &'a [ColumnId],
         outputs: &'a [AggregateOutput],
     ) -> Result<Pipeline<'a>> {
-        let mut rows = self.plan_rows(input)?;
         let aggregate = AggregatePlanner::new(keys, &mut rows).plan(
             outputs,
             self.grouping,

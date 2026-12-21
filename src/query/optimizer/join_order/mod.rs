@@ -311,7 +311,21 @@ fn join_root(plan: &mut LogicalPlan) -> Option<&mut LogicalPlan> {
 /// checks real lookup domains, storage limits and the final join strategy.
 pub fn reorder_joins(plan: &LogicalPlan, catalog: &Catalog) -> Option<LogicalPlan> {
     let mut alternative = plan.clone();
-    let root = join_root(&mut alternative)?;
+    reorder_tree(&mut alternative, catalog)?;
+    Some(alternative)
+}
+
+fn reorder_tree(plan: &mut LogicalPlan, catalog: &Catalog) -> Option<()> {
+    let root = join_root(plan)?;
+    // A grouped lookup is a boundary. Order the joins on either side
+    // independently without moving predicates through the aggregate.
+    if let LogicalPlan::InnerJoin { left, right, .. } = root
+        && matches!(right.as_ref(), LogicalPlan::Aggregate { .. })
+    {
+        let outer = reorder_tree(left, catalog);
+        let inner = reorder_tree(right, catalog);
+        return outer.or(inner);
+    }
     let LogicalPlan::InnerJoin { columns, .. } = &*root else {
         unreachable!()
     };
@@ -319,7 +333,7 @@ pub fn reorder_joins(plan: &LogicalPlan, catalog: &Catalog) -> Option<LogicalPla
     graph.collect(root, catalog)?;
     let order = graph.choose()?;
     *root = graph.rebuild(order, columns);
-    Some(alternative)
+    Some(())
 }
 
 #[cfg(test)]

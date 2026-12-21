@@ -145,6 +145,14 @@ fn slt() -> Result<()> {
         ])?,
     )?;
     catalog.register(
+        "vendors",
+        Table::new([
+            integer("code", &[1, 2, 3])?,
+            Column::upload_utf8(&gpu, "title", &["A", "B", "李"])?,
+            Column::upload_utf8(&gpu, "note", &["north", "west", "east"])?,
+        ])?,
+    )?;
+    catalog.register(
         "sales",
         Table::new([
             integer("sku", &[1, 1, 1, 2, 2, 3, 3])?,

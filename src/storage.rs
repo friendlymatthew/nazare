@@ -504,6 +504,11 @@ impl Column {
             gpu.upload_buffer(&offsets)?,
             gpu.upload_buffer(&bytes)?,
         )?;
+        // Strict lexical order makes a dense row key an equivalent sort key.
+        if values.windows(2).all(|pair| pair[0] < pair[1]) {
+            column.ordered = true;
+            column.unique = true;
+        }
         column.max_text_bytes = values.iter().map(|s| s.len()).max().unwrap_or(0);
         Ok(column)
     }

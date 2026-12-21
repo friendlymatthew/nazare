@@ -43,7 +43,7 @@ pub(in crate::query) fn estimate(
         let value = match value {
             // Pattern frequencies are unknown. Retain the full cardinality
             // estimate so these filters do not prevent join enumeration.
-            ScalarValue::Utf8(_) if matches!(op, BinaryOp::StartsWith | BinaryOp::Contains) => {
+            ScalarValue::Utf8(_) if matches!(op, BinaryOp::Like) => {
                 continue;
             }
             ScalarValue::Utf8(_) if op == BinaryOp::Equal => {

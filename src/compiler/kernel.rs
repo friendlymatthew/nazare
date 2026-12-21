@@ -12,6 +12,45 @@ pub(super) enum Access {
     Atomic,
 }
 
+/// Percent wildcards divide a pattern into ordered, non-overlapping literals.
+/// Only the first and last literals may be anchored to a row boundary.
+pub(super) struct LikePattern<'a> {
+    parts: Vec<&'a str>,
+    prefix: bool,
+    suffix: bool,
+}
+
+impl<'a> LikePattern<'a> {
+    pub fn new(pattern: &'a str) -> Self {
+        Self {
+            parts: pattern.split('%').filter(|s| !s.is_empty()).collect(),
+            prefix: !pattern.starts_with('%'),
+            suffix: !pattern.ends_with('%'),
+        }
+    }
+
+    pub fn matches(&self, mut text: &str) -> bool {
+        for (i, part) in self.parts.iter().enumerate() {
+            let prefix = i == 0 && self.prefix;
+            if i + 1 == self.parts.len() && self.suffix {
+                return if prefix {
+                    text == *part
+                } else {
+                    text.ends_with(part)
+                };
+            }
+            let Some(pos) = text.find(part) else {
+                return false;
+            };
+            if prefix && pos != 0 {
+                return false;
+            }
+            text = &text[pos + part.len()..];
+        }
+        !self.suffix || text.is_empty()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct KernelBuilder {
     grid: Grid,
@@ -178,34 +217,49 @@ impl KernelBuilder {
         offsets: BufferId,
         values: BufferId,
         row: &str,
-        pattern: &str,
-        contains: bool,
+        pattern: &LikePattern<'_>,
     ) -> Result<String> {
-        if pattern.is_empty() {
-            return Ok("true".into());
-        }
         let offsets = self.bind(offsets, Access::Read)?;
+        if pattern.parts.is_empty() {
+            return Ok(if pattern.suffix {
+                format!("({offsets}[{row}] == {offsets}[{row} + 1u])")
+            } else {
+                "true".into()
+            });
+        }
         let byte = self.load_at(values, 8, "(pos + i)")?;
-        let start = self.parameters.len();
-        self.parameters.extend(pattern.bytes().map(u32::from));
-        let len = pattern.len();
-        let name = format!("text_match_{start}");
-        // UTF-8 literals can only start at a code point boundary in valid UTF-8.
-        self.include(&format!(
-            "
-        fn {name}(r: u32) -> bool {{
-            let begin = {offsets}[r];
-            let end = {offsets}[r + 1u];
-            if end - begin < {len}u {{ return false; }}
-            let last = select(begin, end - {len}u, {contains});
-            for (var pos = begin; pos <= last; pos++) {{
-                var i = 0u;
-                while i < {len}u && {byte} == params[{start}u + i] {{ i++; }}
-                if i == {len}u {{ return true; }}
-            }}
-            return false;
-        }}"
-        ));
+        let name = format!("text_match_{}", self.parameters.len());
+        let mut code = format!(
+            "fn {name}(r: u32) -> bool {{
+            var cursor = {offsets}[r];
+            let end = {offsets}[r + 1u];"
+        );
+        for (index, part) in pattern.parts.iter().enumerate() {
+            let start = self.parameters.len();
+            self.parameters.extend(part.bytes().map(u32::from));
+            let len = part.len();
+            let prefix = index == 0 && pattern.prefix;
+            let suffix = index + 1 == pattern.parts.len() && pattern.suffix;
+            // A UTF-8 literal can only start at a code point boundary.
+            writeln!(
+                code,
+                "{{
+                if end - cursor < {len}u {{ return false; }}
+                var pos = select(cursor, end - {len}u, {suffix});
+                let last = select(end - {len}u, cursor, {prefix});
+                loop {{
+                    if pos > last {{ return false; }}
+                    var i = 0u;
+                    while i < {len}u && {byte} == params[{start}u + i] {{ i++; }}
+                    if i == {len}u {{ cursor = pos + i; break; }}
+                    pos++;
+                }}
+            }}"
+            )
+            .unwrap();
+        }
+        code.push_str("return true; }");
+        self.include(&code);
         Ok(format!("{name}({row})"))
     }
 
@@ -372,6 +426,29 @@ pub(super) fn validate(dispatch: &Dispatch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn like_respects_anchors_and_non_overlapping_segments() {
+        for (pattern, text, expected) in [
+            ("", "", true),
+            ("", "x", false),
+            ("%%", "", true),
+            ("abc", "abcd", false),
+            ("a%%b", "ab", true),
+            ("a%b", "aabx", false),
+            ("%ab%bc%", "abc", false),
+            ("%ab%bc%", "abbc", true),
+            ("%é%李", "café 李", true),
+            ("ab%ab", "abxabxab", true),
+            ("ab%ab", "ab", false),
+        ] {
+            assert_eq!(
+                LikePattern::new(pattern).matches(text),
+                expected,
+                "{text:?} LIKE {pattern:?}"
+            );
+        }
+    }
+
     #[test]
     fn bitmap_shader_reuses_bindings_and_keeps_values_out_of_source() -> Result<()> {
         let build = |rows, cutoff| {

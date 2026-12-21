@@ -186,7 +186,8 @@ impl<'a> Binder<'a> {
         let plan = self.try_bind_from(&select.from, select.selection.as_ref())?;
 
         if !group.is_empty() || aggregate::has_aggregate(&select.projection) {
-            let aggregate = self.try_bind_aggregate(plan, group, &select.projection)?;
+            let aggregate =
+                self.try_bind_aggregate(plan, group, &select.projection, select.having.is_none())?;
             return match &select.having {
                 Some(condition) => self.bind_having(aggregate, condition),
                 None => Ok(aggregate),
@@ -201,12 +202,26 @@ impl<'a> Binder<'a> {
         input: LogicalPlan,
         group: &[ast::Expr],
         items: &[ast::SelectItem],
+        allow_distinct: bool,
     ) -> Result<LogicalPlan> {
-        let keys = aggregate::bind_keys(group, &input, items)?;
+        let fields = aggregate::bind_keys(group, &input, items)?;
+        let mut keys: Vec<_> = fields.iter().map(|f| f.id).collect();
         let mut outputs = Vec::with_capacity(items.len());
 
+        use crate::query::logical::{AggregateFunction, AggregateValue};
+        let mut distinct = None;
         for item in items {
-            let (value, field_ref) = aggregate::bind_output(item, &input, &keys)?;
+            let (value, field_ref) =
+                if let Some((arg, field)) = aggregate::distinct_count(item, &input)? {
+                    ensure!(
+                        allow_distinct && !keys.is_empty() && distinct.is_none(),
+                        "expected one grouped COUNT DISTINCT without HAVING"
+                    );
+                    distinct = Some(arg);
+                    (AggregateValue::Function(AggregateFunction::Count), field)
+                } else {
+                    aggregate::bind_output(item, &input, &keys)?
+                };
             let field = LogicalField {
                 id: self.try_allocate_column_id()?,
                 field_ref,
@@ -215,6 +230,47 @@ impl<'a> Binder<'a> {
             outputs.push(AggregateOutput { field, value });
         }
 
+        let input = if let Some(arg) = distinct {
+            ensure!(
+                outputs
+                    .iter()
+                    .filter(|out| !matches!(out.value, AggregateValue::Key(_)))
+                    .count()
+                    == 1,
+                "cannot mix distinct and other aggregates"
+            );
+            // The inner grouping discards repeated arguments. Carry only
+            // the original group columns forward with fresh output IDs.
+            let mut tuple = std::mem::take(&mut keys);
+            if !tuple.contains(&arg) {
+                tuple.push(arg);
+            }
+            let mut groups = Vec::with_capacity(fields.len());
+            for field in fields {
+                let old = field.id;
+                let id = self.try_allocate_column_id()?;
+                keys.push(id);
+                groups.push(AggregateOutput {
+                    field: LogicalField {
+                        id,
+                        field_ref: field.field_ref.clone(),
+                    },
+                    value: AggregateValue::Key(old),
+                });
+                for out in &mut outputs {
+                    if matches!(out.value, AggregateValue::Key(id) if id == old) {
+                        out.value = AggregateValue::Key(id);
+                    }
+                }
+            }
+            LogicalPlan::Aggregate {
+                keys: tuple,
+                outputs: groups,
+                input: Box::new(input),
+            }
+        } else {
+            input
+        };
         Ok(LogicalPlan::Aggregate {
             keys,
             input: Box::new(input),
@@ -284,6 +340,11 @@ impl<'a> Binder<'a> {
                 {
                     let lhs = bind_expr(left, &plan)?;
                     match op {
+                        ast::BinaryOperator::Eq
+                            if lhs.data_type().fixed_width_bytes() == Some(4) =>
+                        {
+                            plan = self.bind_group_filter(plan, lhs, op, query)?
+                        }
                         ast::BinaryOperator::Lt | ast::BinaryOperator::Gt => {
                             plan = self.bind_group_filter(plan, lhs, op, query)?
                         }

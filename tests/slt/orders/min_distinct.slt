@@ -1,0 +1,86 @@
+# Two sellers tie on day 1. SKU 3 has no eligible group.
+query ITT
+SELECT sku, title, note FROM sales JOIN vendors ON seller = code
+WHERE day = (SELECT min(t.day) FROM sales t, vendors v
+             WHERE t.sku = sales.sku AND t.seller = v.code
+               AND v.code <= 2 AND t.day < 2)
+ORDER BY title DESC, sku LIMIT 8;
+----
+1 B west
+1 A north
+2 A north
+
+# Seller 2 has the cheapest quote for SKU 2 but cannot set the minimum.
+query IN
+SELECT sku, qty FROM sales s
+WHERE qty = (SELECT min(t.qty) FROM sales t JOIN vendors v ON t.seller = v.code
+             WHERE t.sku = s.sku AND v.code = 1)
+ORDER BY sku;
+----
+1 4.00
+2 2.01
+
+# Two sales by the same seller count once per group.
+query II
+SELECT sku, count(DISTINCT seller) AS n FROM sales
+GROUP BY sku ORDER BY n DESC, sku;
+----
+1 2
+2 2
+3 1
+
+statement error cannot mix
+SELECT sku, count(DISTINCT seller), count(*) FROM sales GROUP BY sku;
+
+# Empty input, duplicate membership values and probes beyond the bitmap.
+query I
+SELECT count(*) FROM offers WHERE vendor NOT IN
+  (SELECT seller FROM sales WHERE day > 3);
+----
+6
+
+query I
+SELECT code FROM vendors WHERE code NOT IN
+  (SELECT seller FROM sales WHERE sku = 3) ORDER BY code;
+----
+1
+3
+
+# A nullable global minimum cannot be used as a non-null exclusion set.
+statement error nullable IN
+SELECT code FROM vendors WHERE code NOT IN
+  (SELECT min(seller) FROM sales WHERE day > 3);
+
+statement error nullable
+SELECT x FROM (SELECT min(seller) AS x FROM sales WHERE day > 3) t
+WHERE x NOT IN (SELECT code FROM vendors);
+
+# Ordered, non-overlapping wildcard matches on variable and dictionary text.
+query T
+SELECT label FROM offers WHERE label LIKE '%for%green%';
+----
+forest green
+
+query I
+SELECT count(*) FROM offers WHERE label LIKE '%green%forest%';
+----
+0
+
+query I
+SELECT count(*) FROM offers WHERE label LIKE '%gre%een%';
+----
+0
+
+query T
+SELECT label FROM offers WHERE label LIKE '%green' AND label NOT LIKE 'forest%'
+ORDER BY label;
+----
+green
+égreen
+
+query T
+SELECT kind FROM parts WHERE kind LIKE '%RO%O%' AND kind NOT LIKE '%1'
+ORDER BY kind;
+----
+PROMO
+PROMO 32

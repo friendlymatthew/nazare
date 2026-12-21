@@ -18,6 +18,7 @@ mod worker;
 
 const QUERIES: &[(u32, &str, &str)] = &[
     (1, include_str!("queries/tpch/q1.sql"), "lineitem"),
+    (2, include_str!("queries/tpch/q2.sql"), "partsupp"),
     (3, include_str!("queries/tpch/q3.sql"), "lineitem"),
     (4, include_str!("queries/tpch/q4.sql"), "lineitem"),
     (5, include_str!("queries/tpch/q5.sql"), "lineitem"),
@@ -30,6 +31,7 @@ const QUERIES: &[(u32, &str, &str)] = &[
     (12, include_str!("queries/tpch/q12.sql"), "lineitem"),
     (14, include_str!("queries/tpch/q14.sql"), "lineitem"),
     (15, include_str!("queries/tpch/q15.sql"), "lineitem"),
+    (16, include_str!("queries/tpch/q16.sql"), "partsupp"),
     (17, include_str!("queries/tpch/q17.sql"), "lineitem"),
     (18, include_str!("queries/tpch/q18.sql"), "lineitem"),
     (19, include_str!("queries/tpch/q19.sql"), "lineitem"),

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use super::expr::{bind_expr, column_expr};
 use crate::{
     DataType, IntegerType,
-    query::logical::{AggregateFunction, AggregateValue, ColumnId, LogicalPlan},
+    query::logical::{AggregateFunction, AggregateValue, ColumnId, LogicalField, LogicalPlan},
     storage::{Field, FieldRef},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -16,12 +16,12 @@ pub(super) fn has_aggregate(items: &[ast::SelectItem]) -> bool {
         .any(|item| aggregate_call(item).is_some() || sum_ratio(item).is_some())
 }
 
-pub(super) fn bind_keys(
+pub(super) fn bind_keys<'a>(
     group: &[ast::Expr],
-    input: &LogicalPlan,
+    input: &'a LogicalPlan,
     items: &[ast::SelectItem],
-) -> Result<Vec<ColumnId>> {
-    let mut keys = Vec::new();
+) -> Result<Vec<&'a LogicalField>> {
+    let mut keys: Vec<&LogicalField> = Vec::new();
     for expression in group {
         // Input names take precedence over SELECT aliases.
         let mut key = expression;
@@ -48,9 +48,9 @@ pub(super) fn bind_keys(
                 key = expr;
             }
         }
-        let id = column_expr(input, key)?.id;
-        if !keys.contains(&id) {
-            keys.push(id);
+        let field = column_expr(input, key)?;
+        if !keys.iter().any(|key| key.id == field.id) {
+            keys.push(field);
         }
     }
 
@@ -189,6 +189,35 @@ fn bind_ratio(expr: &ast::Expr, input: &LogicalPlan) -> Result<AggregateValue> {
     })
 }
 
+/// A single distinct count can consume a grouping by (keys, argument).
+/// Physical grouping rejects nullable keys, so each tuple contributes one.
+pub(super) fn distinct_count(
+    item: &ast::SelectItem,
+    input: &LogicalPlan,
+) -> Result<Option<(ColumnId, FieldRef)>> {
+    let Some((call, alias)) = aggregate_call(item) else {
+        return Ok(None);
+    };
+    let ast::FunctionArguments::List(args) = &call.args else {
+        return Ok(None);
+    };
+    if args.duplicate_treatment != Some(ast::DuplicateTreatment::Distinct) {
+        return Ok(None);
+    }
+    ensure!(
+        call.name.to_string().eq_ignore_ascii_case("count"),
+        "expected COUNT DISTINCT"
+    );
+    validate_modifiers(call, args)?;
+    let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg))] = args.args.as_slice() else {
+        bail!("COUNT DISTINCT requires one column")
+    };
+    let id = column_expr(input, arg)?.id;
+    let data_type = DataType::integer(IntegerType::U64, 0);
+    let name = alias.map_or_else(|| call.to_string(), |a| a.value.clone());
+    Ok(Some((id, Arc::new(Field { name, data_type }))))
+}
+
 fn aggregate_call(item: &ast::SelectItem) -> Option<(&ast::Function, Option<&ast::Ident>)> {
     match item {
         ast::SelectItem::UnnamedExpr(ast::Expr::Function(call)) => Some((call, None)),
@@ -241,6 +270,20 @@ fn has_global_input(input: &LogicalPlan) -> bool {
     }
 }
 
+fn validate_modifiers(call: &ast::Function, args: &ast::FunctionArgumentList) -> Result<()> {
+    ensure!(
+        args.clauses.is_empty()
+            && call.filter.is_none()
+            && call.over.is_none()
+            && call.null_treatment.is_none()
+            && call.within_group.is_empty()
+            && matches!(call.parameters, ast::FunctionArguments::None)
+            && !call.uses_odbc_syntax,
+        "unsupported aggregate modifier: {call}"
+    );
+    Ok(())
+}
+
 fn bind_aggregate(
     call: &ast::Function,
     input: &LogicalPlan,
@@ -255,15 +298,10 @@ fn bind_aggregate(
         matches!(
             args.duplicate_treatment,
             None | Some(ast::DuplicateTreatment::All)
-        ) && args.clauses.is_empty()
-            && call.filter.is_none()
-            && call.over.is_none()
-            && call.null_treatment.is_none()
-            && call.within_group.is_empty()
-            && matches!(call.parameters, ast::FunctionArguments::None)
-            && !call.uses_odbc_syntax,
+        ),
         "unsupported aggregate modifier: {call}"
     );
+    validate_modifiers(call, args)?;
 
     let [ast::FunctionArg::Unnamed(arg)] = args.args.as_slice() else {
         bail!("expected one aggregate argument");

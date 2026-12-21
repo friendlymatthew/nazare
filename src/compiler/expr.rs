@@ -208,25 +208,19 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
                         "(compare_scaled(times_count({lhs}, 1u, {signed}), {a}, {rhs}, {b}, {signed}) > 0)"
                     ));
                 }
-                BinaryOp::StartsWith | BinaryOp::Contains => {
+                BinaryOp::Like => {
                     let (Expr::Column { id, .. }, Expr::Literal(ScalarValue::Utf8(pattern))) =
                         (left.as_ref(), right.as_ref())
                     else {
                         bail!("expected text column and literal pattern")
                     };
                     let value = context.column(*id)?;
-                    let contains = *op == BinaryOp::Contains;
+                    let pattern = super::kernel::LikePattern::new(pattern);
                     if let Some(dictionary) = &value.dictionary {
                         let code = context.load_word(kernel, *id, kernel.source_row)?;
                         return Ok(kernel.membership(
                             &code,
-                            dictionary.values().iter().map(|s| {
-                                if contains {
-                                    s.contains(pattern.as_str())
-                                } else {
-                                    s.starts_with(pattern.as_str())
-                                }
-                            }),
+                            dictionary.values().iter().map(|s| pattern.matches(s)),
                         ));
                     }
                     let super::BufferLayout::Utf8 {
@@ -236,7 +230,7 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
                         bail!("expected UTF-8 storage")
                     };
                     let row = context.source(*id).1.unwrap_or(kernel.source_row);
-                    return kernel.text_match(offsets, values, row, pattern, contains);
+                    return kernel.text_match(offsets, values, row, &pattern);
                 }
                 BinaryOp::Add => "+",
                 BinaryOp::Subtract => "-",

@@ -1,7 +1,7 @@
 use crate::query::expr::Expr;
 use crate::{
     catalog::Catalog,
-    query::logical::{AggregateValue, ColumnId, LogicalField, LogicalPlan},
+    query::logical::{AggregateValue, Assignment, ColumnId, LogicalField, LogicalPlan},
     storage::{Column, ColumnStorage},
 };
 
@@ -11,6 +11,7 @@ pub(crate) struct LateText<'a> {
     pub position: usize,
     pub field: LogicalField,
     pub key: ColumnId,
+    pub hidden_key: bool,
     pub base: u32,
     pub column: &'a Column,
 }
@@ -53,6 +54,9 @@ impl<'a> LateText<'a> {
             ),
             _ => return vec![],
         };
+        let carry_key = matches!(input.as_ref(), LogicalPlan::Projection { .. })
+            && matches!(source.as_ref(), LogicalPlan::InnerJoin { .. });
+        let mut hidden = Vec::new();
         let mut late = Vec::new();
         let mut scans = vec![source.as_ref()];
         while let Some(node) = scans.pop() {
@@ -67,7 +71,7 @@ impl<'a> LateText<'a> {
             let Some(table) = catalog.table_by_id(*table) else {
                 continue;
             };
-            // Only a projected, ordered, gap-free unique integer key from
+            // Only an ordered, gap-free unique integer key from
             // this very scan proves both dependency and key-to-row mapping.
             let mapping = columns.iter().find_map(|scan| {
                 let key = &table.columns()[scan.source_index];
@@ -81,31 +85,58 @@ impl<'a> LateText<'a> {
                 if domain.max - domain.min + 1 != table.row_count() as i128 {
                     return None;
                 }
-                let (_, _, field) = projected.iter().find(|(_, id, _)| *id == scan.output.id)?;
-                Some((field.id, domain.min as u32))
+                let visible = projected.iter().find(|(_, id, _)| *id == scan.output.id);
+                // A projection can carry an extra row key. Adding a key
+                // to a GROUP BY could split a group, so never do that.
+                if !carry_key && visible.is_none() {
+                    return None;
+                }
+                Some((
+                    &scan.output,
+                    visible.map(|(_, _, f)| f.id),
+                    domain.min as u32,
+                ))
             });
-            let Some((key, base)) = mapping else { continue };
+            let Some((source_key, visible, base)) = mapping else {
+                continue;
+            };
+            let key = visible.unwrap_or(source_key.id);
+            let before = late.len();
             for scan in columns {
                 let column = &table.columns()[scan.source_index];
                 if !matches!(column.storage(), ColumnStorage::VariableWidth { .. }) {
                     continue;
                 }
                 let id = scan.output.id;
-                if projected
-                    .iter()
-                    .any(|(_, src, f)| *src == id && order.iter().any(|k| k.column == f.id))
+                // Keep all aliases together. A non-unique string needs
+                // its actual value for sorting, including ties.
+                let aliases = projected.iter().filter(|(_, src, _)| *src == id);
+                if (!column.ordered() || !column.unique)
+                    && aliases
+                        .clone()
+                        .any(|(_, _, field)| order.iter().any(|k| k.column == field.id))
                 {
                     continue;
                 }
-                for &(position, _, field) in projected.iter().filter(|(_, src, _)| *src == id) {
+                for &(position, _, field) in aliases {
+                    for k in order.iter_mut().filter(|k| k.column == field.id) {
+                        k.column = key;
+                    }
                     late.push(Self {
                         position,
                         field: field.clone(),
                         key,
+                        hidden_key: visible.is_none(),
                         base,
                         column,
                     });
                 }
+            }
+            if visible.is_none() && late.len() != before {
+                hidden.push(Assignment {
+                    output: source_key.clone(),
+                    expr: Expr::from(source_key),
+                });
             }
         }
         late.sort_by_key(|t| t.position);
@@ -122,7 +153,8 @@ impl<'a> LateText<'a> {
                 });
             }
             LogicalPlan::Projection { assignments, .. } => {
-                assignments.retain(|a| !late.iter().any(|t| t.field.id == a.output.id))
+                assignments.retain(|a| !late.iter().any(|t| t.field.id == a.output.id));
+                assignments.extend(hidden);
             }
             _ => unreachable!(),
         }

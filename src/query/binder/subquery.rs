@@ -22,7 +22,7 @@ impl Binder<'_> {
         let ast::Expr::In {
             expr,
             target: ast::InTarget::Subquery(query),
-            negated: false,
+            negated,
             global: false,
         } = term
         else {
@@ -53,10 +53,21 @@ impl Binder<'_> {
         );
         let slot = self.inputs.len();
         self.inputs.push((SubqueryKind::Membership, inner));
-        Ok(Expr::Unary {
+        // SubqueryLayout rejects nullable keys and row planning rejects
+        // nullable probes. Only then is complementing membership valid.
+        let member = Expr::Unary {
             op: UnaryOp::InSet(slot),
             expr: Box::new(probe),
             result_type: DataType::Boolean,
+        };
+        Ok(if *negated {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(member),
+                result_type: DataType::Boolean,
+            }
+        } else {
+            member
         })
     }
 
@@ -173,8 +184,12 @@ impl Binder<'_> {
             bail!("expected aggregate")
         };
         ensure!(
-            keys.is_empty() && matches!(input.as_ref(), LogicalPlan::Scan { .. }),
-            "expected a global aggregate over a scan"
+            keys.is_empty()
+                && matches!(
+                    input.as_ref(),
+                    LogicalPlan::Scan { .. } | LogicalPlan::InnerJoin { .. }
+                ),
+            "expected a global aggregate over a scan or join"
         );
         let DataType::Integer { kind, scale } = lhs.data_type() else {
             bail!("expected integer comparison")
@@ -184,6 +199,11 @@ impl Binder<'_> {
             "expected a word operand"
         );
         let comparison = match (op, &outputs[0].value) {
+            (ast::BinaryOperator::Eq, AggregateValue::Function(AggregateFunction::Min(arg)))
+                if arg.data_type() == lhs.data_type() && multiplier == divisor =>
+            {
+                BinaryOp::Equal
+            }
             (ast::BinaryOperator::Lt, AggregateValue::Function(AggregateFunction::Avg(arg)))
                 if arg.data_type() == lhs.data_type() =>
             {
@@ -248,10 +268,26 @@ impl Binder<'_> {
                 (Err(_), Ok(key)) => (key, left),
                 _ => bail!("expected one local and one outer key"),
             };
-            if let ast::Expr::CompoundIdentifier(parts) = remote.as_ref()
-                && matches!(input.as_ref(),LogicalPlan::Scan { qualifier,.. } if qualifier==&parts[0].value)
-            {
-                bail!("unknown local correlation column");
+            // A local qualifier shadows the outer one even if the column
+            // is absent. An ambiguous local name must not fall back either.
+            match remote.as_ref() {
+                ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                    ensure!(
+                        super::expr::find_table(&input, &parts[0].value).is_none(),
+                        "unknown local correlation column"
+                    );
+                }
+                ast::Expr::Identifier(name) => {
+                    let found = input.visit_outputs(&mut |f| {
+                        if f.field_ref.name == name.value {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    });
+                    ensure!(found.is_continue(), "ambiguous local correlation column");
+                }
+                _ => bail!("expected an outer column"),
             }
             let probe = super::expr::column_expr(&outer, remote)?;
             keys.push(key.id);
@@ -271,7 +307,11 @@ impl Binder<'_> {
         }
         ensure!(!keys.is_empty(), "missing correlation key");
         if let Some(predicate) = Expr::combine(BinaryOp::And, local_filters) {
-            input = Box::new(LogicalPlan::Filter { input, predicate });
+            if let LogicalPlan::InnerJoin { predicates, .. } = input.as_mut() {
+                predicates.push(predicate);
+            } else {
+                input = Box::new(LogicalPlan::Filter { input, predicate });
+            }
         }
         let hidden = outputs.len();
         let groups = LogicalPlan::Aggregate {
@@ -400,8 +440,9 @@ mod tests {
             Table::new([Column::upload_fixed(&gpu, field, &[1i32])?])?,
         )?;
         for sql in [
+            "select k from t where k = (select min(a.k) from t a, t b where a.k = k)",
             "select k from t where k in (select k,k from t)",
-            "select k from t where k not in (select k from t)",
+            "select k from t where k not in (select k,k from t)",
             "select k from t where k in (select sum(k) from t)",
             "select k from t group by k having sum(k) > (select k from t)",
             "select k from t group by k having sum(k) > (select sum(k) from t group by k)",
