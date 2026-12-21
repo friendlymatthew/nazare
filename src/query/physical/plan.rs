@@ -51,6 +51,11 @@ pub enum Output<'a> {
     TopK(super::TopKSchedule),
     /// The pipeline input is the probe side. The build side has unique keys.
     Join(JoinPlan<'a>),
+    /// Probe a unique-key table inside the aggregate's input kernel.
+    DirectJoinAggregate {
+        join: JoinPlan<'a>,
+        aggregate: Box<AggregatePlan<'a>>,
+    },
     OrderedJoinAggregate {
         join: JoinPlan<'a>,
         aggregate: Box<AggregatePlan<'a>>,

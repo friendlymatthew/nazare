@@ -19,7 +19,7 @@ pub(super) enum Side {
 
 pub(super) fn key(
     kernel: &mut KernelBuilder,
-    input: &Relation,
+    context: &PipelineContext<'_>,
     plan: &JoinPlan<'_>,
     side: Side,
 ) -> Result<String> {
@@ -28,10 +28,7 @@ pub(super) fn key(
         Side::Build => plan.build_key,
         Side::Probe => plan.probe_key,
     };
-    let column = input.column(id)?;
-    let layout = column.value.stored().context("expected stored key")?.layout;
-    let (word, width) = kernel.load_fixed(layout, column.field.data_type, kernel.source_row)?;
-    ensure!(width == 1, "expected one-word key");
+    let word = context.load_word(kernel, id, kernel.source_row)?;
     let base = kernel.parameter(lookup.base);
     if lookup.removed == 0 {
         return Ok(format!("({word} - {base})"));
@@ -120,6 +117,89 @@ fn expand(
     Ok(RowCount::Computed(count))
 }
 
+pub(super) fn build_table(
+    compiler: &mut Compiler<'_>,
+    build: &Relation,
+    plan: &JoinPlan<'_>,
+) -> Result<BufferId> {
+    ensure!(
+        plan.lookup.buckets as u64 <= compiler.limits.max_storage_buffer_bytes / 4,
+        "join lookup exceeds storage buffer limit"
+    );
+    let build_context = PipelineContext::new(build, compiler.context.definitions);
+    let table = compiler.zeroed_scratch(plan.lookup.buckets as u64 * 4);
+    let mut insert = KernelBuilder::new(Grid::block(build.rows.capacity))?;
+    insert.guard_rows(build.rows.count)?;
+    if !plan.build_predicates.is_empty() {
+        let keep = expr::condition(&build_context, &plan.build_predicates, &mut insert)?;
+        insert.emit(format_args!("if !({keep}) {{ continue; }}"));
+    }
+    let bucket = key(&mut insert, &build_context, plan, Side::Build)?;
+    let lookup = insert.bind(table, Access::ReadWrite)?;
+    insert.emit(format_args!("{lookup}[{bucket}] = row + 1u;"));
+    compiler.dispatches.push(insert.finish()?);
+
+    Ok(table)
+}
+
+pub(super) struct Probe<'a> {
+    pub join: &'a JoinPlan<'a>,
+    pub table: BufferId,
+}
+
+impl Probe<'_> {
+    fn lookup(&self, context: &PipelineContext<'_>, kernel: &mut KernelBuilder) -> Result<()> {
+        let bucket = key(kernel, context, self.join, Side::Probe)?;
+        let lookup = kernel.bind(self.table, Access::Read)?;
+        let size = kernel.parameter(u32::try_from(self.join.lookup.buckets)?);
+        kernel.emit(format_args!(
+            "let bucket = {bucket};
+             if bucket < {size} {{ hit = {lookup}[bucket]; }}"
+        ));
+        Ok(())
+    }
+
+    /// Mask misses instead of returning: reduction lanes must all reach barriers.
+    pub(super) fn emit(
+        &self,
+        context: &PipelineContext<'_>,
+        kernel: &mut KernelBuilder,
+    ) -> Result<()> {
+        let JoinResiduals::Probe(predicates) = &self.join.residuals else {
+            anyhow::bail!("fused join requires single-pass residuals")
+        };
+        kernel.emit("var hit = 0u;");
+        if !self.join.probe_predicates.is_empty() {
+            let keep = expr::condition(context, &self.join.probe_predicates, kernel)?;
+            kernel.emit(format_args!("if {keep} {{"));
+        }
+        self.lookup(context, kernel)?;
+        if !self.join.probe_predicates.is_empty() {
+            kernel.emit("}");
+        }
+        check_residuals(context, predicates, kernel)?;
+        kernel.emit("let build_row = hit - 1u;");
+        Ok(())
+    }
+}
+
+fn check_residuals(
+    context: &PipelineContext<'_>,
+    predicates: &[&crate::query::expr::Expr],
+    kernel: &mut KernelBuilder,
+) -> Result<()> {
+    if !predicates.is_empty() {
+        let keep = expr::condition(context, predicates, kernel)?;
+        kernel.emit(format_args!(
+            "if hit != 0u {{
+                let build_row = hit - 1u;
+                if !({keep}) {{ hit = 0u; }}
+            }}"
+        ));
+    }
+    Ok(())
+}
+
 /// Direct addressing is safe because the planner proves uniqueness before
 /// emitting the build. Each probe contributes at most one output row.
 pub(super) fn compile(
@@ -129,15 +209,9 @@ pub(super) fn compile(
     capacity: usize,
 ) -> Result<Relation> {
     let probe = compiler.context.input;
-    let build_context = PipelineContext {
-        input: build,
-        build: None,
-        definitions: compiler.context.definitions,
-    };
     let pair = PipelineContext {
-        input: probe,
-        build: Some((build, "build_row")),
-        definitions: compiler.context.definitions,
+        build: Some(build),
+        ..compiler.context
     };
     let grid = Grid::block(capacity);
     let mut columns = Vec::new();
@@ -194,6 +268,7 @@ pub(super) fn compile(
         },
     };
     if capacity == 0 {
+        let build_context = PipelineContext::new(build, compiler.context.definitions);
         expr::validate(&build_context, &plan.build_predicates)?;
         expr::validate(&compiler.context, &plan.probe_predicates)?;
         match &plan.residuals {
@@ -207,7 +282,7 @@ pub(super) fn compile(
         return Ok(output);
     }
     ensure!(
-        plan.lookup.buckets.max(capacity) as u64 <= compiler.limits.max_storage_buffer_bytes / 4,
+        capacity as u64 <= compiler.limits.max_storage_buffer_bytes / 4,
         "join scratch exceeds storage buffer limit"
     );
     ensure!(
@@ -218,17 +293,7 @@ pub(super) fn compile(
         output.rows.count = expand(compiler, build, plan, grid, &payloads)?;
         return Ok(output);
     }
-    let table = compiler.zeroed_scratch(plan.lookup.buckets as u64 * 4);
-    let mut insert = KernelBuilder::new(Grid::block(build.rows.capacity))?;
-    insert.guard_rows(build.rows.count)?;
-    if !plan.build_predicates.is_empty() {
-        let keep = expr::condition(&build_context, &plan.build_predicates, &mut insert)?;
-        insert.emit(format_args!("if !({keep}) {{ continue; }}"));
-    }
-    let bucket = key(&mut insert, build, plan, Side::Build)?;
-    let lookup = insert.bind(table, Access::ReadWrite)?;
-    insert.emit(format_args!("{lookup}[{bucket}] = row + 1u;"));
-    compiler.dispatches.push(insert.finish()?);
+    let table = build_table(compiler, build, plan)?;
 
     // Mark matches in probe order and save the build row for the gather.
     let bitmap = compiler.scratch(capacity.div_ceil(32) as u64 * 4);
@@ -247,25 +312,11 @@ pub(super) fn compile(
         format!("row < {n} && ({condition})")
     };
     mark.emit(format_args!("var hit = 0u; if {keep} {{"));
-    let bucket = key(&mut mark, probe, plan, Side::Probe)?;
-    let lookup = mark.bind(table, Access::Read)?;
+    Probe { join: plan, table }.lookup(&compiler.context, &mut mark)?;
     let ids = mark.bind(matches, Access::ReadWrite)?;
-    let size = mark.parameter(u32::try_from(plan.lookup.buckets)?);
-    mark.emit(format_args!(
-        "let bucket = {bucket};
-            if bucket < {size} {{ hit = {lookup}[bucket]; }}"
-    ));
     match &plan.residuals {
         JoinResiduals::Probe(predicates) => {
-            if !predicates.is_empty() {
-                let keep = expr::condition(&pair, predicates, &mut mark)?;
-                mark.emit(format_args!(
-                    "if hit != 0u {{
-                        let build_row = hit - 1u;
-                        if !({keep}) {{ hit = 0u; }}
-                    }}"
-                ));
-            }
+            check_residuals(&pair, predicates, &mut mark)?;
             mark.emit(format_args!(
                 "            if hit != 0u {{ {ids}[row] = hit - 1u; }}
         }}"
@@ -379,6 +430,108 @@ mod tests {
             ])?,
         )?;
         Ok(catalog)
+    }
+
+    const FUSED_CASES: &[&str] = &[
+        "select count(*), sum(f.seq + d.a), min(d.id), max(f.b), avg(f.seq)
+         from facts f join dim d on f.fk=d.id and f.b=d.b where f.seq>1 and d.a>0",
+        "select d.a, f.b, sum(d.id), count(*), sum(f.seq)
+         from facts f join dim d on f.fk=d.id and f.v>d.v group by d.a,f.b order by d.a,f.b",
+        "select count(*), sum(d.a) from facts f join dim d on f.fk=d.id where f.seq<0",
+        "select count(*),sum(d.a) from facts f join dim d on f.fk=d.id
+         join dim e on f.fk=e.id and d.a=e.a where f.seq>2",
+    ];
+
+    fn aggregate_plan(
+        catalog: &Catalog,
+        sql: &str,
+        limits: crate::gpu::GpuLimits,
+        fuse: bool,
+    ) -> Result<CompiledPlan> {
+        use crate::query::physical::GroupStrategy;
+        let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+        let logical = optimizer(Binder::new(catalog).try_bind(&statement)?);
+        let mut planner = PhysicalPlanner::new(catalog).with_limits(limits);
+        if !fuse {
+            planner = planner.with_group_strategy(GroupStrategy::Dense);
+        }
+        let physical = planner.plan(&logical)?;
+        assert_eq!(
+            physical
+                .pipelines
+                .iter()
+                .any(|p| matches!(p.output, Output::DirectJoinAggregate { .. })),
+            fuse,
+            "{sql}"
+        );
+        let plan = compiler::compile(&physical, limits)?;
+        snapshot::render(&plan);
+        Ok(plan)
+    }
+
+    #[test]
+    fn direct_aggregation_skips_gather() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let catalog = catalog(&gpu)?;
+        let mut limits = gpu.limits();
+        limits.max_storage_bindings = 16;
+        for sql in FUSED_CASES {
+            let fused = aggregate_plan(&catalog, sql, limits, true)?;
+            let ordinary = aggregate_plan(&catalog, sql, limits, false)?;
+            assert!(fused.dispatches.len() < ordinary.dispatches.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_aggregation_respects_device_limits() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let sql = "select sum(f.seq),sum(f.a),sum(d.a),sum(d.b),sum(d.c)
+                   from facts f join dim d on f.fk=d.id";
+        let catalog = catalog(&gpu)?;
+        let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
+        let logical = optimizer(Binder::new(&catalog).try_bind(&statement)?);
+        for bindings in [8, 9] {
+            let mut limits = gpu.limits();
+            limits.max_storage_bindings = bindings;
+            let physical = PhysicalPlanner::new(&catalog)
+                .with_limits(limits)
+                .plan(&logical)?;
+            let fused = physical
+                .pipelines
+                .iter()
+                .any(|p| matches!(p.output, Output::DirectJoinAggregate { .. }));
+            assert_eq!(fused, bindings == 9);
+            snapshot::render(&compiler::compile(&physical, limits)?);
+            if fused {
+                // A plan may be compiled against tighter limits than it was planned with.
+                limits.max_storage_buffer_bytes = 4;
+                let err = compiler::compile(&physical, limits).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("join lookup exceeds storage buffer limit"),
+                    "{err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn direct_aggregation_matches_materialized_joins_on_reuse() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let catalog = catalog(&gpu)?;
+        for sql in FUSED_CASES {
+            let ordinary = aggregate_plan(&catalog, sql, gpu.limits(), false)?;
+            let expected = PreparedQuery::new(&gpu, ordinary)?.execute()?.rows;
+            let mut fused =
+                PreparedQuery::new(&gpu, aggregate_plan(&catalog, sql, gpu.limits(), true)?)?;
+            for _ in 0..3 {
+                assert_eq!(fused.execute()?.rows, expected, "{sql}");
+            }
+        }
+        Ok(())
     }
 
     fn plans(gpu: &GpuContext) -> Result<Vec<CompiledPlan>> {
@@ -556,8 +709,10 @@ mod tests {
         let plan = PhysicalPlanner::new(catalog)
             .with_limits(limits)
             .plan(&logical)?;
-        let Output::Join(join) = &plan.pipelines[2].output else {
-            panic!("expected ordinary join")
+        let (Output::Join(join) | Output::DirectJoinAggregate { join, .. }) =
+            &plan.pipelines[2].output
+        else {
+            panic!("expected a join or a direct join aggregate")
         };
         assert_eq!(join.strategy, expected, "{sql}");
         let compiled = compiler::compile(&plan, limits)?;

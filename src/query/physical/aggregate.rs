@@ -41,7 +41,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
         outputs: &'a [AggregateOutput],
         grouping: GroupStrategy,
         limits: GpuLimits,
-        candidate: Option<super::ordered_join::Candidate<'_, 'a>>,
+        candidate: Option<super::join::Candidate<'_, 'a>>,
     ) -> Result<AggregatePlan<'a>> {
         let outputs: Vec<_> = outputs
             .iter()

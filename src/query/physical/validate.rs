@@ -60,27 +60,25 @@ impl<'a> Pipeline<'a> {
                         ..input.clone()
                     },
                     Output::Join(join) => {
-                        let build = schemas
-                            .get(join.build.0)
-                            .context("invalid join dependency")?;
+                        let (candidate, joined) = input.validate_join(join, schemas)?;
                         if join.strategy == JoinStrategy::Ordered {
-                            let candidate = super::ordered_join::Candidate {
-                                join,
-                                build,
-                                probe: input,
-                            };
                             ensure!(
                                 candidate.expansion_run().is_some(),
                                 "invalid ordered join expansion"
                             );
                         }
-                        input.join(build, join)?
+                        joined
+                    }
+                    Output::DirectJoinAggregate { join, aggregate } => {
+                        let (candidate, joined) = input.validate_join(join, schemas)?;
+                        ensure!(
+                            candidate.direct_bindings(aggregate).is_some(),
+                            "invalid direct join aggregate"
+                        );
+                        joined.aggregate(aggregate)?
                     }
                     Output::OrderedJoinAggregate { join, aggregate } => {
-                        let build = schemas
-                            .get(join.build.0)
-                            .context("invalid join dependency")?;
-                        let joined = input.join(build, join)?;
+                        let (candidate, joined) = input.validate_join(join, schemas)?;
                         let AggregateSchedule::Grouped {
                             keys,
                             input: args,
@@ -88,11 +86,6 @@ impl<'a> Pipeline<'a> {
                         } = &aggregate.schedule
                         else {
                             bail!("expected ordered join schedule")
-                        };
-                        let candidate = super::ordered_join::Candidate {
-                            join,
-                            build,
-                            probe: input,
                         };
                         let expected = candidate.schedule(
                             keys,
@@ -211,7 +204,14 @@ impl<'a> RelationSchema<'a> {
         self.validate_reads(predicates)
     }
 
-    fn join(&self, build: &Self, join: &JoinPlan<'_>) -> Result<Self> {
+    fn validate_join<'p>(
+        &'p self,
+        join: &'p JoinPlan<'a>,
+        schemas: &'p [Self],
+    ) -> Result<(super::join::Candidate<'p, 'a>, Self)> {
+        let build = schemas
+            .get(join.build.0)
+            .context("invalid join dependency")?;
         let validate = |predicates: &[&crate::query::expr::Expr]| -> Result<()> {
             for predicate in predicates {
                 ensure!(
@@ -304,12 +304,18 @@ impl<'a> RelationSchema<'a> {
         } else {
             self.capacity
         };
-        Ok(Self {
+        let joined = Self {
             columns,
             capacity,
             computed: capacity != 0,
             indexed: false,
-        })
+        };
+        let candidate = super::join::Candidate {
+            join,
+            build,
+            probe: self,
+        };
+        Ok((candidate, joined))
     }
 }
 

@@ -1,4 +1,7 @@
-use super::{JoinLookup, JoinResiduals, RelationSchema, scheduler::SchedulingContext};
+use super::{
+    AggregatePlan, AggregateSchedule, GroupExecution, GroupMethod, JoinLookup, JoinPlan,
+    JoinResiduals, JoinStrategy, RelationSchema, scheduler::SchedulingContext,
+};
 use crate::{
     gpu::GpuLimits,
     query::{
@@ -8,6 +11,63 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
+
+#[derive(Clone, Copy)]
+pub(super) struct Candidate<'p, 'a> {
+    pub join: &'p JoinPlan<'a>,
+    pub probe: &'p RelationSchema<'a>,
+    pub build: &'p RelationSchema<'a>,
+}
+
+impl Candidate<'_, '_> {
+    /// A matched probe row contributes at most once. Dense buckets reconstruct
+    /// keys from their slot, so no later pass needs a materialized pair of rows.
+    pub(super) fn direct_bindings(&self, aggregate: &AggregatePlan<'_>) -> Option<usize> {
+        let join = self.join;
+
+        if join.strategy != JoinStrategy::Direct
+            || self.build.capacity == 0
+            || self.probe.capacity == 0
+        {
+            return None;
+        }
+        // Lookup table, output, parameters, and possibly a live probe count.
+        Some(join.aggregate_reads(aggregate)?.len() + 3 + usize::from(self.probe.computed))
+    }
+}
+
+impl JoinPlan<'_> {
+    fn aggregate_reads(&self, aggregate: &AggregatePlan<'_>) -> Option<HashSet<ColumnId>> {
+        let JoinResiduals::Probe(residuals) = &self.residuals else {
+            return None;
+        };
+        let mut reads = HashSet::from([self.probe_key]);
+        match &aggregate.schedule {
+            AggregateSchedule::Reduce { .. } => {}
+            AggregateSchedule::Grouped {
+                keys,
+                execution: GroupExecution::Buckets(groups),
+                ..
+            } if matches!(groups.method, GroupMethod::Dense(_)) => {
+                reads.extend(keys.iter().copied());
+            }
+            _ => return None,
+        }
+        let input = aggregate.schedule.input();
+        for expr in self
+            .probe_predicates
+            .iter()
+            .chain(residuals)
+            .chain(&input.predicates)
+            .chain(&input.expressions)
+        {
+            expr.visit_columns(&mut |id| {
+                reads.insert(id);
+            });
+        }
+        Some(reads)
+    }
+}
 
 /// Prefer a smaller direct-address table. Ties retain predicate and FROM order.
 pub(super) fn choose_lookup(

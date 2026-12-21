@@ -30,16 +30,12 @@ pub(super) fn lookup(
     let index = range_index(compiler, join, index_grid)?;
     let mut kernel = KernelBuilder::new(build_grid)?;
     kernel.guard_rows(build.rows.count)?;
-    let context = PipelineContext {
-        input: build,
-        build: None,
-        definitions: compiler.context.definitions,
-    };
+    let context = PipelineContext::new(build, compiler.context.definitions);
     if !join.build_predicates.is_empty() {
         let keep = expr::condition(&context, &join.build_predicates, &mut kernel)?;
         kernel.emit(format_args!("if !({keep}) {{ continue; }}"));
     }
-    let slot = join::key(&mut kernel, build, join, Side::Build)?;
+    let slot = join::key(&mut kernel, &context, join, Side::Build)?;
     let directory = kernel.bind(index, Access::Read)?;
     let key = context.load_word(&mut kernel, join.build_key, "row")?;
     let current = compiler
@@ -54,7 +50,6 @@ pub(super) fn lookup(
 }
 
 fn range_index(compiler: &mut Compiler<'_>, join: &JoinPlan<'_>, grid: Grid) -> Result<BufferId> {
-    let probe = compiler.context.input;
     let byte_len = join.lookup.buckets as u64 * 4;
     ensure!(
         byte_len <= compiler.limits.max_storage_buffer_bytes,
@@ -78,7 +73,7 @@ fn range_index(compiler: &mut Compiler<'_>, join: &JoinPlan<'_>, grid: Grid) -> 
     kernel.emit(format_args!(
         "if row > 0u && {current} == {prior} {{ continue; }}"
     ));
-    let slot = join::key(&mut kernel, probe, join, Side::Probe)?;
+    let slot = join::key(&mut kernel, &compiler.context, join, Side::Probe)?;
     let n = kernel.parameter(u32::try_from(join.lookup.buckets)?);
     let index = BufferId(compiler.resources.len());
     let out = kernel.bind(index, Access::ReadWrite)?;

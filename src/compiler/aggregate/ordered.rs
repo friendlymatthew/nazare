@@ -32,11 +32,7 @@ pub(in crate::compiler) fn ordered_join(
     let layout = AccumulatorLayout::new(plan);
     let (mut kernel, range::Run { end, current, key }) =
         range::lookup(compiler, build, join, group.index, group.reduce)?;
-    let context = PipelineContext {
-        input: build,
-        build: None,
-        definitions: compiler.context.definitions,
-    };
+    let context = PipelineContext::new(build, compiler.context.definitions);
     let width = layout.width;
     kernel.emit(format_args!(
         "        var acc: array<u32, {width}>;

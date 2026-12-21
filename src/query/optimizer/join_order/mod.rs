@@ -447,7 +447,9 @@ mod tests {
             .pipelines
             .iter()
             .filter_map(|p| match &p.output {
-                Output::Join(join) => Some(join.strategy),
+                Output::Join(join) | Output::DirectJoinAggregate { join, .. } => {
+                    Some(join.strategy)
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();

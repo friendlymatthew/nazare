@@ -261,6 +261,10 @@ fn load_rows(
     let count = kernel.live_count(compiler.context.input.rows.count)?;
     kernel.emit(format_args!("state[lane][0] = 0u; if row < {count} {{"));
     kernel.map_row(compiler.context.input.rows.indices)?;
+    if let Some(probe) = &compiler.probe {
+        probe.emit(&compiler.context, kernel)?;
+        kernel.emit("if hit != 0u {");
+    }
     if !input.predicates.is_empty() {
         let filter = expr::condition(&compiler.context, &input.predicates, kernel)?;
         kernel.emit(format_args!("if {filter} {{"));
@@ -280,6 +284,9 @@ fn load_rows(
     }
 
     if !input.predicates.is_empty() {
+        kernel.emit("}");
+    }
+    if compiler.probe.is_some() {
         kernel.emit("}");
     }
     kernel.emit("}");

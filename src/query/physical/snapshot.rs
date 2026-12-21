@@ -48,6 +48,13 @@ impl Display for PhysicalPlan<'_> {
                     };
                     join(f, name, j)?;
                 }
+                Output::DirectJoinAggregate {
+                    join: j,
+                    aggregate: plan,
+                } => {
+                    join(f, "DirectJoinAggregate", j)?;
+                    aggregate(f, plan)?;
+                }
                 Output::OrderedJoinAggregate {
                     join: j,
                     aggregate: plan,

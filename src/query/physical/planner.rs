@@ -237,8 +237,11 @@ impl<'a> PhysicalPlanner<'a> {
             });
         let mut schemas = Vec::new();
         let mut pipelines = Vec::new();
+        let mut expansions = Vec::new();
         if matches!(node, LogicalPlan::InnerJoin { .. }) {
             self.plan_join_tree(node, &mut pipelines, &mut schemas)?;
+            expansions =
+                super::ordered_join::preferred_expansions(&pipelines, &schemas, self.limits);
         } else {
             let base = stages.get(end).copied().unwrap_or(node);
             let pipeline = self.plan_node(base)?;
@@ -306,7 +309,7 @@ impl<'a> PhysicalPlanner<'a> {
                             input: Input::Intermediate { pipeline },
                             output: Output::Join(join),
                             ..
-                        } => Some(super::ordered_join::Candidate {
+                        } => Some(super::join::Candidate {
                             join,
                             probe: &schemas[pipeline.0],
                             build: &schemas[join.build.0],
@@ -319,24 +322,23 @@ impl<'a> PhysicalPlanner<'a> {
                         self.limits,
                         candidate,
                     )?;
-                    if aggregate.ordered_join().is_some() {
-                        let Pipeline {
-                            input,
-                            definitions,
-                            output: Output::Join(join),
-                        } = pipelines.pop().unwrap()
-                        else {
+                    let direct = self.grouping == GroupStrategy::Auto
+                        && !expansions.contains(&id.0)
+                        && candidate
+                            .and_then(|c| c.direct_bindings(&aggregate))
+                            .is_some_and(|n| n <= self.limits.max_storage_bindings);
+                    if direct || aggregate.ordered_join().is_some() {
+                        let mut pipeline = pipelines.pop().unwrap();
+                        let Output::Join(join) = pipeline.output else {
                             unreachable!()
                         };
-                        schemas.pop();
-                        let pipeline = Pipeline {
-                            input,
-                            definitions,
-                            output: Output::OrderedJoinAggregate {
-                                join,
-                                aggregate: Box::new(aggregate),
-                            },
+                        let aggregate = Box::new(aggregate);
+                        pipeline.output = if direct {
+                            Output::DirectJoinAggregate { join, aggregate }
+                        } else {
+                            Output::OrderedJoinAggregate { join, aggregate }
                         };
+                        schemas.pop();
                         schemas.push(pipeline.schema(&schemas)?);
                         pipelines.push(pipeline);
                         continue;
@@ -353,7 +355,7 @@ impl<'a> PhysicalPlanner<'a> {
             root: PipelineId(pipelines.len() - 1),
             pipelines,
         };
-        plan.schedule_range_joins(&schemas, self.limits);
+        plan.schedule_range_joins(&expansions);
         Ok(plan)
     }
 

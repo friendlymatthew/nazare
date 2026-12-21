@@ -12,7 +12,7 @@ use crate::{
     query::{
         expr::Expr,
         logical::ColumnId,
-        physical::{Grid, Input, Output, PhysicalColumn, PhysicalPlan, Pipeline},
+        physical::{Grid, Input, Output, PhysicalColumn, PhysicalPlan, Pipeline, PipelineId},
     },
     storage::{Column, ColumnBuffers, ColumnStorage, Dictionary, FieldRef},
 };
@@ -137,7 +137,7 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
     let schemas = plan.schemas()?;
     let mut resources = Vec::new();
     let mut dispatches = Vec::new();
-    let mut inputs = ScanBuffers::default();
+    let mut scans = ScanBuffers::default();
     let mut averages = HashMap::new();
     let mut relations: Vec<Option<Relation>> = vec![None; plan.pipelines.len()];
     // Validate the whole graph, but only dispatch producers needed by the root.
@@ -148,7 +148,9 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
             && let Input::Intermediate { pipeline: source } = pipeline.input
         {
             needed[source.0] = true;
-            if let Output::Join(join) | Output::OrderedJoinAggregate { join, .. } = &pipeline.output
+            if let Output::Join(join)
+            | Output::DirectJoinAggregate { join, .. }
+            | Output::OrderedJoinAggregate { join, .. } = &pipeline.output
             {
                 needed[join.build.0] = true;
             }
@@ -158,44 +160,38 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
         if !needed[i] {
             continue;
         }
+        let relation = |id: PipelineId| relations[id.0].as_ref().context("missing input relation");
         let scan;
         let input = match &pipeline.input {
             Input::Scan { columns, row_count } => {
-                scan = inputs.relation(columns, *row_count, &mut resources)?;
+                scan = scans.relation(columns, *row_count, &mut resources)?;
                 &scan
             }
-            Input::Intermediate { pipeline: source } => relations[source.0]
-                .as_ref()
-                .context("missing input relation")?,
+            Input::Intermediate { pipeline } => relation(*pipeline)?,
         };
+        let context = PipelineContext::new(input, &pipeline.definitions);
         let mut compiler = Compiler {
             limits,
-            context: PipelineContext {
-                input,
-                build: None,
-                definitions: &pipeline.definitions,
-            },
+            context,
+            probe: None,
             averages: &mut averages,
             resources: &mut resources,
             dispatches: &mut dispatches,
         };
         relations[i] = Some(match &pipeline.output {
-            Output::Join(join) => super::join::compile(
-                &mut compiler,
-                relations[join.build.0]
-                    .as_ref()
-                    .context("missing build relation")?,
-                join,
-                schema.capacity,
-            )?,
-            Output::OrderedJoinAggregate { join, aggregate } => aggregate::ordered_join(
-                &mut compiler,
-                relations[join.build.0]
-                    .as_ref()
-                    .context("missing build relation")?,
-                join,
-                aggregate,
-            )?,
+            Output::Join(join) => {
+                super::join::compile(&mut compiler, relation(join.build)?, join, schema.capacity)?
+            }
+            Output::DirectJoinAggregate { join, aggregate } => {
+                let build = relation(join.build)?;
+                let table = super::join::build_table(&mut compiler, build, join)?;
+                compiler.context.build = Some(build);
+                compiler.probe = Some(super::join::Probe { join, table });
+                aggregate::compile(&mut compiler, aggregate, schema.capacity)?
+            }
+            Output::OrderedJoinAggregate { join, aggregate } => {
+                aggregate::ordered_join(&mut compiler, relation(join.build)?, join, aggregate)?
+            }
             _ => compiler.compile_pipeline(pipeline, schema.capacity)?,
         });
     }
@@ -221,17 +217,25 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
 
 pub(super) struct PipelineContext<'a> {
     pub(super) input: &'a Relation,
-    /// A matched build row is available only while evaluating join residuals.
-    pub(super) build: Option<(&'a Relation, &'static str)>,
+    /// A matched build row is available for residuals and fused aggregates.
+    pub(super) build: Option<&'a Relation>,
     pub(super) definitions: &'a BTreeMap<ColumnId, &'a Expr>,
 }
 
-impl PipelineContext<'_> {
+impl<'a> PipelineContext<'a> {
+    pub(super) fn new(input: &'a Relation, definitions: &'a BTreeMap<ColumnId, &'a Expr>) -> Self {
+        Self {
+            input,
+            definitions,
+            build: None,
+        }
+    }
+
     pub(super) fn source(&self, id: ColumnId) -> (&Relation, Option<&'static str>) {
-        if let Some((build, build_row)) = self.build
+        if let Some(build) = self.build
             && build.columns.iter().any(|c| c.id == id)
         {
-            return (build, Some(build_row));
+            return (build, Some("build_row"));
         }
         (self.input, None)
     }
@@ -269,6 +273,7 @@ impl PipelineContext<'_> {
 pub(super) struct Compiler<'a> {
     pub(super) limits: GpuLimits,
     pub(super) context: PipelineContext<'a>,
+    pub(super) probe: Option<super::join::Probe<'a>>,
     averages: &'a mut HashMap<(AggregateState, AggregateState), BufferId>,
     pub(super) resources: &'a mut Vec<Resource>,
     pub(super) dispatches: &'a mut Vec<Dispatch>,
@@ -294,7 +299,9 @@ impl<'a> Compiler<'a> {
     fn compile_pipeline(&mut self, pipeline: &Pipeline<'a>, capacity: usize) -> Result<Relation> {
         let input = self.context.input;
         match &pipeline.output {
-            Output::Join(_) | Output::OrderedJoinAggregate { .. } => {
+            Output::Join(_)
+            | Output::DirectJoinAggregate { .. }
+            | Output::OrderedJoinAggregate { .. } => {
                 unreachable!("handled with both inputs")
             }
             Output::TopK(top) => order::top_k(self, input, top),
@@ -372,7 +379,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn input_column(&self, id: ColumnId) -> Result<OutputColumn> {
-        let column = self.context.input.column(id)?;
+        let column = self.context.source(id).0.column(id)?;
         Ok(OutputColumn {
             field: column.field.clone(),
             value: self.context.column(id)?.clone(),

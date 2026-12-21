@@ -122,6 +122,11 @@ impl BucketTable<'_> {
             kernel.map_row(compiler.context.input.rows.indices)?;
         }
 
+        if let Some(probe) = &compiler.probe {
+            probe.emit(&compiler.context, &mut kernel)?;
+            kernel.emit("if hit == 0u { continue; }");
+        }
+
         if !input.predicates.is_empty() {
             let condition = expr::condition(&compiler.context, &input.predicates, &mut kernel)?;
             kernel.emit(format_args!("if !({condition}) {{ continue; }}"));

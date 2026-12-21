@@ -1,7 +1,8 @@
 use super::{
     Accumulator, AccumulatorSet, AggregateInput, AggregatePlan, AggregateSchedule, Grid,
-    GroupExecution, GroupOutput, Input, JoinPlan, JoinResiduals, JoinStrategy, OrderedJoinSchedule,
-    Output, PhysicalAggregateOutput, PhysicalPlan, Pipeline, RelationSchema, group::projection,
+    GroupExecution, GroupOutput, Input, JoinResiduals, JoinStrategy, OrderedJoinSchedule, Output,
+    PhysicalAggregateOutput, PhysicalPlan, Pipeline, RelationSchema, group::projection,
+    join::Candidate,
 };
 use crate::{
     gpu::GpuLimits,
@@ -12,12 +13,6 @@ use std::collections::HashSet;
 
 // Each lane visits one range serially. Bound the tail latency from skew.
 const MAX_SERIAL_ROWS: usize = 256;
-
-pub(super) struct Candidate<'p, 'a> {
-    pub join: &'p JoinPlan<'a>,
-    pub probe: &'p RelationSchema<'a>,
-    pub build: &'p RelationSchema<'a>,
-}
 
 impl Candidate<'_, '_> {
     /// Both range strategies visit each key run serially. Only immutable
@@ -166,54 +161,65 @@ impl PhysicalPlan<'_> {
                     required[source.0] |= required[i];
                     required[join.build.0] |= required[i];
                 }
-                Output::Aggregate(_) | Output::OrderedJoinAggregate { .. } => {}
+                Output::Aggregate(_)
+                | Output::DirectJoinAggregate { .. }
+                | Output::OrderedJoinAggregate { .. } => {}
                 _ => required[source.0] = true,
             }
         }
         required
     }
 
-    /// Run after ordered aggregation has claimed any fusible joins.
-    pub(super) fn schedule_range_joins(
-        &mut self,
-        schemas: &[RelationSchema<'_>],
-        limits: GpuLimits,
-    ) {
-        if !self
-            .pipelines
-            .iter()
-            .any(|p| matches!(p.output, Output::Join(_)))
-        {
+    pub(super) fn schedule_range_joins(&mut self, candidates: &[usize]) {
+        if candidates.is_empty() {
             return;
         }
         let required = self.required_order();
-        let mut fractions = vec![1.0; self.pipelines.len()];
-        for (i, &preserve_order) in required.iter().enumerate() {
-            let (prior, current) = self.pipelines.split_at_mut(i);
-            let Pipeline {
-                input: Input::Intermediate { pipeline: probe },
-                output: Output::Join(join),
-                ..
-            } = &mut current[0]
-            else {
-                continue;
-            };
-            let build = join.build.0;
-            let probe = probe.0;
-            // For unique-key joins, assume uniform coverage of surviving keys.
-            let kept = fractions[build] * scan_fraction(&prior[build], &join.build_predicates);
-            fractions[i] =
-                kept * fractions[probe] * scan_fraction(&prior[probe], &join.probe_predicates);
-            let candidate = Candidate {
-                join,
-                build: &schemas[build],
-                probe: &schemas[probe],
-            };
-            if !preserve_order && candidate.prefer_expansion(kept, limits) {
+        for &i in candidates {
+            // A fused ordered reduction may already have claimed this join.
+            if !required[i]
+                && let Output::Join(join) = &mut self.pipelines[i].output
+            {
                 join.strategy = JoinStrategy::Ordered;
             }
         }
     }
+}
+
+/// Cost the tree before deciding whether to fuse its root with an aggregate.
+/// An indexed, selective expansion can avoid scanning most of the probe.
+pub(super) fn preferred_expansions(
+    pipelines: &[Pipeline<'_>],
+    schemas: &[RelationSchema<'_>],
+    limits: GpuLimits,
+) -> Vec<usize> {
+    let mut candidates = Vec::new();
+    let mut fractions = vec![1.0; pipelines.len()];
+    for (i, pipeline) in pipelines.iter().enumerate() {
+        let Pipeline {
+            input: Input::Intermediate { pipeline: probe },
+            output: Output::Join(join),
+            ..
+        } = pipeline
+        else {
+            continue;
+        };
+        let build = join.build.0;
+        let probe = probe.0;
+        // For unique-key joins, assume uniform coverage of surviving keys.
+        let kept = fractions[build] * scan_fraction(&pipelines[build], &join.build_predicates);
+        fractions[i] =
+            kept * fractions[probe] * scan_fraction(&pipelines[probe], &join.probe_predicates);
+        let candidate = Candidate {
+            join,
+            build: &schemas[build],
+            probe: &schemas[probe],
+        };
+        if candidate.prefer_expansion(kept, limits) {
+            candidates.push(i);
+        }
+    }
+    candidates
 }
 
 fn scan_fraction(pipeline: &Pipeline<'_>, predicates: &[&Expr]) -> f64 {

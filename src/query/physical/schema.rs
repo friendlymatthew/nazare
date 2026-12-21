@@ -266,6 +266,7 @@ impl<'a> Pipeline<'a> {
                 });
             }
             Output::Join(_)
+            | Output::DirectJoinAggregate { .. }
             | Output::OrderedJoinAggregate { .. }
             | Output::Limit(_)
             | Output::TopK(_) => {
