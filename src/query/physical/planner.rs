@@ -707,6 +707,18 @@ impl<'a> PhysicalPlanner<'a> {
                 pair.resolve(predicate)?;
             }
         }
+        // A multi-block scan can amortize a persistent table. Never retain
+        // filtered row buffers, intermediate outputs or subquery inputs.
+        let prepare_lookup = pair.is_none()
+            && matches!(pipelines[build.0].input, Input::Scan { row_count, .. } if super::Grid::block(row_count).blocks() > 1)
+            && matches!(&pipelines[build.0].output, Output::Materialize(plan) if plan.writes.is_empty())
+            && build_predicates.iter().all(|predicate| {
+                let mut local = true;
+                predicate.visit_reads(&mut |read| {
+                    local &= matches!(read, crate::query::expr::Read::Column(_))
+                });
+                local
+            });
         let residuals = super::join::schedule_residuals(
             &schemas[probe.0],
             probe_key,
@@ -720,6 +732,15 @@ impl<'a> PhysicalPlanner<'a> {
             definitions: BTreeMap::new(),
             output: Output::Join(JoinPlan {
                 strategy: JoinStrategy::Direct,
+                prepare_lookup,
+                pair_bitmap_words: if pair.is_some() {
+                    lookup.pair_bitmap_words(
+                        schemas[probe.0].capacity,
+                        self.limits.max_storage_buffer_bytes,
+                    )
+                } else {
+                    0
+                },
                 semi: *distinct_right,
                 pair,
                 select_probe: columns
@@ -1167,6 +1188,17 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn pair_bitmap_respects_probe_count_and_storage_budget() {
+        let lookup = JoinLookup::pair(17).unwrap();
+        // 34 slots, duplicate flag and two bitmap words.
+        assert_eq!(lookup.pair_bitmap_words(35, 37 * 4), 2);
+        assert_eq!(lookup.pair_bitmap_words(35, 37 * 4 - 1), 0);
+        assert_eq!(lookup.pair_bitmap_words(34, 37 * 4), 0);
+        let large = JoinLookup::pair((u32::MAX / 2) as usize).unwrap();
+        assert_eq!(large.pair_bitmap_words(u32::MAX as usize, u64::MAX), 0);
     }
 
     #[test]

@@ -6,6 +6,37 @@ use crate::{
 };
 use anyhow::{Context, Result};
 
+/// Kernel compilation is independent. Keep submission order deterministic
+/// and bound concurrent driver calls, even for long plans.
+fn compile_kernels(
+    dispatches: Vec<crate::compiler::Dispatch>,
+    compile: impl Fn(crate::compiler::Dispatch) -> Result<Kernel> + Sync,
+) -> Result<Vec<Kernel>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    if workers == 1 || dispatches.len() < 4 {
+        return dispatches.into_iter().map(compile).collect();
+    }
+    std::thread::scope(|scope| {
+        let chunk = dispatches.len().div_ceil(workers);
+        let mut kernels = Vec::with_capacity(dispatches.len());
+        let mut jobs = Vec::new();
+        let mut iter = dispatches.into_iter();
+        while iter.len() > 0 {
+            let batch: Vec<_> = iter.by_ref().take(chunk).collect();
+            let compile = &compile;
+            jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                batch.into_iter().map(compile).collect::<Result<Vec<_>>>()
+            })?);
+        }
+        for job in jobs {
+            kernels.extend(job.join().expect("kernel compiler panicked")?);
+        }
+        Ok(kernels)
+    })
+}
+
 pub struct PreparedQuery<'a> {
     gpu: &'a GpuContext,
     kernels: Vec<Kernel>,
@@ -56,14 +87,13 @@ impl<'a> PreparedQuery<'a> {
         for (i, resource) in plan.resources.into_iter().enumerate() {
             if let crate::compiler::Resource::Index { build, .. } = resource {
                 indexes.push(buffers[i].clone());
-                setup.push(compile(build)?);
+                setup.push(build);
             }
         }
-        let kernels = plan
-            .dispatches
-            .into_iter()
-            .map(compile)
-            .collect::<Result<Vec<_>>>()?;
+        let setup_len = setup.len();
+        setup.extend(plan.dispatches);
+        let mut setup = compile_kernels(setup, compile)?;
+        let kernels = setup.split_off(setup_len);
         if !setup.is_empty() {
             // Queue order makes the index visible without a CPU wait.
             gpu::submit(gpu, &setup, &indexes, None);

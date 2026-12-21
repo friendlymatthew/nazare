@@ -386,6 +386,52 @@ mod tests {
     }
 
     #[test]
+    fn paired_alternatives_filter_each_alias_and_retain_the_pair_check() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        catalog.register(
+            "dim",
+            Table::new([
+                int(&gpu, "id", &[1, 2, 3, 4])?,
+                Column::upload_dictionary(&gpu, "label", &["a", "b", "c", "d"])?,
+            ])?,
+        )?;
+        catalog.register(
+            "facts",
+            Table::new([
+                int(&gpu, "x", &[1, 2, 1, 1, 3])?,
+                int(&gpu, "y", &[1, 1, 2, 2, 4])?,
+            ])?,
+        )?;
+        let mut plan = bind(
+            &catalog,
+            "select x, y from facts, dim a, dim b
+            where x=a.id and y=b.id and
+            ((a.label='a' and b.label='b') or (a.label='b' and b.label='a'))",
+        )?;
+        // Force a different tree even when both orders cost the same.
+        let root = join_root(&mut plan).unwrap();
+        let mut original = Graph::default();
+        original.collect(root, &catalog).unwrap();
+        let step = original.extend(&original.start(1), 0).unwrap();
+        let order = original.extend(&step, 2).unwrap();
+        let LogicalPlan::InnerJoin { columns, .. } = &*root else {
+            unreachable!()
+        };
+        let mut reordered = original.rebuild(order, columns);
+        for plan in [&mut plan, &mut reordered] {
+            let mut graph = Graph::default();
+            graph.collect(join_root(plan).unwrap(), &catalog).unwrap();
+            assert_eq!(
+                graph.inputs.iter().filter(|input| input.rows == 2.).count(),
+                2
+            );
+            assert_eq!(graph.residuals.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn region_filter_reaches_customer_through_supplier_equality() -> Result<()> {
         let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();

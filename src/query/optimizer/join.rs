@@ -29,6 +29,8 @@ pub(super) fn normalize(
         rhs.insert(field.id);
         ControlFlow::<()>::Continue(())
     });
+    // Reordered joins already carry keys and the filtered scan inputs.
+    let derive_filters = keys.is_empty();
     let mut residual = Vec::new();
     for predicate in pending.into_iter().flat_map(super::predicate::conjuncts) {
         let (mut reads_left, mut reads_right) = (false, false);
@@ -58,6 +60,18 @@ pub(super) fn normalize(
                 predicate,
             });
         } else {
+            if derive_filters {
+                if let Some(filter) =
+                    super::predicate::implied_filter(&predicate, |id| !rhs.contains(&id))
+                {
+                    left = push(left, filter);
+                }
+                if let Some(filter) =
+                    super::predicate::implied_filter(&predicate, |id| rhs.contains(&id))
+                {
+                    right = push(right, filter);
+                }
+            }
             residual.push(predicate);
         }
     }

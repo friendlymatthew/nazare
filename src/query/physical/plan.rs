@@ -87,6 +87,10 @@ pub enum JoinStrategy {
 #[derive(Debug)]
 pub struct JoinPlan<'a> {
     pub strategy: JoinStrategy,
+    /// Build a direct-address table once from an immutable scan.
+    pub(crate) prepare_lookup: bool,
+    /// Bitmap of initial hash slots following the pair table, or zero.
+    pub(crate) pair_bitmap_words: usize,
     pub semi: bool,
     pub build: PipelineId,
     pub build_key: ColumnId,
@@ -120,6 +124,18 @@ pub struct JoinLookup {
 }
 
 impl JoinLookup {
+    pub(super) fn pair_bitmap_words(self, probe_rows: usize, max_bytes: u64) -> usize {
+        // An extra atomic per build row pays off only for many more probes.
+        // Keep the ordinary layout if the extra words would exceed a limit.
+        let words = self.buckets.div_ceil(32);
+        let total = self.buckets as u64 + 1 + words as u64;
+        if probe_rows > self.buckets && total <= (max_bytes / 4).min(u32::MAX.into()) {
+            words
+        } else {
+            0
+        }
+    }
+
     pub(super) fn pair(rows: usize) -> Option<Self> {
         let buckets = rows.checked_mul(2)?;
         u32::try_from(buckets).ok()?;

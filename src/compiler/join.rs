@@ -147,11 +147,12 @@ pub(super) fn build_table(
         PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
     let bytes = plan.lookup.buckets as u64 * 4;
     let table = if plan.pair.is_some() {
+        let bytes = bytes + 4 + 4 * plan.pair_bitmap_words as u64;
         ensure!(
-            bytes + 4 <= compiler.limits.max_storage_buffer_bytes,
+            bytes <= compiler.limits.max_storage_buffer_bytes,
             "pair table exceeds buffer limit"
         );
-        compiler.allocate(bytes + 4, super::Initialization::CheckedLookup)
+        compiler.allocate(bytes, super::Initialization::CheckedLookup)
     } else {
         compiler.zeroed_scratch(bytes)
     };
@@ -172,7 +173,16 @@ pub(super) fn build_table(
         insert.emit(format_args!(
             "
             let a = {a}; let b = {b};
-            var slot = pair_hash(a,b) % {size};
+            var slot = pair_hash(a,b) % {size};"
+        ));
+        if plan.pair_bitmap_words > 0 {
+            // Mark the original slot even when a collision displaces the entry.
+            insert.emit(format_args!(
+                "atomicOr(&{lookup}[{size} + 1u + (slot >> 5u)], 1u << (slot & 31u));"
+            ));
+        }
+        insert.emit(format_args!(
+            "
             loop {{
                 let claim = atomicCompareExchangeWeak(&{lookup}[slot+1u], 0u, row+1u);
                 if claim.exchanged {{ break; }}
@@ -198,7 +208,23 @@ pub(super) fn build_table(
         let lookup = insert.bind(table, Access::ReadWrite)?;
         insert.emit(format_args!("{lookup}[{bucket}] = row + 1u;"));
     }
-    compiler.dispatches.push(insert.finish()?);
+    let build = insert.finish()?;
+    if plan.prepare_lookup {
+        ensure!(
+            build.bindings.iter().all(|id| *id == table
+                || matches!(
+                    compiler.resources[id.0],
+                    super::Resource::Existing(_) | super::Resource::Data(_)
+                )),
+            "prepared lookup requires immutable inputs"
+        );
+        compiler.resources[table.0] = super::Resource::Index {
+            byte_len: bytes,
+            build,
+        };
+    } else {
+        compiler.dispatches.push(build);
+    }
 
     Ok(table)
 }
@@ -223,7 +249,15 @@ impl Probe<'_> {
             kernel.emit(format_args!(
                 "
                 let a = {a}; let b = {b};
-                var slot = pair_hash(a,b) % {size};
+                var slot = pair_hash(a,b) % {size};"
+            ));
+            if self.join.pair_bitmap_words > 0 {
+                kernel.emit(format_args!(
+                    "if ({lookup}[{size} + 1u + (slot >> 5u)] & (1u << (slot & 31u))) != 0u {{"
+                ));
+            }
+            kernel.emit(format_args!(
+                "
                 loop {{
                     let entry = {lookup}[slot+1u];
                     if entry == 0u {{ break; }}
@@ -232,6 +266,9 @@ impl Probe<'_> {
                     slot = (slot+1u) % {size};
                 }}"
             ));
+            if self.join.pair_bitmap_words > 0 {
+                kernel.emit("}");
+            }
             return Ok(());
         }
         let bucket = key(kernel, context, self.join, Side::Probe)?;
@@ -589,6 +626,37 @@ mod tests {
         let plan = compiler::compile(&physical, limits)?;
         snapshot::render(&plan);
         Ok(plan)
+    }
+
+    #[test]
+    fn only_scan_local_builds_can_run_during_preparation() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = catalog(&gpu)?;
+        let ids: Vec<i32> = (0..1024).collect();
+        catalog.register(
+            "keys",
+            Table::new([Column::upload_fixed(
+                &gpu,
+                Field {
+                    name: "id".into(),
+                    data_type: DataType::integer(IntegerType::I32, 0),
+                },
+                &ids,
+            )?])?,
+        )?;
+        for (predicate, expected) in [("k.id > 5", true), ("k.id in (select id from dim)", false)] {
+            let sql =
+                format!("select count(*) from facts f join keys k on f.fk=k.id where {predicate}");
+            let plan = aggregate_plan(&catalog, &sql, gpu.limits(), true)?;
+            assert_eq!(
+                plan.resources
+                    .iter()
+                    .any(|r| matches!(r, compiler::Resource::Index { .. })),
+                expected,
+                "{sql}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

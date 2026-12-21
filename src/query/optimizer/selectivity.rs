@@ -24,6 +24,12 @@ pub(in crate::query) fn estimate(
         else {
             return None;
         };
+        if *op == BinaryOp::Or {
+            // An upper estimate when alternatives overlap.
+            let union = estimate(rows, columns, &[left])? + estimate(rows, columns, &[right])?;
+            count *= (union / rows.max(1) as f64).min(1.);
+            continue;
+        }
         let (id, value, op) = match (&**left, &**right) {
             (Expr::Column { id, .. }, Expr::Literal(value)) => (id, value, *op),
             (Expr::Literal(value), Expr::Column { id, .. }) => (

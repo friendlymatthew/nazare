@@ -39,6 +39,43 @@ fn split(expr: Expr, op: BinaryOp) -> Vec<Expr> {
     terms
 }
 
+/// Each branch must constrain the input. Dropping the other conjuncts
+/// gives a necessary condition only, so keep the original join predicate.
+pub(super) fn implied_filter(
+    expr: &Expr,
+    local: impl Fn(crate::query::logical::ColumnId) -> bool,
+) -> Option<Expr> {
+    if !matches!(
+        expr,
+        Expr::Binary {
+            op: BinaryOp::Or,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut alternatives = Vec::new();
+    for branch in split(expr.clone(), BinaryOp::Or) {
+        let terms = split(branch, BinaryOp::And)
+            .into_iter()
+            .filter(|term| {
+                let mut here = false;
+                let mut elsewhere = false;
+                term.visit_columns(&mut |id| {
+                    if local(id) {
+                        here = true
+                    } else {
+                        elsewhere = true
+                    }
+                });
+                here && !elsewhere
+            })
+            .collect();
+        alternatives.push(Expr::combine(BinaryOp::And, terms)?);
+    }
+    Expr::combine(BinaryOp::Or, alternatives)
+}
+
 fn factor(expr: Expr, result: &mut Vec<Expr>) {
     let branches: Vec<_> = split(expr, BinaryOp::Or)
         .into_iter()
@@ -81,6 +118,21 @@ mod tests {
 
     fn or(a: Expr, b: Expr) -> Expr {
         Expr::binary(a, BinaryOp::Or, b, DataType::Boolean)
+    }
+
+    #[test]
+    fn local_filter_requires_a_term_in_every_alternative() {
+        let local = |id| id == ColumnId::test(1) || id == ColumnId::test(2);
+        let pairs = or(and(column(1), column(3)), and(column(4), column(2)));
+        assert_eq!(
+            implied_filter(&pairs, local),
+            Some(or(column(1), column(2)))
+        );
+        assert_eq!(
+            implied_filter(&pairs, |id| !local(id)),
+            Some(or(column(3), column(4)))
+        );
+        assert_eq!(implied_filter(&or(pairs, column(5)), local), None);
     }
 
     #[test]
