@@ -2,7 +2,6 @@ use std::{ops::ControlFlow, sync::Arc};
 
 use super::{aggregate, expr::bind_expr, order};
 use crate::{
-    DataType,
     catalog::Catalog,
     query::{
         expr::Expr,
@@ -13,38 +12,28 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sqlparser::ast::{self, Statement};
 
-pub(super) fn split_selection<'a>(
-    expr: &'a ast::Expr,
-    terms: &mut Vec<&'a ast::Expr>,
-    exists: &mut Option<&'a ast::Query>,
-) -> Result<()> {
-    match expr {
-        ast::Expr::Nested(inner) => split_selection(inner, terms, exists)?,
-        ast::Expr::BinaryOp {
-            left,
-            op: ast::BinaryOperator::And,
-            right,
-        } => {
-            split_selection(left, terms, exists)?;
-            split_selection(right, terms, exists)?;
+pub(super) fn conjuncts(expr: &ast::Expr) -> Vec<&ast::Expr> {
+    let mut terms = Vec::new();
+    let mut stack = vec![expr];
+    while let Some(term) = stack.pop() {
+        match aggregate::unnest(term) {
+            ast::Expr::BinaryOp {
+                left,
+                op: ast::BinaryOperator::And,
+                right,
+            } => {
+                stack.push(right.as_ref());
+                stack.push(left.as_ref());
+            }
+            other => terms.push(other),
         }
-        ast::Expr::Exists {
-            subquery,
-            negated: false,
-        } => {
-            ensure!(
-                exists.replace(subquery).is_none(),
-                "multiple EXISTS predicates are unsupported"
-            );
-        }
-        _ => terms.push(expr),
     }
-    Ok(())
+    terms
 }
 
 #[derive(Debug)]
 pub struct Binder<'a> {
-    catalog: &'a Catalog,
+    pub(super) catalog: &'a Catalog,
     next_column_id: u32,
     ctes: Vec<(String, usize)>,
     pub(super) inputs: Vec<(crate::query::logical::SubqueryKind, LogicalPlan)>,
@@ -183,6 +172,13 @@ impl<'a> Binder<'a> {
             "unsupported select clause"
         );
 
+        if let [table] = select.from.as_slice()
+            && let [join] = table.joins.as_slice()
+            && let ast::JoinOperator::Left(ast::JoinConstraint::On(on))
+            | ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(on)) = &join.join_operator
+        {
+            return self.left_counts(select, group, table, join, on);
+        }
         let plan = self.try_bind_from(&select.from, select.selection.as_ref())?;
 
         if !group.is_empty() || aggregate::has_aggregate(&select.projection) {
@@ -194,7 +190,7 @@ impl<'a> Binder<'a> {
             };
         }
 
-        self.try_bind_projection(plan, &select.projection)
+        self.try_bind_projection(plan, &select.projection, select.selection.as_ref())
     }
 
     fn try_bind_aggregate(
@@ -317,25 +313,17 @@ impl<'a> Binder<'a> {
         }
         let mut plan = plan.context("expected a table")?;
         if let Some(expr) = selection {
-            // Only positive, conjunctive EXISTS can filter outer rows directly.
-            let mut terms = Vec::new();
-            let mut exists = None;
-            split_selection(expr, &mut terms, &mut exists)?;
-            if let Some(subquery) = exists {
-                let mut filters = Vec::new();
-                for term in terms {
-                    let predicate = bind_expr(term, &plan)?;
-                    ensure!(
-                        predicate.data_type() == DataType::Boolean,
-                        "where requires a boolean predicate"
-                    );
-                    filters.push(predicate);
-                }
-                return self.bind_exists(plan, subquery, filters);
-            }
             let mut filters = Vec::new();
+            let terms = conjuncts(expr);
+            let single = terms
+                .iter()
+                .filter(|t| matches!(t, ast::Expr::Exists { .. }))
+                .count()
+                == 1;
             for term in terms {
-                if let ast::Expr::BinaryOp { left, op, right } = term
+                if let ast::Expr::Exists { subquery, negated } = term {
+                    plan = self.bind_exists(plan, subquery, *negated, single, &mut filters)?;
+                } else if let ast::Expr::BinaryOp { left, op, right } = term
                     && let ast::Expr::Subquery(query) = super::aggregate::unnest(right)
                 {
                     let lhs = bind_expr(left, &plan)?;
@@ -344,6 +332,9 @@ impl<'a> Binder<'a> {
                             if lhs.data_type().fixed_width_bytes() == Some(4) =>
                         {
                             plan = self.bind_group_filter(plan, lhs, op, query)?
+                        }
+                        ast::BinaryOperator::Gt if aggregate::is_average(query) => {
+                            filters.push(self.above_average(lhs, query)?);
                         }
                         ast::BinaryOperator::Lt | ast::BinaryOperator::Gt => {
                             plan = self.bind_group_filter(plan, lhs, op, query)?
@@ -374,61 +365,7 @@ impl<'a> Binder<'a> {
         Ok(plan)
     }
 
-    fn bind_exists(
-        &mut self,
-        outer: LogicalPlan,
-        query: &ast::Query,
-        mut filters: Vec<Expr>,
-    ) -> Result<LogicalPlan> {
-        let LogicalPlan::Scan {
-            qualifier, columns, ..
-        } = &outer
-        else {
-            bail!("EXISTS requires a single outer table");
-        };
-        let outer_len = columns.len();
-        // Bind the inner SELECT through the ordinary clause checks. Its WHERE
-        // alone may reference both scopes. EXISTS discards the projected values.
-        let mut query = query.clone();
-        let ast::SetExpr::Select(select) = query.body.as_mut() else {
-            bail!("expected SELECT in EXISTS");
-        };
-        let condition = select
-            .selection
-            .take()
-            .context("EXISTS requires a correlation")?;
-        if let [ast::SelectItem::UnnamedExpr(ast::Expr::Value(_))] = select.projection.as_slice() {
-            select.projection = vec![ast::SelectItem::Wildcard(Default::default())];
-        }
-        let LogicalPlan::Projection { input, .. } = self.try_bind_query(&query)? else {
-            bail!("EXISTS requires an ungrouped SELECT without ordering or limit");
-        };
-        let LogicalPlan::Scan {
-            qualifier: inner, ..
-        } = &*input
-        else {
-            bail!("EXISTS requires a single inner table");
-        };
-        ensure!(
-            inner != qualifier,
-            "use distinct aliases for correlated tables"
-        );
-        let mut join = super::join::combine(outer, *input, Some(&condition))?;
-        if let LogicalPlan::InnerJoin {
-            distinct_right,
-            columns,
-            predicates,
-            ..
-        } = &mut join
-        {
-            *distinct_right = true;
-            columns.truncate(outer_len);
-            predicates.append(&mut filters);
-        }
-        Ok(join)
-    }
-
-    fn try_bind_source(&mut self, source: &ast::TableFactor) -> Result<LogicalPlan> {
+    pub(super) fn try_bind_source(&mut self, source: &ast::TableFactor) -> Result<LogicalPlan> {
         if let ast::TableFactor::Derived {
             lateral: false,
             subquery,
@@ -436,11 +373,32 @@ impl<'a> Binder<'a> {
             sample: None,
         } = source
         {
-            ensure!(
-                alias.as_ref().is_none_or(|a| a.columns.is_empty()),
-                "derived column lists are unsupported"
-            );
-            return self.try_bind_query(subquery);
+            let mut plan = self.try_bind_query(subquery)?;
+            if let Some(alias) = alias
+                && !alias.columns.is_empty()
+            {
+                let fields: Vec<_> = match &mut plan {
+                    LogicalPlan::Projection { assignments, .. } => {
+                        assignments.iter_mut().map(|a| &mut a.output).collect()
+                    }
+                    LogicalPlan::Aggregate { outputs, .. } => {
+                        outputs.iter_mut().map(|a| &mut a.field).collect()
+                    }
+                    _ => bail!("expected derived projection or aggregate"),
+                };
+                ensure!(
+                    fields.len() == alias.columns.len(),
+                    "derived column count mismatch"
+                );
+                for (field, alias) in fields.into_iter().zip(&alias.columns) {
+                    ensure!(alias.data_type.is_none(), "typed aliases unsupported");
+                    field.field_ref = Arc::new(Field {
+                        name: alias.name.value.clone(),
+                        data_type: field.field_ref.data_type,
+                    });
+                }
+            }
+            return Ok(plan);
         }
 
         let ast::TableFactor::Table {
@@ -544,6 +502,7 @@ impl<'a> Binder<'a> {
         &mut self,
         input: LogicalPlan,
         projection: &[ast::SelectItem],
+        selection: Option<&ast::Expr>,
     ) -> Result<LogicalPlan> {
         let mut assignments = Vec::with_capacity(projection.len());
 
@@ -559,7 +518,11 @@ impl<'a> Binder<'a> {
                     (Expr::from(field), Arc::clone(&field.field_ref))
                 }
                 ast::SelectItem::ExprWithAlias { expr, alias } => {
-                    let expr = bind_expr(expr, &input)?;
+                    let expr = if matches!(expr, ast::Expr::Substring { .. }) {
+                        super::expr::prefix_projection(expr, selection, &input)?
+                    } else {
+                        bind_expr(expr, &input)?
+                    };
 
                     let field = Field {
                         name: alias.value.clone(),
@@ -631,7 +594,7 @@ impl<'a> Binder<'a> {
 mod tests {
     use super::*;
     use crate::{
-        IntegerType, ScalarValue,
+        DataType, IntegerType, ScalarValue,
         gpu::GpuContext,
         query::{binder::test_utils::parse, expr::BinaryOp},
         storage::{Column, Table},

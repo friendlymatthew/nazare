@@ -14,6 +14,7 @@ pub enum BinaryOp {
     Equal,
     NotEqual,
     Like,
+    HasDifferent(usize),
     AboveSum { multiplier: u32, divisor: u32 },
     BelowAverage { multiplier: u32, divisor: u32 },
     LessThan,
@@ -34,6 +35,11 @@ pub enum UnaryOp {
     IsNull,
     IsNotNull,
     InSet(usize),
+    Frequency {
+        slot: usize,
+        preserve_empty: bool,
+    },
+    AboveAverage(usize),
     CompareScalar {
         slot: usize,
         op: BinaryOp,
@@ -66,6 +72,11 @@ pub enum Expr {
         op: UnaryOp,
         expr: Box<Expr>,
         result_type: DataType,
+    },
+    /// A computed code with a finite set of UTF-8 labels.
+    Dictionary {
+        code: Box<Expr>,
+        labels: Vec<String>,
     },
     Case {
         branches: Vec<(Expr, Expr)>,
@@ -107,6 +118,7 @@ impl Expr {
             Self::Column { data_type, .. } => *data_type,
             Self::Literal(value) => value.data_type(),
             Self::Binary { result_type, .. } | Self::Unary { result_type, .. } => *result_type,
+            Self::Dictionary { .. } => DataType::Utf8,
             Self::Case { otherwise, .. } => otherwise.data_type(),
             Self::Cast { target_type, .. } => *target_type,
         }
@@ -116,7 +128,7 @@ impl Expr {
     pub(super) fn is_strict(&self) -> bool {
         match self {
             Self::Column { .. } | Self::Literal(_) => true,
-            Self::Case { .. } => false,
+            Self::Case { .. } | Self::Dictionary { .. } => false,
             Self::Unary { op, expr, .. } => {
                 matches!(op, UnaryOp::Not | UnaryOp::Negate | UnaryOp::Year) && expr.is_strict()
             }
@@ -141,6 +153,7 @@ impl Expr {
         match self {
             Self::Column { id, .. } => visitor(Read::Column(*id)),
             Self::Literal(_) => {}
+            Self::Dictionary { code, .. } => code.visit_reads(visitor),
             Self::Case {
                 branches,
                 otherwise,
@@ -153,6 +166,12 @@ impl Expr {
             }
             Self::Unary { op, expr, .. } => {
                 match *op {
+                    UnaryOp::Frequency { slot, .. } => {
+                        visitor(Read::Input(slot, SubqueryKind::Frequencies))
+                    }
+                    UnaryOp::AboveAverage(slot) => {
+                        visitor(Read::Input(slot, SubqueryKind::Average))
+                    }
                     UnaryOp::InSet(slot) => visitor(Read::Input(slot, SubqueryKind::Membership)),
                     UnaryOp::CompareScalar { slot, .. } => {
                         visitor(Read::Input(slot, SubqueryKind::Scalar))
@@ -164,7 +183,12 @@ impl Expr {
             Self::Cast { expr, .. } => {
                 expr.visit_reads(visitor);
             }
-            Self::Binary { left, right, .. } => {
+            Self::Binary {
+                left, right, op, ..
+            } => {
+                if let BinaryOp::HasDifferent(slot) = op {
+                    visitor(Read::Input(*slot, SubqueryKind::Different));
+                }
                 left.visit_reads(visitor);
                 right.visit_reads(visitor);
             }

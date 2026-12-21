@@ -1,7 +1,9 @@
 use crate::query::expr::Expr;
 use crate::{
     catalog::Catalog,
-    query::logical::{AggregateValue, Assignment, ColumnId, LogicalField, LogicalPlan},
+    query::logical::{
+        AggregateOutput, AggregateValue, Assignment, ColumnId, LogicalField, LogicalPlan,
+    },
     storage::{Column, ColumnStorage},
 };
 
@@ -71,6 +73,16 @@ impl<'a> LateText<'a> {
             let Some(table) = catalog.table_by_id(*table) else {
                 continue;
             };
+            // A unique grouped string and a unique row key determine
+            // one another. Substituting the key cannot split a group.
+            let unique_group = matches!(input.as_ref(), LogicalPlan::Aggregate { .. })
+                && columns.iter().any(|c| {
+                    let col = &table.columns()[c.source_index];
+                    col.unique
+                        && col.ordered()
+                        && matches!(col.storage(), ColumnStorage::VariableWidth { .. })
+                        && projected.iter().any(|(_, id, _)| *id == c.output.id)
+                });
             // Only an ordered, gap-free unique integer key from
             // this very scan proves both dependency and key-to-row mapping.
             let mapping = columns.iter().find_map(|scan| {
@@ -86,9 +98,8 @@ impl<'a> LateText<'a> {
                     return None;
                 }
                 let visible = projected.iter().find(|(_, id, _)| *id == scan.output.id);
-                // A projection can carry an extra row key. Adding a key
-                // to a GROUP BY could split a group, so never do that.
-                if !carry_key && visible.is_none() {
+                // A hidden grouping key requires a proven dependency.
+                if !carry_key && !unique_group && visible.is_none() {
                     return None;
                 }
                 Some((
@@ -151,6 +162,16 @@ impl<'a> LateText<'a> {
                     }
                     false
                 });
+                for a in hidden {
+                    let id = a.output.id;
+                    if !keys.contains(&id) {
+                        keys.push(id);
+                    }
+                    outputs.push(AggregateOutput {
+                        field: a.output,
+                        value: AggregateValue::Key(id),
+                    });
+                }
             }
             LogicalPlan::Projection { assignments, .. } => {
                 assignments.retain(|a| !late.iter().any(|t| t.field.id == a.output.id));

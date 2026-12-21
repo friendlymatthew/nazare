@@ -245,6 +245,7 @@ impl<'a> Pipeline<'a> {
                     );
                     if !sources.contains_key(&identity) {
                         info.domain = out.domain;
+                        info.dictionary = info.ty == DataType::Utf8;
                     }
                     if !matches!(plan.schedule.rows, ProjectionRows::Input) {
                         info.ordered = false;

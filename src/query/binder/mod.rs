@@ -2,6 +2,7 @@ mod aggregate;
 mod bind;
 mod expr;
 mod join;
+mod lookup;
 mod numeric;
 mod order;
 mod subquery;

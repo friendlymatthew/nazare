@@ -10,6 +10,16 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sqlparser::ast;
 
+pub(super) fn is_average(query: &ast::Query) -> bool {
+    let ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    let [item] = select.projection.as_slice() else {
+        return false;
+    };
+    aggregate_call(item).is_some_and(|(call, _)| call.name.to_string().eq_ignore_ascii_case("avg"))
+}
+
 pub(super) fn has_aggregate(items: &[ast::SelectItem]) -> bool {
     items
         .iter()
@@ -218,7 +228,9 @@ pub(super) fn distinct_count(
     Ok(Some((id, Arc::new(Field { name, data_type }))))
 }
 
-fn aggregate_call(item: &ast::SelectItem) -> Option<(&ast::Function, Option<&ast::Ident>)> {
+pub(super) fn aggregate_call(
+    item: &ast::SelectItem,
+) -> Option<(&ast::Function, Option<&ast::Ident>)> {
     match item {
         ast::SelectItem::UnnamedExpr(ast::Expr::Function(call)) => Some((call, None)),
         ast::SelectItem::ExprWithAlias {

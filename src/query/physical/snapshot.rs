@@ -433,6 +433,7 @@ fn expression(expr: &Expr) -> String {
                 BinaryOp::Divide => "/",
                 BinaryOp::Modulo => "%",
                 BinaryOp::BelowAverage { .. } => "BELOW_AVERAGE",
+                BinaryOp::HasDifferent(_) => "HAS_DIFFERENT",
                 BinaryOp::Like => "LIKE",
                 BinaryOp::AboveSum { .. } => "ABOVE_SUM",
                 BinaryOp::Equal => "=",
@@ -447,6 +448,7 @@ fn expression(expr: &Expr) -> String {
 
             format!("({} {symbol} {})", expression(left), expression(right))
         }
+        Expr::Dictionary { code, .. } => format!("DICTIONARY({})", expression(code)),
         Expr::Case {
             branches,
             otherwise,

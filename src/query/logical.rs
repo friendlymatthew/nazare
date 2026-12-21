@@ -164,7 +164,10 @@ pub enum LogicalPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubqueryKind {
     Relation,
+    Average,
     Membership,
+    Frequencies,
+    Different,
     Scalar,
 }
 

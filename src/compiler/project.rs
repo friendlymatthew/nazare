@@ -154,7 +154,12 @@ fn prepare<'a>(
                         values: dst,
                         bits: 32,
                     },
-                    dictionary: None,
+                    dictionary: match expression {
+                        Expr::Dictionary { labels, .. } => Some(std::sync::Arc::new(
+                            crate::storage::Dictionary::new(labels.clone())?,
+                        )),
+                        _ => None,
+                    },
                 }
             }
         };

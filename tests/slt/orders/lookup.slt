@@ -1,0 +1,82 @@
+# Seller 1 has two matching sales, seller 2 has only excluded sales,
+# and seller 3 has no sales. Count the null-extended row only for * and code.
+query IIII
+SELECT code, count(sku), count(*), count(code) FROM vendors
+LEFT JOIN sales ON code = seller AND seller = 1 AND day = 1
+GROUP BY code ORDER BY code;
+----
+1 2 2 2
+2 0 1 1
+3 0 1 1
+
+query II
+SELECT n, count(*) AS freq FROM (
+ SELECT code, count(sku) FROM vendors
+ LEFT OUTER JOIN sales ON code = seller AND seller = 1 AND day = 1
+ GROUP BY code) AS counts(id,n)
+GROUP BY n ORDER BY freq DESC, n DESC;
+----
+0 2
+2 1
+
+statement error preserved key must be unique
+SELECT vendor, count(sku) FROM offers LEFT JOIN sales ON vendor = seller GROUP BY vendor;
+
+# SKU 1 has a repeated seller. SKU 3 has two rows but just one seller.
+query III
+SELECT sku, seller, day FROM sales a WHERE EXISTS (
+ SELECT 1 FROM sales b WHERE sku = a.sku AND seller <> a.seller)
+ORDER BY sku, seller, day;
+----
+1 1 1
+1 1 2
+1 2 1
+2 1 1
+2 2 3
+
+# SKU 1 has two different sellers on day 1, SKU 2 just one.
+query TI
+SELECT title, count(*) AS n FROM vendors, sales a
+WHERE code = a.seller AND a.day = 1
+AND EXISTS (SELECT * FROM sales b WHERE b.sku = a.sku AND b.seller <> a.seller)
+AND NOT EXISTS (SELECT * FROM sales c WHERE c.sku = a.sku
+ AND c.seller <> a.seller AND c.day = 1)
+GROUP BY title ORDER BY n DESC, title LIMIT 3;
+----
+A 1
+
+query I
+SELECT code FROM vendors WHERE NOT EXISTS (
+ SELECT 1 FROM sales WHERE seller = code) ORDER BY code;
+----
+3
+
+# Multibyte prefixes, repeated IN values, and dictionary grouping.
+query TII
+SELECT prefix, count(*), sum(stock) FROM (
+ SELECT substring(label FROM 1 FOR 2) AS prefix, stock FROM offers
+ WHERE substring(label FROM 1 FOR 2) IN ('ég','fo','fo')) AS p
+GROUP BY prefix ORDER BY prefix;
+----
+fo 2 7
+ég 1 10
+
+# The threshold is 1.505. It must not be rounded to a whole unit.
+query I
+SELECT count(*) FROM sales WHERE qty >
+ (SELECT avg(qty) FROM sales WHERE sku = 2);
+----
+6
+
+# Equal to 2.00 is excluded, and an empty average never passes.
+query I
+SELECT count(*) FROM sales WHERE qty >
+ (SELECT avg(qty) FROM sales WHERE sku = 3);
+----
+4
+
+query I
+SELECT count(*) FROM sales WHERE qty >
+ (SELECT avg(qty) FROM sales WHERE sku = 99);
+----
+0

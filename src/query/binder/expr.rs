@@ -201,6 +201,10 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             target: ast::InTarget::List(list),
             negated,
         } => {
+            if matches!(expr.as_ref(), ast::Expr::Substring { .. }) && !negated {
+                let (_, tests) = prefix_tests(expr, list, input)?;
+                return Expr::combine(BinaryOp::Or, tests).context("empty prefix list");
+            }
             let value = bind_expr(expr, input)?;
             bind_list(&value, list, *negated, input)
         }
@@ -227,6 +231,98 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
         }
         _ => bail!("unsupported expression: {expr}"),
     }
+}
+
+// A positive IN conjunct bounds the result dictionary. Comparing a
+// prefix of N characters to an N-character literal is a prefix test,
+// even when the literal contains multibyte UTF-8.
+fn prefix_tests(
+    expr: &ast::Expr,
+    list: &[ast::Expr],
+    input: &LogicalPlan,
+) -> Result<(Vec<String>, Vec<Expr>)> {
+    let ast::Expr::Substring {
+        expr,
+        substring_from: Some(start),
+        substring_for: Some(len),
+        ..
+    } = expr
+    else {
+        bail!("expected bounded substring")
+    };
+    let number = |e: &ast::Expr| -> Result<usize> {
+        let ast::Expr::Value(v) = e else {
+            bail!("expected substring literal")
+        };
+        let ast::Value::Number(n, false) = &v.value else {
+            bail!("expected integer")
+        };
+        Ok(n.parse()?)
+    };
+    ensure!(number(start)? == 1, "expected substring from 1");
+    let n = number(len)?;
+    let field = column_expr(input, expr)?;
+    ensure!(field.field_ref.data_type == DataType::Utf8, "expected text");
+    let mut labels = vec![];
+    for literal in list {
+        let Expr::Literal(ScalarValue::Utf8(label)) = bind_expr(literal, input)? else {
+            bail!("expected string literal")
+        };
+        ensure!(
+            label.chars().count() == n && !label.contains(['%', '_']),
+            "expected full-length prefix literal without wildcards"
+        );
+        labels.push(label);
+    }
+    labels.sort();
+    labels.dedup();
+    let tests = labels
+        .iter()
+        .map(|s| {
+            Expr::binary(
+                Expr::from(field),
+                BinaryOp::Like,
+                Expr::Literal(ScalarValue::Utf8(format!("{s}%"))),
+                DataType::Boolean,
+            )
+        })
+        .collect();
+    Ok((labels, tests))
+}
+
+pub(super) fn prefix_projection(
+    expr: &ast::Expr,
+    selection: Option<&ast::Expr>,
+    input: &LogicalPlan,
+) -> Result<Expr> {
+    for term in super::bind::conjuncts(selection.context("expected a prefix filter")?) {
+        if let ast::Expr::In {
+            expr: target,
+            global: false,
+            negated: false,
+            target: ast::InTarget::List(list),
+        } = term
+            && target.as_ref() == expr
+        {
+            let (labels, tests) = prefix_tests(expr, list, input)?;
+            let code = |i| Expr::Literal(ScalarValue::U32 { units: i, scale: 0 });
+            let last = u32::try_from(labels.len().checked_sub(1).context("empty prefix list")?)?;
+            let branches = tests
+                .into_iter()
+                .take(last as usize)
+                .enumerate()
+                .map(|(i, t)| (t, code(i as u32)))
+                .collect();
+            return Ok(Expr::Dictionary {
+                code: Box::new(Expr::Case {
+                    branches,
+                    otherwise: Box::new(code(last)),
+                }),
+                labels,
+            });
+        }
+    }
+    bail!("substring projection requires a matching IN filter")
 }
 
 fn bind_list(value: &Expr, list: &[ast::Expr], negated: bool, input: &LogicalPlan) -> Result<Expr> {

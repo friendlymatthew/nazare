@@ -240,10 +240,7 @@ impl Binder<'_> {
             Expr::from(&outputs[0].field),
             DataType::Boolean,
         )];
-        let mut terms = vec![];
-        let mut exists = None;
-        super::bind::split_selection(&selection, &mut terms, &mut exists)?;
-        ensure!(exists.is_none(), "unexpected nested EXISTS");
+        let terms = super::bind::conjuncts(&selection);
         let mut local_filters = Vec::new();
         for term in terms {
             if let Ok(predicate) = bind_expr(term, &input) {
@@ -331,6 +328,26 @@ impl Binder<'_> {
         columns.truncate(columns.len() - hidden);
         predicates.extend(conditions);
         Ok(joined)
+    }
+
+    pub(super) fn above_average(&mut self, lhs: Expr, query: &ast::Query) -> Result<Expr> {
+        let inner = self.try_bind_query(query)?;
+        let LogicalPlan::Aggregate { keys, outputs, .. } = &inner else {
+            bail!("expected scalar average")
+        };
+        ensure!(
+            keys.is_empty()
+                && outputs.len() == 1
+                && matches!(&outputs[0].value,AggregateValue::Function(AggregateFunction::Avg(arg)) if arg.data_type() == lhs.data_type() && lhs.data_type().fixed_width_bytes() == Some(4)),
+            "expected matching scalar average"
+        );
+        let slot = self.inputs.len();
+        self.inputs.push((SubqueryKind::Average, inner));
+        Ok(Expr::Unary {
+            op: UnaryOp::AboveAverage(slot),
+            expr: Box::new(lhs),
+            result_type: DataType::Boolean,
+        })
     }
 
     pub(super) fn bind_scalar_comparison(

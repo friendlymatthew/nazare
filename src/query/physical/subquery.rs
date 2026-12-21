@@ -12,8 +12,20 @@ use anyhow::{Context, Result, bail, ensure};
 pub(crate) enum SubqueryLayout {
     Relation,
     Scalar,
+    Average,
     Empty,
-    Bitmap { base: u32, size: u32, byte_len: u64 },
+    Lookup {
+        kind: SubqueryKind,
+        base: u32,
+        size: u32,
+        byte_len: u64,
+        value_base: u32,
+    },
+    Bitmap {
+        base: u32,
+        size: u32,
+        byte_len: u64,
+    },
 }
 
 impl SubqueryLayout {
@@ -25,15 +37,84 @@ impl SubqueryLayout {
         if kind == SubqueryKind::Relation {
             return Ok(Self::Relation);
         }
+        if matches!(kind, SubqueryKind::Frequencies | SubqueryKind::Different) {
+            let (key, value) = match (kind, schema.columns.as_slice()) {
+                (SubqueryKind::Different, [key, value]) => (key, Some(value)),
+                (SubqueryKind::Frequencies, [key]) => (key, None),
+                _ => bail!("invalid keyed input"),
+            };
+            for col in &schema.columns {
+                ensure!(
+                    !col.info.nullable
+                        && matches!(
+                            col.info.ty,
+                            crate::DataType::Integer {
+                                kind: crate::IntegerType::I32 | crate::IntegerType::U32,
+                                scale: 0
+                            }
+                        ),
+                    "lookup requires non-null integer words"
+                );
+            }
+            let bindings = 3
+                + usize::from(value.is_some())
+                + usize::from(schema.computed)
+                + usize::from(schema.indexed);
+            ensure!(
+                bindings <= limits.max_storage_bindings,
+                "insufficient lookup bindings"
+            );
+            ensure!(
+                u32::try_from(schema.capacity).is_ok(),
+                "lookup row count overflow"
+            );
+            let (base, size) = if schema.capacity == 0 {
+                (0, 0)
+            } else {
+                let d = key.info.domain.context("unbounded lookup key")?;
+                (
+                    d.min as u32,
+                    u32::try_from(d.bucket_count().context("invalid lookup domain")?)?,
+                )
+            };
+            let byte_len = u64::from(size.max(1)) * 4;
+            ensure!(
+                byte_len <= limits.max_storage_buffer_bytes,
+                "lookup exceeds device limit"
+            );
+            let mut value_base = 0;
+            if let Some(value) = value
+                && size != 0
+            {
+                let d = value.info.domain.context("unbounded comparison value")?;
+                ensure!(
+                    d.max - d.min < i128::from(u32::MAX - 1),
+                    "insufficient space for lookup sentinels"
+                );
+                value_base = d.min as u32;
+            }
+            return Ok(Self::Lookup {
+                kind,
+                base,
+                size,
+                byte_len,
+                value_base,
+            });
+        }
         let [column] = schema.columns.as_slice() else {
             bail!("expected one subquery column")
         };
-        if kind == SubqueryKind::Scalar {
+        if matches!(kind, SubqueryKind::Scalar | SubqueryKind::Average) {
             ensure!(
                 schema.capacity == 1 && !schema.computed,
                 "expected one scalar row"
             );
-            return Ok(Self::Scalar);
+            let average = column.storage == super::StorageKind::DeferredAverage;
+            ensure!(
+                average == (kind == SubqueryKind::Average),
+                "unexpected scalar input layout"
+            );
+            return Ok(if average { Self::Average } else { Self::Scalar });
         }
         if schema.capacity == 0 {
             return Ok(Self::Empty);
@@ -69,6 +150,8 @@ impl SubqueryLayout {
     fn kind(self) -> SubqueryKind {
         match self {
             Self::Relation => SubqueryKind::Relation,
+            Self::Lookup { kind, .. } => kind,
+            Self::Average => SubqueryKind::Average,
             Self::Scalar => SubqueryKind::Scalar,
             Self::Empty | Self::Bitmap { .. } => SubqueryKind::Membership,
         }

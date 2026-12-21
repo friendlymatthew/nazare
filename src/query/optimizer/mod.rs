@@ -402,6 +402,7 @@ fn inline(expr: &mut Expr, bindings: &HashMap<ColumnId, &Expr>) {
     match expr {
         Expr::Column { id, .. } => *expr = bindings[id].clone(),
         Expr::Literal(_) => (),
+        Expr::Dictionary { code, .. } => inline(code, bindings),
         Expr::Case {
             branches,
             otherwise,

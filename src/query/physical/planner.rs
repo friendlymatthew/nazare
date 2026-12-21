@@ -160,6 +160,7 @@ impl<'a> Rows<'a> {
                 self.resolve(expr)?;
                 None
             }
+            Expr::Dictionary { code, .. } => self.resolve(code)?,
             Expr::Case {
                 branches,
                 otherwise,
@@ -876,6 +877,30 @@ mod tests {
 
     const MEMBERSHIP: &str =
         "select count(*) from places where population in (select population from places)";
+
+    #[test]
+    fn keyed_inputs_must_fit_device() -> Result<()> {
+        let catalog = places()?;
+        for sql in [
+            "select a.population, count(b.city) from places a left join places b on a.population=b.population group by a.population",
+            "select population from places a where not exists (select * from places b where b.population=a.population and b.population<>a.population)",
+        ] {
+            let logical = optimize(&catalog, sql)?;
+            let limits = GpuLimits {
+                max_storage_buffer_bytes: 1024,
+                ..GpuContext::noop().limits()
+            };
+            let error = PhysicalPlanner::new(&catalog)
+                .with_limits(limits)
+                .plan(&logical)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("lookup exceeds device limit"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn sparse_membership_must_fit_device() -> Result<()> {

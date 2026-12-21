@@ -84,6 +84,9 @@ pub(super) fn wide_integer(
 }
 
 fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder) -> Result<String> {
+    if let Expr::Dictionary { code, .. } = expr {
+        return lower_word(code, context, kernel);
+    }
     let ty = expr.data_type();
     ensure!(
         ty != DataType::Utf8,
@@ -113,6 +116,45 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
                 value = format!("select({value}, {yes}, {test})");
             }
             return Ok(value);
+        }
+        Expr::Unary {
+            op:
+                UnaryOp::Frequency {
+                    slot,
+                    preserve_empty,
+                },
+            expr,
+            ..
+        } => {
+            let key = lower_word(expr, context, kernel)?;
+            let count = super::subquery::lookup(context, kernel, *slot, key, None)?;
+            return Ok(if *preserve_empty {
+                format!("max(1u, {count})")
+            } else {
+                count
+            });
+        }
+        Expr::Unary {
+            op: UnaryOp::AboveAverage(slot),
+            expr,
+            ..
+        } => {
+            let Some(super::subquery::Input::Average { sum, count }) = context.inputs.get(*slot)
+            else {
+                bail!("missing scalar average")
+            };
+            if matches!(sum.layout, super::BufferLayout::Constant(None)) {
+                return Ok("false".into());
+            }
+            let (sum, _) = kernel.load_fixed(sum.layout, sum.data_type, "0u")?;
+            let (count, _) = kernel.load_fixed(count.layout, count.data_type, "0u")?;
+            let x = lower_word(expr, context, kernel)?;
+            let signed = expr.data_type().is_signed_integer();
+            kernel.include(super::aggregate::WIDE_PRODUCT);
+            kernel.include(include_str!("scaled.wgsl"));
+            return Ok(format!(
+                "({count} != 0u && compare_scaled(times_count({x}, {count}, {signed}), 1u, {sum}, 1u, {signed}) > 0)"
+            ));
         }
         Expr::Unary {
             op: UnaryOp::InSet(slot),
@@ -207,6 +249,11 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
                     return Ok(format!(
                         "(compare_scaled(times_count({lhs}, 1u, {signed}), {a}, {rhs}, {b}, {signed}) > 0)"
                     ));
+                }
+                BinaryOp::HasDifferent(slot) => {
+                    let key = lower_word(left, context, kernel)?;
+                    let value = lower_word(right, context, kernel)?;
+                    return super::subquery::lookup(context, kernel, *slot, key, Some(value));
                 }
                 BinaryOp::Like => {
                     let (Expr::Column { id, .. }, Expr::Literal(ScalarValue::Utf8(pattern))) =

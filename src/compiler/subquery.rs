@@ -15,6 +15,16 @@ use anyhow::{Context, Result, bail};
 pub(super) enum Input {
     Relation(Relation),
     Empty,
+    Lookup {
+        buffer: BufferId,
+        base: u32,
+        size: u32,
+        value_base: u32,
+    },
+    Average {
+        sum: super::compile::AggregateState,
+        count: super::compile::AggregateState,
+    },
     Set {
         bits: BufferId,
         base: u32,
@@ -35,9 +45,71 @@ pub(super) fn materialize(
     if matches!(input, SubqueryLayout::Relation) {
         return Ok(Input::Relation(relation));
     }
+    if let SubqueryLayout::Lookup {
+        kind,
+        base,
+        size,
+        byte_len,
+        value_base,
+    } = input
+    {
+        let buffer = BufferId(resources.len());
+        resources.push(Resource::Scratch {
+            byte_len,
+            initialization: Initialization::Zeroed,
+        });
+        if size != 0 {
+            let mut kernel = KernelBuilder::new(Grid::block(relation.rows.capacity))?;
+            kernel.guard_rows(relation.row_count())?;
+            kernel.map_row(relation.order())?;
+            let mut word = |i: usize| -> Result<_> {
+                let c = &relation.columns[i];
+                let layout = c
+                    .value
+                    .stored()
+                    .context("expected stored lookup input")?
+                    .layout;
+                Ok(kernel
+                    .load_fixed(layout, c.field.data_type, kernel.source_row)?
+                    .0)
+            };
+            let key = word(0)?;
+            let value = (kind == crate::query::logical::SubqueryKind::Different)
+                .then(|| word(1))
+                .transpose()?;
+            let offset = kernel.parameter(base);
+            let dest = kernel.bind(buffer, Access::Atomic)?;
+            kernel.emit(format!("let bucket = {key} - {offset};"));
+            if let Some(value) = value {
+                // Zero means empty. A second distinct value makes the slot
+                // permanently mixed, regardless of insertion order.
+                let start = kernel.parameter(value_base);
+                kernel.emit(format!(
+                    "let code = {value} - {start} + 1u;
+                    let prior = atomicMax(&{dest}[bucket], code);
+                    if prior != 0u && prior != code {{ atomicMax(&{dest}[bucket], 0xffffffffu); }}"
+                ));
+            } else {
+                kernel.emit(format!("atomicAdd(&{dest}[bucket], 1u);"));
+            }
+            dispatches.push(kernel.finish()?);
+        }
+        return Ok(Input::Lookup {
+            buffer,
+            base,
+            size,
+            value_base,
+        });
+    }
     let [column] = relation.columns.as_slice() else {
         bail!("expected one subquery column")
     };
+    if matches!(input, SubqueryLayout::Average) {
+        let super::ColumnValue::Average { sum, count } = column.value else {
+            bail!("expected scalar average")
+        };
+        return Ok(Input::Average { sum, count });
+    }
     let layout = column
         .value
         .stored()
@@ -45,7 +117,9 @@ pub(super) fn materialize(
         .layout;
     let ty = column.field.data_type;
     let (base, size, byte_len) = match input {
-        SubqueryLayout::Relation => unreachable!(),
+        SubqueryLayout::Relation | SubqueryLayout::Average | SubqueryLayout::Lookup { .. } => {
+            unreachable!()
+        }
         SubqueryLayout::Scalar => return Ok(Input::Scalar { layout, ty }),
         SubqueryLayout::Empty => return Ok(Input::Empty),
         SubqueryLayout::Bitmap {
@@ -71,6 +145,37 @@ pub(super) fn materialize(
     ));
     dispatches.push(kernel.finish()?);
     Ok(Input::Set { bits, base, size })
+}
+
+pub(super) fn lookup(
+    context: &PipelineContext<'_>,
+    kernel: &mut KernelBuilder,
+    slot: usize,
+    key: String,
+    value: Option<String>,
+) -> Result<String> {
+    let Some(Input::Lookup {
+        buffer,
+        base,
+        size,
+        value_base,
+    }) = context.inputs.get(slot)
+    else {
+        bail!("missing keyed input")
+    };
+    let data = kernel.bind(*buffer, Access::Read)?;
+    let base = kernel.parameter(*base);
+    let size = kernel.parameter(*size);
+    let index = format!("({key} - {base})");
+    let entry = format!("{data}[select(0u, {index}, {index} < {size})]");
+    Ok(if let Some(value) = value {
+        let first = kernel.parameter(*value_base);
+        format!(
+            "({index} < {size} && {entry} != 0u && ({entry} == 0xffffffffu || {entry} - 1u + {first} != {value}))"
+        )
+    } else {
+        format!("select(0u, {entry}, {index} < {size})")
+    })
 }
 
 pub(super) fn contains(
