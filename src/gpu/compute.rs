@@ -1,5 +1,6 @@
 use super::{GpuContext, RawBuffer, Readback};
 use anyhow::{Context, Result, ensure};
+use std::{collections::HashMap, sync::Mutex};
 use wgpu::ErrorFilter;
 
 pub(crate) struct Kernel {
@@ -8,23 +9,21 @@ pub(crate) struct Kernel {
     groups: u32,
 }
 
-impl Kernel {
-    pub fn new(
-        gpu: &GpuContext,
-        source: String,
-        buffers: &[&RawBuffer],
-        groups: u32,
-    ) -> Result<Self> {
-        let device = &gpu.device;
-        ensure!(
-            buffers.iter().all(|b| b.device == *device),
-            "buffer belongs to another gpu"
-        );
-        ensure!(
-            buffers.len() <= gpu.limits().max_storage_bindings,
-            "too many storage bindings"
-        );
+pub(crate) struct Pipelines<'a> {
+    gpu: &'a GpuContext,
+    by_source: HashMap<&'a str, Mutex<Option<wgpu::ComputePipeline>>>,
+}
 
+impl<'a> Pipelines<'a> {
+    pub fn new(gpu: &'a GpuContext, sources: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            gpu,
+            by_source: sources.into_iter().map(|s| (s, Mutex::new(None))).collect(),
+        }
+    }
+
+    fn compile(gpu: &GpuContext, source: &str) -> Result<wgpu::ComputePipeline> {
+        let device = &gpu.device;
         let scope = device.push_error_scope(ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
@@ -44,6 +43,34 @@ impl Kernel {
             return Err(error).context("compiling generated kernel");
         }
 
+        Ok(pipeline)
+    }
+
+    pub fn bind(&self, source: &str, buffers: &[&RawBuffer], groups: u32) -> Result<Kernel> {
+        let gpu = self.gpu;
+        let device = &gpu.device;
+        ensure!(
+            buffers.iter().all(|b| b.device == *device),
+            "buffer belongs to another gpu"
+        );
+        ensure!(
+            buffers.len() <= gpu.limits().max_storage_bindings,
+            "too many storage bindings"
+        );
+
+        // Only workers compiling the same source wait for one another.
+        // Each dispatch still binds its own buffers outside the lock.
+        let pipeline = {
+            let slot = self
+                .by_source
+                .get(source)
+                .context("missing shader source")?;
+            let mut cached = slot.lock().expect("kernel compiler panicked");
+            match cached.as_ref() {
+                Some(pipeline) => pipeline.clone(),
+                None => cached.insert(Self::compile(gpu, source)?).clone(),
+            }
+        };
         let entries: Vec<_> = buffers
             .iter()
             .enumerate()
@@ -69,11 +96,23 @@ impl Kernel {
             return Err(error).context("binding kernel resources");
         }
 
-        Ok(Self {
+        Ok(Kernel {
             pipeline,
             bindings,
             groups,
         })
+    }
+}
+
+#[cfg(test)]
+impl Kernel {
+    pub fn new(
+        gpu: &GpuContext,
+        source: String,
+        buffers: &[&RawBuffer],
+        groups: u32,
+    ) -> Result<Self> {
+        Pipelines::new(gpu, [source.as_str()]).bind(&source, buffers, groups)
     }
 }
 
@@ -102,4 +141,50 @@ pub(crate) fn submit<'a>(
     }
 
     gpu.queue.submit([encoder.finish()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WRITE: &str = "
+        @group(0) @binding(0) var<storage, read_write> dst: array<u32>;
+        @compute @workgroup_size(1)
+        fn main() { dst[0] = 1u; }
+    ";
+
+    #[test]
+    fn repeated_shaders_share_only_the_pipeline() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let other = WRITE.replace("1u", "2u");
+        let pipelines = Pipelines::new(&gpu, [WRITE, WRITE, &other]);
+        let a = gpu.allocate_buffer::<u32>(1)?;
+        let b = gpu.allocate_buffer::<u32>(2)?;
+        let (first, second) = std::thread::scope(|scope| -> Result<_> {
+            let first = scope.spawn(|| pipelines.bind(WRITE, &[a.raw()], 1));
+            let second = pipelines.bind(WRITE, &[b.raw()], 2)?;
+            Ok((first.join().unwrap()?, second))
+        })?;
+        let third = pipelines.bind(&other, &[b.raw()], 1)?;
+        assert_eq!(first.pipeline, second.pipeline);
+        assert_ne!(first.bindings, second.bindings);
+        assert_eq!((first.groups, second.groups), (1, 2));
+        assert_ne!(first.pipeline, third.pipeline);
+        assert!(pipelines.bind(WRITE, &[], 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_shader_returns_a_validation_error() {
+        let gpu = GpuContext::noop();
+        let pipelines = Pipelines::new(&gpu, ["invalid shader"]);
+        let result = pipelines.bind("invalid shader", &[], 1);
+        assert!(
+            pipelines.by_source["invalid shader"]
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert!(result.is_err());
+    }
 }

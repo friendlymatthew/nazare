@@ -9,25 +9,23 @@ use anyhow::{Context, Result};
 /// Kernel compilation is independent. Keep submission order deterministic
 /// and bound concurrent driver calls, even for long plans.
 fn compile_kernels(
-    dispatches: Vec<crate::compiler::Dispatch>,
-    compile: impl Fn(crate::compiler::Dispatch) -> Result<Kernel> + Sync,
+    dispatches: &[crate::compiler::Dispatch],
+    compile: impl Fn(&crate::compiler::Dispatch) -> Result<Kernel> + Sync,
 ) -> Result<Vec<Kernel>> {
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(8);
     if workers == 1 || dispatches.len() < 4 {
-        return dispatches.into_iter().map(compile).collect();
+        return dispatches.iter().map(compile).collect();
     }
     std::thread::scope(|scope| {
         let chunk = dispatches.len().div_ceil(workers);
         let mut kernels = Vec::with_capacity(dispatches.len());
         let mut jobs = Vec::new();
-        let mut iter = dispatches.into_iter();
-        while iter.len() > 0 {
-            let batch: Vec<_> = iter.by_ref().take(chunk).collect();
+        for batch in dispatches.chunks(chunk) {
             let compile = &compile;
             jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                batch.into_iter().map(compile).collect::<Result<Vec<_>>>()
+                batch.iter().map(compile).collect::<Result<Vec<_>>>()
             })?);
         }
         for job in jobs {
@@ -53,20 +51,6 @@ impl<'a> PreparedQuery<'a> {
         let resources = Resources::allocate(gpu, &plan)?;
         let buffers = &resources.buffers;
 
-        let compile = |dispatch: crate::compiler::Dispatch| -> Result<Kernel> {
-            let mut bindings = Vec::with_capacity(dispatch.bindings.len() + 1);
-            for id in dispatch.bindings {
-                bindings.push(buffers.get(id.0).context("unknown shader buffer")?);
-            }
-
-            let params;
-            if !dispatch.parameters.is_empty() {
-                params = gpu.upload_buffer(&dispatch.parameters)?;
-                bindings.push(params.raw());
-            }
-
-            Kernel::new(gpu, dispatch.source, &bindings, dispatch.workgroups)
-        };
         let checks: Vec<_> = plan
             .resources
             .iter()
@@ -92,7 +76,22 @@ impl<'a> PreparedQuery<'a> {
         }
         let setup_len = setup.len();
         setup.extend(plan.dispatches);
-        let mut setup = compile_kernels(setup, compile)?;
+        let pipelines = gpu::Pipelines::new(gpu, setup.iter().map(|d| d.source.as_str()));
+        let compile = |dispatch: &crate::compiler::Dispatch| -> Result<Kernel> {
+            let mut bindings = Vec::with_capacity(dispatch.bindings.len() + 1);
+            for id in &dispatch.bindings {
+                bindings.push(buffers.get(id.0).context("unknown shader buffer")?);
+            }
+
+            let params;
+            if !dispatch.parameters.is_empty() {
+                params = gpu.upload_buffer(&dispatch.parameters)?;
+                bindings.push(params.raw());
+            }
+
+            pipelines.bind(&dispatch.source, &bindings, dispatch.workgroups)
+        };
+        let mut setup = compile_kernels(&setup, compile)?;
         let kernels = setup.split_off(setup_len);
         if !setup.is_empty() {
             // Queue order makes the index visible without a CPU wait.

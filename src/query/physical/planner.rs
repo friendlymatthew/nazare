@@ -1360,6 +1360,68 @@ mod tests {
     }
 
     #[test]
+    fn group_bound_survives_repeated_build_rows_and_dimension_lookups() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let column = |name: &str, values: &[i32]| {
+            Column::upload_fixed(
+                &gpu,
+                Field {
+                    name: name.into(),
+                    data_type: DataType::integer(IntegerType::I32, 0),
+                },
+                values,
+            )
+        };
+        catalog.register(
+            "people",
+            Table::new([
+                column("person", &[1, 2, 3])?,
+                column("country", &[1, 2, 1])?,
+                column("balance", &[20, 10, 20])?,
+            ])?,
+        )?;
+        catalog.register(
+            "sales",
+            Table::new([
+                column("sale", &[1, 2, 3, 4, 5])?,
+                column("buyer", &[1, 2, 1, 3, 1])?,
+            ])?,
+        )?;
+        catalog.register(
+            "items",
+            Table::new([
+                column("parent", &[1, 2, 3, 4, 5].repeat(16))?,
+                column("item", &(0..80).collect::<Vec<_>>())?,
+            ])?,
+        )?;
+        catalog.register(
+            "countries",
+            Table::new([column("code", &[1, 2])?, column("region", &[10, 30])?])?,
+        )?;
+        for (extra, capacity) in [("region", 3), ("sale", 5), ("item", 80)] {
+            let logical = optimize(
+                &catalog,
+                &format!(
+                    "select person, balance, {extra}, count(*) from people
+                 join sales on person = buyer join items on sale = parent
+                 join countries on country = code
+                 group by person, balance, {extra}"
+                ),
+            )?;
+            let plan = PhysicalPlanner::new(&catalog)
+                .with_limits(GpuLimits {
+                    max_storage_bindings: 16,
+                    ..gpu.limits()
+                })
+                .with_group_strategy(GroupStrategy::Hash)
+                .plan(&logical)?;
+            assert_eq!(plan.schemas()?[plan.root.0].capacity, capacity, "{extra}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unique_build_bounds_group_storage_but_not_the_input_grid() -> Result<()> {
         use crate::query::physical::{AggregateSchedule, GroupExecution, GroupMethod};
         let gpu = GpuContext::noop();

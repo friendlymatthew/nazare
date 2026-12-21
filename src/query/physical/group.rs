@@ -32,7 +32,10 @@ pub(crate) struct ColumnInfo {
     pub unique: bool,
     pub constant_bits: u32,
     pub max_run_length: Option<usize>,
+    // Keep the current join bound even when an earlier join gives a tighter
+    // bound for a subset of columns. Losing a proof only costs space.
     pub(super) dependency: Option<KeyDependency>,
+    pub(super) inherited: Option<KeyDependency>,
     pub dictionary: bool,
     pub nullable: bool,
     pub total: bool,
@@ -48,10 +51,18 @@ impl ColumnInfo {
             constant_bits: 0,
             max_run_length: None,
             dependency: None,
+            inherited: None,
             dictionary: false,
             nullable: false,
             total: false,
         }
+    }
+
+    pub(super) fn tightest_dependency(&self) -> Option<KeyDependency> {
+        [self.dependency, self.inherited]
+            .into_iter()
+            .flatten()
+            .min_by_key(|d| d.max_distinct)
     }
 
     pub fn scan(column: &Column) -> Self {
@@ -70,12 +81,18 @@ impl ColumnInfo {
 /// The input grid must still process every row. Only the group table and
 /// its output can use this bound. Unrelated probe columns may split a group.
 pub(super) fn group_bound(columns: &[ColumnInfo], rows: usize) -> usize {
-    match columns.first().and_then(|c| c.dependency) {
-        Some(dep) if columns.iter().all(|c| c.dependency == Some(dep)) => {
-            rows.min(dep.max_distinct)
-        }
-        _ => rows,
-    }
+    let Some(first) = columns.first() else {
+        return rows;
+    };
+    [first.dependency, first.inherited]
+        .into_iter()
+        .flatten()
+        .filter(|&dep| {
+            columns
+                .iter()
+                .all(|c| c.dependency == Some(dep) || c.inherited == Some(dep))
+        })
+        .fold(rows, |bound, dep| bound.min(dep.max_distinct))
 }
 
 pub(super) struct GroupPlanner<'a> {

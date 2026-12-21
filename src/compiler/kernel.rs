@@ -109,8 +109,11 @@ impl KernelBuilder {
                 n
             } else {
                 let d = u32::try_from(divisor)?;
-                // Round up without overflowing when the count is near u32::MAX.
-                format!("({n} / {d}u + u32({n} % {d}u != 0u))")
+                // Scan and top-k levels differ only in their power-of-two stride.
+                // Keep it out of the shader source and round up without overflow.
+                ensure!(d.is_power_of_two(), "invalid prefix stride");
+                let shift = self.parameter(d.trailing_zeros());
+                format!("(({n} >> {shift}) + u32(({n} & ((1u << {shift}) - 1u)) != 0u))")
             };
             self.live_limit = Some(format!("min(params[0], {count})"));
         }
@@ -518,6 +521,23 @@ mod tests {
         assert_eq!(b.parameters, [60_000_000, 20]);
         assert_eq!((a.workgroups, b.workgroups), (3907, 65535));
 
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_levels_share_shader_with_different_strides() -> Result<()> {
+        let build = |divisor| {
+            let mut kernel = KernelBuilder::new(Grid::block(512))?;
+            kernel.guard_prefix(RowCount::Computed(BufferId(0)), divisor)?;
+            kernel.finish_blocks("")
+        };
+        let a = build(8)?;
+        let b = build(256)?;
+        validate(&a);
+        assert_eq!(a.source, b.source);
+        assert_eq!(a.parameters, [512, 3]);
+        assert_eq!(b.parameters, [512, 8]);
+        assert!(build(3).is_err());
         Ok(())
     }
 

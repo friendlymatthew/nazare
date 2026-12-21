@@ -68,7 +68,13 @@ impl<'a> Pipeline<'a> {
                 let Output::Materialize(projection) = &self.output else {
                     bail!("expected CTE alias projection")
                 };
-                schema.project(projection)?
+                // Separate references may select different rows of the same CTE.
+                let mut alias = schema.project(projection)?;
+                for column in &mut alias.columns {
+                    column.info.dependency = None;
+                    column.info.inherited = None;
+                }
+                alias
             }
             Input::Scan { .. } => self.scan_schema()?,
             Input::Intermediate { pipeline: id } => {
@@ -326,6 +332,7 @@ impl<'a> RelationSchema<'a> {
                 (Some(c), None) => {
                     let mut c = c.clone();
                     if id == join.probe_key && join.pair.is_none() {
+                        c.info.inherited = c.info.tightest_dependency();
                         c.info.dependency = dependency;
                     }
                     c
@@ -333,6 +340,16 @@ impl<'a> RelationSchema<'a> {
                 (None, Some(c)) => {
                     let mut c = c.clone();
                     c.info.unique &= probe.unique && join.pair.is_none();
+                    // Repeating build rows preserves their previous bounds. For
+                    // a unique single-key lookup, a determinant of the probe
+                    // key also determines every fetched build value.
+                    c.info.inherited = if join.pair.is_none() {
+                        probe
+                            .tightest_dependency()
+                            .or_else(|| c.info.tightest_dependency())
+                    } else {
+                        c.info.tightest_dependency()
+                    };
                     c.info.dependency = dependency;
                     c
                 }
