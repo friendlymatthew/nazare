@@ -522,8 +522,20 @@ impl AggregatePlan<'_> {
                     "invalid aggregate constants"
                 );
             }
-            AggregateSchedule::Reduce { rows, partials, .. } => {
-                let mut remaining = row_count;
+            AggregateSchedule::Reduce {
+                rows,
+                rows_per_lane,
+                partials,
+                ..
+            } => {
+                ensure!(
+                    rows_per_lane.is_power_of_two()
+                        && *rows_per_lane <= 256
+                        && u32::try_from(row_count).is_ok()
+                        && (*rows_per_lane == 1 || self.accumulators.is_additive()),
+                    "invalid reduction batch"
+                );
+                let mut remaining = row_count.div_ceil(*rows_per_lane);
                 for (index, grid) in std::iter::once(rows).chain(partials).enumerate() {
                     ensure!(index == 0 || remaining > 1, "redundant reduction pass");
 

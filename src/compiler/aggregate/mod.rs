@@ -106,9 +106,15 @@ pub(super) fn compile(
         AggregateSchedule::Reduce {
             input,
             rows,
+            rows_per_lane,
             partials,
         } => {
-            let mut state = pass(compiler, *rows, &layout, ReductionInput::Rows(input))?;
+            let mut state = pass(
+                compiler,
+                *rows,
+                &layout,
+                ReductionInput::Rows(input, *rows_per_lane),
+            )?;
             for &grid in partials {
                 state = pass(compiler, grid, &layout, ReductionInput::Partials(state))?;
             }
@@ -200,7 +206,7 @@ fn finalize(
 }
 
 enum ReductionInput<'a> {
-    Rows(&'a AggregateInput<'a>),
+    Rows(&'a AggregateInput<'a>, usize),
     Partials(BufferId),
 }
 
@@ -238,7 +244,9 @@ fn pass(
                     }}"
             ));
         }
-        ReductionInput::Rows(input) => load_rows(compiler, &mut kernel, input, layout)?,
+        ReductionInput::Rows(input, batch) => {
+            load_rows(compiler, &mut kernel, input, layout, batch)?
+        }
     }
 
     reduce(&mut kernel, &layout.reductions, width, output)?;
@@ -279,9 +287,27 @@ fn load_rows(
     kernel: &mut KernelBuilder,
     input: &AggregateInput<'_>,
     layout: &AccumulatorLayout,
+    batch: usize,
 ) -> Result<()> {
-    let count = kernel.live_count(compiler.context.input.rows.count)?;
-    kernel.emit(format_args!("state[lane][0] = 0u; if row < {count} {{"));
+    // In a batched pass params[0] counts lanes, so the last tile needs
+    // the original row count for its bounds check.
+    let count = match compiler.context.input.rows.count {
+        RowCount::Known(n) if batch > 1 => kernel.parameter(u32::try_from(n)?),
+        count => kernel.live_count(count)?,
+    };
+    if batch > 1 {
+        let lanes = kernel.lanes();
+        let width = layout.width;
+        let tile = lanes * batch;
+        kernel.emit(format_args!(
+            "var subtotal: array<u32, {width}>;
+            for (var i = 0u; i < {batch}u; i++) {{
+                let row = block * {tile}u + lane + i * {lanes}u;
+                if row >= {count} {{ break; }}"
+        ));
+    } else {
+        kernel.emit(format_args!("state[lane][0] = 0u; if row < {count} {{"));
+    }
     kernel.map_row(compiler.context.input.rows.indices)?;
     if let Some(probe) = &compiler.probe {
         probe.emit(&compiler.context, kernel)?;
@@ -291,17 +317,30 @@ fn load_rows(
         let filter = expr::condition(&compiler.context, &input.predicates, kernel)?;
         kernel.emit(format_args!("if {filter} {{"));
     }
-    kernel.emit("state[lane][0] = 1u;");
+    kernel.emit(if batch > 1 {
+        "subtotal[0]++;"
+    } else {
+        "state[lane][0] = 1u;"
+    });
     emit_expressions(compiler, kernel, input)?;
 
     for reduction in &layout.reductions {
         let offset = reduction.offset;
         let (low, high) = reduction.input_words(compiler, kernel)?;
 
-        kernel.emit(format_args!("state[lane][{offset}] = {low};"));
-
-        if reduction.op.words() == 2 {
-            kernel.emit(format_args!("state[lane][{}] = {high};", offset + 1));
+        if batch > 1 {
+            kernel.emit(format_args!("subtotal[{offset}] += {low};"));
+            if reduction.op.words() == 2 {
+                kernel.emit(format_args!(
+                    "subtotal[{}] += {high} + u32(subtotal[{offset}] < {low});",
+                    offset + 1
+                ));
+            }
+        } else {
+            kernel.emit(format_args!("state[lane][{offset}] = {low};"));
+            if reduction.op.words() == 2 {
+                kernel.emit(format_args!("state[lane][{}] = {high};", offset + 1));
+            }
         }
     }
 
@@ -312,6 +351,9 @@ fn load_rows(
         kernel.emit("}");
     }
     kernel.emit("}");
+    if batch > 1 {
+        kernel.emit("state[lane] = subtotal;");
+    }
 
     Ok(())
 }
@@ -466,6 +508,29 @@ mod tests {
         assert!(dispatch.source.contains("state: array<array<u32, 3>, 64>"));
         assert!(dispatch.source.contains("var step = 32u"));
 
+        if let Output::Aggregate(plan) = &mut physical.pipelines[0].output
+            && let AggregateSchedule::Reduce { rows_per_lane, .. } = &mut plan.schedule
+        {
+            *rows_per_lane = 0;
+        }
+        assert!(physical.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn large_reductions_batch_only_additive_states() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let input = vec![1i32; 131_073];
+        let sum = plan(&gpu, &input, "select sum(x) from numbers")?;
+        assert!(sum.dispatches[0].workgroups < (input.len() / BLOCK) as u32);
+        for pass in &sum.dispatches {
+            compiler::kernel::validate(pass);
+        }
+        let mixed = plan(&gpu, &input, "select sum(x), min(x) from numbers")?;
+        assert_eq!(
+            mixed.dispatches[0].workgroups,
+            input.len().div_ceil(BLOCK) as u32
+        );
         Ok(())
     }
 
@@ -833,6 +898,43 @@ mod tests {
             assert!(plan(&gpu, &[1], sql).is_err(), "{sql}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a gpu"]
+    fn batched_reduction_masks_the_tail_and_preserves_signed_carries() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let mut input = vec![i32::MIN; 131_073];
+        input[0] = 0;
+        *input.last_mut().unwrap() = i32::MAX;
+        let compiled = plan(
+            &gpu,
+            &input,
+            "select count(*), sum(x), avg(x) from numbers where x <> 0",
+        )?;
+        assert!(compiled.dispatches[0].workgroups < (input.len() / BLOCK) as u32);
+        let total = input.iter().map(|&x| i64::from(x)).sum::<i64>();
+        let count = (input.len() - 1) as u64;
+        let mut query = PreparedQuery::new(&gpu, compiled)?;
+        for _ in 0..2 {
+            assert_eq!(
+                query.execute()?.rows,
+                [[
+                    ScalarValue::from(count),
+                    ScalarValue::from(total),
+                    ScalarValue::F64(total as f64 / count as f64)
+                ]]
+            );
+        }
+        let empty = plan(
+            &gpu,
+            &input,
+            "select count(*), sum(x) from numbers where x = 42",
+        )?;
+        let result = PreparedQuery::new(&gpu, empty)?.execute()?;
+        assert_eq!(result.rows[0][0], ScalarValue::from(0u64));
+        assert!(result.rows[0][1].is_null());
         Ok(())
     }
 

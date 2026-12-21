@@ -264,8 +264,12 @@ fn aggregate(f: &mut Formatter<'_>, plan: &AggregatePlan<'_>) -> fmt::Result {
         AggregateSchedule::Reduce {
             input,
             rows,
+            rows_per_lane,
             partials,
         } => {
+            if *rows_per_lane > 1 {
+                writeln!(f, "    Rows per lane {rows_per_lane}")?;
+            }
             stage(
                 f,
                 *rows,

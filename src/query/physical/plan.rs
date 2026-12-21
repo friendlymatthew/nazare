@@ -235,6 +235,12 @@ impl AccumulatorSet {
         &self.states
     }
 
+    pub(super) fn is_additive(&self) -> bool {
+        self.states
+            .iter()
+            .all(|state| state.is_count() || state.is_sum())
+    }
+
     pub(crate) fn words(&self) -> usize {
         self.states.iter().map(|state| state.words()).sum()
     }

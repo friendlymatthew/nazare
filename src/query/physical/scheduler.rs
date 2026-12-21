@@ -259,8 +259,17 @@ impl SchedulingContext<'_> {
             return Ok(AggregateSchedule::Metadata { input, values });
         }
 
+        // Amortize the shared reduction while retaining at least 32 full
+        // workgroups. Extrema need first-value initialization instead.
+        const BATCH: usize = 32;
+        const MIN_BLOCKS: usize = 32;
+        let rows_per_lane = if rows >= MIN_BLOCKS * REDUCE_BLOCK * BATCH && states.is_additive() {
+            BATCH
+        } else {
+            1
+        };
         let rows = Grid {
-            rows,
+            rows: rows.div_ceil(rows_per_lane),
             lanes: REDUCE_BLOCK,
         };
 
@@ -283,6 +292,7 @@ impl SchedulingContext<'_> {
         Ok(AggregateSchedule::Reduce {
             input,
             rows,
+            rows_per_lane,
             partials: rows.levels().skip(1).collect(),
         })
     }

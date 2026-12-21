@@ -95,6 +95,8 @@ pub enum AggregateSchedule<'a> {
     Reduce {
         input: AggregateInput<'a>,
         rows: Grid,
+        /// First pass only. The grid covers ceil(input rows / rows per lane).
+        rows_per_lane: usize,
         partials: Vec<Grid>,
     },
     Grouped {
