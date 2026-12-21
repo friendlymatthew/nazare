@@ -1,10 +1,11 @@
+use crate::query::expr::Expr;
 use crate::{
     catalog::Catalog,
-    query::logical::{AggregateOutput, AggregateValue, ColumnId, LogicalField, LogicalPlan},
+    query::logical::{AggregateValue, ColumnId, LogicalField, LogicalPlan},
     storage::{Column, ColumnStorage},
 };
 
-/// Fetch a dependent string by its grouped source key after selection.
+/// Fetch a dependent string by its projected source key after selection.
 #[derive(Debug, Clone)]
 pub(crate) struct LateText<'a> {
     pub position: usize,
@@ -20,22 +21,40 @@ impl<'a> LateText<'a> {
         if let LogicalPlan::WithInputs { body, .. } = plan {
             return Self::extract(body, catalog);
         }
-        let LogicalPlan::Limit { input, .. } = plan else {
+        let plan = match plan {
+            LogicalPlan::Limit { input, .. } => input.as_mut(),
+            other => other,
+        };
+        let LogicalPlan::OrderBy { input, keys: order } = plan else {
             return vec![];
         };
-        let LogicalPlan::OrderBy { input, keys: order } = input.as_mut() else {
-            return vec![];
-        };
-        let LogicalPlan::Aggregate {
-            input,
-            keys,
-            outputs,
-        } = input.as_mut()
-        else {
-            return vec![];
+        let (source, projected): (_, Vec<_>) = match input.as_ref() {
+            LogicalPlan::Aggregate { input, outputs, .. } => (
+                input,
+                outputs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| match o.value {
+                        AggregateValue::Key(id) => Some((i, id, &o.field)),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            LogicalPlan::Projection { input, assignments } => (
+                input,
+                assignments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| match a.expr {
+                        Expr::Column { id, .. } => Some((i, id, &a.output)),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => return vec![],
         };
         let mut late = Vec::new();
-        let mut scans = vec![input.as_ref()];
+        let mut scans = vec![source.as_ref()];
         while let Some(node) = scans.pop() {
             let (table, columns) = match node {
                 LogicalPlan::InnerJoin { left, right, .. } => {
@@ -52,17 +71,18 @@ impl<'a> LateText<'a> {
             // this very scan proves both dependency and key-to-row mapping.
             let mapping = columns.iter().find_map(|scan| {
                 let key = &table.columns()[scan.source_index];
-                if !key.unique || !key.ordered() || !keys.contains(&scan.output.id) {
+                if !key.unique
+                    || !key.ordered()
+                    || key.field().data_type.fixed_width_bytes() != Some(4)
+                {
                     return None;
                 }
                 let domain = key.domain()?;
                 if domain.max - domain.min + 1 != table.row_count() as i128 {
                     return None;
                 }
-                let output = outputs
-                    .iter()
-                    .find(|o| matches!(o.value, AggregateValue::Key(id) if id == scan.output.id))?;
-                Some((output.field.id, domain.min as u32))
+                let (_, _, field) = projected.iter().find(|(_, id, _)| *id == scan.output.id)?;
+                Some((field.id, domain.min as u32))
             });
             let Some((key, base)) = mapping else { continue };
             for scan in columns {
@@ -71,19 +91,16 @@ impl<'a> LateText<'a> {
                     continue;
                 }
                 let id = scan.output.id;
-                let projects =
-                    |o: &AggregateOutput| matches!(o.value, AggregateValue::Key(src) if src == id);
-                if outputs
+                if projected
                     .iter()
-                    .any(|o| projects(o) && order.iter().any(|k| k.column == o.field.id))
+                    .any(|(_, src, f)| *src == id && order.iter().any(|k| k.column == f.id))
                 {
                     continue;
                 }
-                keys.retain(|&k| k != id);
-                for (position, output) in outputs.iter().enumerate().filter(|(_, o)| projects(o)) {
+                for &(position, _, field) in projected.iter().filter(|(_, src, _)| *src == id) {
                     late.push(Self {
                         position,
-                        field: output.field.clone(),
+                        field: field.clone(),
                         key,
                         base,
                         column,
@@ -92,7 +109,23 @@ impl<'a> LateText<'a> {
             }
         }
         late.sort_by_key(|t| t.position);
-        outputs.retain(|o| !late.iter().any(|t| t.field.id == o.field.id));
+        match input.as_mut() {
+            LogicalPlan::Aggregate { outputs, keys, .. } => {
+                outputs.retain(|o| {
+                    if !late.iter().any(|t| t.field.id == o.field.id) {
+                        return true;
+                    }
+                    if let AggregateValue::Key(id) = o.value {
+                        keys.retain(|k| *k != id);
+                    }
+                    false
+                });
+            }
+            LogicalPlan::Projection { assignments, .. } => {
+                assignments.retain(|a| !late.iter().any(|t| t.field.id == a.output.id))
+            }
+            _ => unreachable!(),
+        }
         late
     }
 }

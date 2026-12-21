@@ -16,10 +16,39 @@ pub(super) fn has_aggregate(items: &[ast::SelectItem]) -> bool {
         .any(|item| aggregate_call(item).is_some() || sum_ratio(item).is_some())
 }
 
-pub(super) fn bind_keys(group: &[ast::Expr], input: &LogicalPlan) -> Result<Vec<ColumnId>> {
+pub(super) fn bind_keys(
+    group: &[ast::Expr],
+    input: &LogicalPlan,
+    items: &[ast::SelectItem],
+) -> Result<Vec<ColumnId>> {
     let mut keys = Vec::new();
     for expression in group {
-        let id = column_expr(input, expression)?.id;
+        // Input names take precedence over SELECT aliases.
+        let mut key = expression;
+        if let ast::Expr::Identifier(name) = expression
+            && input
+                .visit_outputs(&mut |field| {
+                    use std::ops::ControlFlow;
+                    if field.field_ref.name == name.value {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_continue()
+        {
+            let mut aliases = items.iter().filter_map(|item| match item {
+                ast::SelectItem::ExprWithAlias { expr, alias } if alias.value == name.value => {
+                    Some(expr)
+                }
+                _ => None,
+            });
+            if let Some(expr) = aliases.next() {
+                ensure!(aliases.next().is_none(), "ambiguous grouping alias");
+                key = expr;
+            }
+        }
+        let id = column_expr(input, key)?.id;
         if !keys.contains(&id) {
             keys.push(id);
         }
@@ -101,8 +130,11 @@ fn sum_ratio(item: &ast::SelectItem) -> Option<(&ast::Expr, Option<&ast::Ident>)
         ast::Expr::BinaryOp {
             op: ast::BinaryOperator::Divide,
             right,
-            ..
-        } if matches!(unnest(right), ast::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("sum")) => {
+            left,
+        } if (matches!(unnest(left), ast::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("sum"))
+            && matches!(unnest(right), ast::Expr::Value(_)))
+            || matches!(unnest(right), ast::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("sum")) =>
+        {
             Some((expr, alias))
         }
         _ => None,
@@ -137,6 +169,20 @@ fn bind_ratio(expr: &ast::Expr, input: &LogicalPlan) -> Result<AggregateValue> {
         };
         Ok(arg)
     };
+    if let ast::Expr::Value(_) = unnest(right) {
+        let Expr::Literal(crate::ScalarValue::U64 {
+            units: divisor,
+            scale,
+        }) = bind_expr(right, input)?
+        else {
+            bail!("expected numeric divisor")
+        };
+        return Ok(AggregateValue::DivideSum {
+            arg: sum(numerator)?,
+            divisor,
+            scale,
+        });
+    }
     Ok(AggregateValue::SumRatio {
         args: [sum(numerator)?, sum(right)?],
         factor,
@@ -176,7 +222,7 @@ fn aggregate_source(input: &LogicalPlan, id: ColumnId) -> Option<&AggregateFunct
                 _ => None,
             }
         }
-        LogicalPlan::InnerJoin { .. } | LogicalPlan::Scan { .. } => None,
+        LogicalPlan::Cte { .. } | LogicalPlan::InnerJoin { .. } | LogicalPlan::Scan { .. } => None,
     }
 }
 
@@ -185,6 +231,7 @@ fn aggregate_source(input: &LogicalPlan, id: ColumnId) -> Option<&AggregateFunct
 fn has_global_input(input: &LogicalPlan) -> bool {
     match input {
         LogicalPlan::WithInputs { body, .. } => has_global_input(body),
+        LogicalPlan::Cte { .. } => true,
         LogicalPlan::InnerJoin { .. } | LogicalPlan::Scan { .. } => false,
         LogicalPlan::Aggregate { keys, .. } => keys.is_empty(),
         LogicalPlan::Filter { input, .. }
@@ -249,9 +296,19 @@ fn bind_aggregate(
     let ty = expr.data_type();
     let prior_total = matches!(expr, crate::query::expr::Expr::Column { id, .. }
         if matches!(aggregate_source(input, id), Some(AggregateFunction::Count | AggregateFunction::CountValid(_) | AggregateFunction::Sum(_))));
+    // The producer schema proves the total and nullability of a CTE column during planning.
+    let prior_total = prior_total
+        || matches!(input, LogicalPlan::Cte { .. })
+            && matches!(
+                ty,
+                DataType::Integer {
+                    kind: IntegerType::I64 | IntegerType::U64,
+                    ..
+                }
+            );
     let sum_type = ty
         .sum_type()
-        .or_else(|| (prior_total && matches!(name.as_str(), "sum" | "avg")).then_some(ty))
+        .or_else(|| (prior_total && matches!(name.as_str(), "sum" | "avg" | "max")).then_some(ty))
         .context("aggregates require 32-bit integer inputs")?;
 
     Ok(match name.as_str() {

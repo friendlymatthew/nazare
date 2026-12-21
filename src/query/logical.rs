@@ -81,6 +81,7 @@ pub struct AggregateOutput {
 pub enum AggregateValue {
     Key(ColumnId),
     Function(AggregateFunction),
+    DivideSum { arg: Expr, divisor: u64, scale: u8 },
     SumRatio { args: [Expr; 2], factor: u64 },
 }
 
@@ -89,6 +90,7 @@ impl AggregateValue {
         match self {
             Self::Key(_) => &[],
             Self::Function(f) => f.argument().map_or(&[], std::slice::from_ref),
+            Self::DivideSum { arg, .. } => std::slice::from_ref(arg),
             Self::SumRatio { args, .. } => args,
         }
     }
@@ -134,6 +136,11 @@ pub enum LogicalPlan {
         input: Box<LogicalPlan>,
         keys: Vec<OrderKey>,
     },
+    Cte {
+        slot: usize,
+        qualifier: String,
+        columns: Vec<ScanColumn>,
+    },
     Scan {
         qualifier: String,
         table: TableId,
@@ -156,6 +163,7 @@ pub enum LogicalPlan {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubqueryKind {
+    Relation,
     Membership,
     Scalar,
 }
@@ -187,7 +195,7 @@ impl LogicalPlan {
             Self::Limit { input, .. }
             | Self::Filter { input, .. }
             | Self::OrderBy { input, .. } => input.visit_outputs(visitor),
-            Self::Scan { columns, .. } => columns
+            Self::Cte { columns, .. } | Self::Scan { columns, .. } => columns
                 .iter()
                 .try_for_each(|column| visitor(&column.output)),
             Self::Aggregate { outputs, .. } => outputs.iter().try_for_each(|o| visitor(&o.field)),

@@ -98,6 +98,39 @@ fn slt() -> Result<()> {
     let mut catalog = Catalog::default();
     catalog.register("orders", orders(&gpu)?)?;
 
+    let integer = |name: &str, values: &[i32]| {
+        Column::upload_fixed(
+            &gpu,
+            Field {
+                name: name.into(),
+                data_type: DataType::integer(IntegerType::I32, 0),
+            },
+            values,
+        )
+    };
+    catalog.register(
+        "measurements",
+        Table::new([
+            integer("owner", &[1, 1, 1, 2, 2, 2, 3, 3, 5, 6])?,
+            integer("reading", &[25, 25, 25, 75, 75, 76, 99, 100, -5, 126])?,
+            integer(
+                "amount",
+                &[
+                    2_000_000_000,
+                    2_000_000_000,
+                    2_000_000_000,
+                    2_000_000_000,
+                    2_000_000_000,
+                    2_000_000_000,
+                    2_000_000_000,
+                    2_000_000_000,
+                    -1,
+                    1,
+                ],
+            )?,
+        ])?,
+    )?;
+
     // Non-contiguous prefix matches on both sides of a bitmap word boundary.
     let labels: Vec<_> = (0..35)
         .map(|i| match i {

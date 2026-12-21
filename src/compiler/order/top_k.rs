@@ -116,7 +116,9 @@ fn gather(
                 ..
             } => {
                 remap(&mut numerator.layout)?;
-                remap(&mut denominator.layout)?;
+                if !matches!(denominator.layout, BufferLayout::Constant(_)) {
+                    remap(&mut denominator.layout)?;
+                }
             }
             ColumnValue::Average { sum, count } => {
                 remap(&mut sum.layout)?;

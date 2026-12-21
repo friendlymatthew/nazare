@@ -16,3 +16,8 @@ fn compare_scaled(x: vec2u, a: u32, y: vec2u, b: u32, signed_value: bool) -> i32
     if lhs.y != rhs.y { return select(1, -1, lhs.y < rhs.y); }
     return i32(lhs.x > rhs.x) - i32(lhs.x < rhs.x);
 }
+
+fn times_count(x: u32, count: u32, signed_value: bool) -> vec2u {
+    let product = wide_product(x, count, false);
+    return vec2u(product.x, product.y - select(0u, count, signed_value && x >= 0x80000000u));
+}

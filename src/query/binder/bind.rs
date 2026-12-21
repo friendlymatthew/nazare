@@ -46,6 +46,7 @@ fn split_selection<'a>(
 pub struct Binder<'a> {
     catalog: &'a Catalog,
     next_column_id: u32,
+    ctes: Vec<(String, usize)>,
     pub(super) inputs: Vec<(crate::query::logical::SubqueryKind, LogicalPlan)>,
 }
 
@@ -54,6 +55,7 @@ impl<'a> Binder<'a> {
         Self {
             catalog,
             next_column_id: 0,
+            ctes: Vec::new(),
             inputs: Vec::new(),
         }
     }
@@ -76,7 +78,33 @@ impl<'a> Binder<'a> {
     }
 
     pub(super) fn try_bind_query(&mut self, query: &ast::Query) -> Result<LogicalPlan> {
-        ensure!(query.with.is_none(), "with is not supported");
+        let start = self.ctes.len();
+        if let Some(with) = &query.with {
+            ensure!(!with.recursive, "recursive CTEs are unsupported");
+            for cte in &with.cte_tables {
+                ensure!(
+                    cte.alias.columns.is_empty()
+                        && cte.from.is_none()
+                        && cte.materialized.is_none(),
+                    "unsupported CTE modifier"
+                );
+                let name = &cte.alias.name.value;
+                ensure!(
+                    !self.ctes[start..].iter().any(|(n, _)| n == name),
+                    "duplicate CTE {name}"
+                );
+                let producer = self.try_bind_query(&cte.query)?;
+                self.ctes.push((name.clone(), self.inputs.len()));
+                self.inputs
+                    .push((crate::query::logical::SubqueryKind::Relation, producer));
+            }
+        }
+        let result = self.bind_query_body(query);
+        self.ctes.truncate(start);
+        result
+    }
+
+    fn bind_query_body(&mut self, query: &ast::Query) -> Result<LogicalPlan> {
         ensure!(query.fetch.is_none(), "fetch is not supported");
         ensure!(
             query.locks.is_empty()
@@ -174,7 +202,7 @@ impl<'a> Binder<'a> {
         group: &[ast::Expr],
         items: &[ast::SelectItem],
     ) -> Result<LogicalPlan> {
-        let keys = aggregate::bind_keys(group, &input)?;
+        let keys = aggregate::bind_keys(group, &input, items)?;
         let mut outputs = Vec::with_capacity(items.len());
 
         for item in items {
@@ -203,7 +231,8 @@ impl<'a> Binder<'a> {
         let mut names = std::collections::HashSet::new();
         let mut source = |table: &ast::TableFactor| -> Result<_> {
             let input = self.try_bind_source(table)?;
-            if let LogicalPlan::Scan { qualifier, .. } = &input {
+            if let LogicalPlan::Scan { qualifier, .. } | LogicalPlan::Cte { qualifier, .. } = &input
+            {
                 ensure!(
                     names.insert(qualifier.clone()),
                     "duplicate table name {qualifier}"
@@ -248,28 +277,30 @@ impl<'a> Binder<'a> {
                 }
                 return self.bind_exists(plan, subquery, filters);
             }
-            let predicate = if terms.iter().any(|e| {
-                matches!(
-                    e,
-                    ast::Expr::In {
-                        target: ast::InTarget::Subquery(_),
-                        ..
+            let mut filters = Vec::new();
+            for term in terms {
+                if let ast::Expr::BinaryOp { left, op, right } = term
+                    && let ast::Expr::Subquery(query) = super::aggregate::unnest(right)
+                {
+                    let lhs = bind_expr(left, &plan)?;
+                    match op {
+                        ast::BinaryOperator::Lt => {
+                            plan = self.bind_average_filter(plan, lhs, query)?
+                        }
+                        ast::BinaryOperator::Eq => filters.push(self.bind_scalar_comparison(
+                            lhs,
+                            crate::query::expr::BinaryOp::Equal,
+                            query,
+                        )?),
+                        _ => bail!("unsupported scalar comparison"),
                     }
-                )
-            }) {
-                let terms = terms
-                    .into_iter()
-                    .map(|term| self.bind_conjunct(term, &plan))
-                    .collect::<Result<Vec<_>>>()?;
-                Expr::combine(crate::query::expr::BinaryOp::And, terms)
-                    .context("missing predicate")?
-            } else {
-                bind_expr(expr, &plan)?
+                } else {
+                    filters.push(self.bind_conjunct(term, &plan)?);
+                }
+            }
+            let Some(predicate) = Expr::combine(crate::query::expr::BinaryOp::And, filters) else {
+                return Ok(plan);
             };
-            ensure!(
-                predicate.data_type() == DataType::Boolean,
-                "where requires a boolean predicate"
-            );
             if let LogicalPlan::InnerJoin { predicates, .. } = &mut plan {
                 predicates.push(predicate);
             } else {
@@ -382,6 +413,34 @@ impl<'a> Binder<'a> {
             alias.as_ref().is_none_or(|a| a.columns.is_empty()),
             "table column aliases are unsupported"
         );
+        if let Some(&(_, slot)) = self.ctes.iter().rev().find(|(n, _)| n == &ident.value) {
+            let mut fields = Vec::new();
+            let _ = self.inputs[slot].1.visit_outputs(&mut |field| {
+                fields.push(field.field_ref.clone());
+                ControlFlow::<()>::Continue(())
+            });
+            let columns = fields
+                .into_iter()
+                .enumerate()
+                .map(|(source_index, field_ref)| {
+                    Ok(ScanColumn {
+                        source_index,
+                        output: LogicalField {
+                            id: self.try_allocate_column_id()?,
+                            field_ref,
+                        },
+                    })
+                })
+                .collect::<Result<_>>()?;
+            return Ok(LogicalPlan::Cte {
+                slot,
+                qualifier: alias
+                    .as_ref()
+                    .map_or(&ident.value, |a| &a.name.value)
+                    .clone(),
+                columns,
+            });
+        }
         self.try_bind_scan(
             &ident.value,
             alias.as_ref().map_or(&ident.value, |a| &a.name.value),

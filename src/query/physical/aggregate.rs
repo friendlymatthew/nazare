@@ -91,6 +91,18 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
 
                 FinalizeExpr::Key(*id)
             }
+            AggregateValue::DivideSum {
+                arg,
+                divisor,
+                scale,
+            } => {
+                let sum = self.sum(arg, arg.data_type().sum_type().unwrap_or(arg.data_type()))?;
+                FinalizeExpr::DivideSum {
+                    sum: self.accumulators.register(sum),
+                    divisor: *divisor,
+                    scale: *scale,
+                }
+            }
             AggregateValue::SumRatio { args, factor } => {
                 let mut register = |arg: &'a Expr| -> Result<_> {
                     let ty = arg.data_type().sum_type().unwrap_or(arg.data_type());

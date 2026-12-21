@@ -236,6 +236,13 @@ pub(super) fn compile(
         // unpacking. Preserve the actual stored width for result decoding.
         let bits = match value.layout {
             BufferLayout::Words { bits, .. } => bits.max(32),
+            BufferLayout::Aggregate { is_count, .. } => {
+                if !is_count && column.field.data_type.fixed_width_bytes() == Some(8) {
+                    64
+                } else {
+                    32
+                }
+            }
             BufferLayout::Constant(None) if capacity == 0 => 32,
             _ => anyhow::bail!("expected fixed-width join payload"),
         };

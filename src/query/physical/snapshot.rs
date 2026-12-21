@@ -20,6 +20,7 @@ impl Display for PhysicalPlan<'_> {
             writeln!(f, "Pipeline {index}")?;
 
             match &pipeline.input {
+                Input::Cte { slot, .. } => writeln!(f, "  Read CTE {slot}")?,
                 Input::Scan { columns, row_count } => {
                     writeln!(f, "  Scan rows={row_count}")?;
 
@@ -302,6 +303,11 @@ fn aggregate(f: &mut Formatter<'_>, plan: &AggregatePlan<'_>) -> fmt::Result {
 
         match output.value {
             FinalizeExpr::Key(id) => writeln!(f, "#{}", id.0)?,
+            FinalizeExpr::DivideSum {
+                sum,
+                divisor,
+                scale,
+            } => writeln!(f, "@{} / {divisor}e-{scale}", sum.0)?,
             FinalizeExpr::SumRatio {
                 numerator,
                 denominator,
@@ -416,6 +422,7 @@ fn expression(expr: &Expr) -> String {
                 BinaryOp::Multiply => "*",
                 BinaryOp::Divide => "/",
                 BinaryOp::Modulo => "%",
+                BinaryOp::BelowAverage { .. } => "BELOW_AVERAGE",
                 BinaryOp::StartsWith => "STARTS_WITH",
                 BinaryOp::Equal => "=",
                 BinaryOp::NotEqual => "!=",

@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SubqueryLayout {
+    Relation,
     Scalar,
     Empty,
     Bitmap { base: u32, size: u32, byte_len: u64 },
@@ -21,6 +22,9 @@ impl SubqueryLayout {
         schema: &RelationSchema<'_>,
         limits: GpuLimits,
     ) -> Result<Self> {
+        if kind == SubqueryKind::Relation {
+            return Ok(Self::Relation);
+        }
         let [column] = schema.columns.as_slice() else {
             bail!("expected one subquery column")
         };
@@ -64,6 +68,7 @@ impl SubqueryLayout {
 
     fn kind(self) -> SubqueryKind {
         match self {
+            Self::Relation => SubqueryKind::Relation,
             Self::Scalar => SubqueryKind::Scalar,
             Self::Empty | Self::Bitmap { .. } => SubqueryKind::Membership,
         }
@@ -88,7 +93,7 @@ pub(super) fn validate_slots(
     };
     let input = match plan {
         LogicalPlan::WithInputs { .. } => bail!("expected flattened subquery inputs"),
-        LogicalPlan::Scan { .. } => return Ok(()),
+        LogicalPlan::Cte { .. } | LogicalPlan::Scan { .. } => return Ok(()),
         LogicalPlan::InnerJoin {
             left,
             right,

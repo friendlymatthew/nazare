@@ -33,6 +33,10 @@ pub struct Pipeline<'a> {
 
 #[derive(Debug)]
 pub enum Input<'a> {
+    Cte {
+        slot: usize,
+        schema: Box<super::RelationSchema<'a>>,
+    },
     Scan {
         columns: Vec<PhysicalColumn<'a>>,
         row_count: usize,
@@ -258,7 +262,11 @@ impl Accumulator {
     }
 
     pub(crate) fn words(self) -> usize {
-        if self.is_sum() { 2 } else { 1 }
+        if !self.is_count() && self.data_type().fixed_width_bytes() == Some(8) {
+            2
+        } else {
+            1
+        }
     }
 }
 
@@ -272,6 +280,11 @@ pub struct PhysicalAggregateOutput<'a> {
 pub enum FinalizeExpr {
     Key(ColumnId),
     State(AccumulatorId),
+    DivideSum {
+        sum: AccumulatorId,
+        divisor: u64,
+        scale: u8,
+    },
     SumRatio {
         numerator: AccumulatorId,
         denominator: AccumulatorId,

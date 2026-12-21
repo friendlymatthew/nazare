@@ -60,7 +60,7 @@ pub fn optimizer(mut plan: LogicalPlan) -> LogicalPlan {
 fn eliminate_projection(plan: &mut LogicalPlan) {
     let (input, assignments) = match plan {
         LogicalPlan::WithInputs { body, .. } => return eliminate_projection(body),
-        LogicalPlan::Scan { .. } => return,
+        LogicalPlan::Cte { .. } | LogicalPlan::Scan { .. } => return,
         LogicalPlan::InnerJoin { left, right, .. } => {
             eliminate_projection(left);
             return eliminate_projection(right);
@@ -195,6 +195,18 @@ fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: boo
                 columns,
             }
         }
+        Cte {
+            slot,
+            qualifier,
+            mut columns,
+        } => {
+            columns.retain(|column| required.contains(column.output.id));
+            Cte {
+                slot,
+                qualifier,
+                columns,
+            }
+        }
         Scan {
             table,
             mut columns,
@@ -326,6 +338,7 @@ fn inline_projection(
     for output in outputs.iter_mut() {
         match &mut output.value {
             AggregateValue::Key(key) => *key = source(*key).unwrap(),
+            AggregateValue::DivideSum { arg, .. } => inline(arg, &bindings),
             AggregateValue::SumRatio { args, .. } => {
                 for arg in args {
                     inline(arg, &bindings);

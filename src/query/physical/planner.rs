@@ -218,6 +218,7 @@ impl<'a> PhysicalPlanner<'a> {
         'a: 'plan,
     {
         let mut planned = Vec::new();
+        let mut relations = Vec::new();
         let mut body = logical;
         if let LogicalPlan::WithInputs {
             inputs,
@@ -226,14 +227,15 @@ impl<'a> PhysicalPlanner<'a> {
         {
             for (kind, input) in inputs {
                 super::subquery::validate_slots(input, &planned)?;
-                let (plan, schema) = self.plan_query(input)?;
+                let (plan, schema) = self.plan_query(input, &relations)?;
                 let layout = super::SubqueryLayout::plan(*kind, &schema, self.limits)?;
+                relations.push(matches!(layout, super::SubqueryLayout::Relation).then_some(schema));
                 planned.push((layout, plan));
             }
             body = outer;
         }
         super::subquery::validate_slots(body, &planned)?;
-        let (mut plan, _) = self.plan_query(body)?;
+        let (mut plan, _) = self.plan_query(body, &relations)?;
         plan.inputs = planned;
         Ok(plan)
     }
@@ -241,6 +243,7 @@ impl<'a> PhysicalPlanner<'a> {
     fn plan_query<'plan>(
         &self,
         logical: &'plan LogicalPlan,
+        relations: &[Option<RelationSchema<'plan>>],
     ) -> Result<(PhysicalPlan<'plan>, RelationSchema<'plan>)>
     where
         'a: 'plan,
@@ -282,8 +285,11 @@ impl<'a> PhysicalPlanner<'a> {
         let mut schemas = Vec::new();
         let mut pipelines = Vec::new();
         let mut expansions = Vec::new();
-        if matches!(node, LogicalPlan::InnerJoin { .. }) {
-            self.plan_join_tree(node, &mut pipelines, &mut schemas)?;
+        if matches!(
+            node,
+            LogicalPlan::InnerJoin { .. } | LogicalPlan::Cte { .. }
+        ) {
+            self.plan_join_tree(node, &mut pipelines, &mut schemas, relations)?;
             expansions =
                 super::ordered_join::preferred_expansions(&pipelines, &schemas, self.limits);
         } else {
@@ -405,11 +411,52 @@ impl<'a> PhysicalPlanner<'a> {
         Ok((plan, schemas.pop().context("missing root schema")?))
     }
 
+    // Alias columns with fresh query IDs while retaining the producer's
+    // storage identities. This projection has no writes or dispatches.
+    fn cte_reference(
+        slot: usize,
+        columns: &'a [ScanColumn],
+        relations: &[Option<RelationSchema<'a>>],
+    ) -> Result<Pipeline<'a>> {
+        let schema = relations
+            .get(slot)
+            .and_then(Option::as_ref)
+            .context("invalid CTE input slot")?;
+        let outputs = columns
+            .iter()
+            .map(|column| {
+                let source = schema
+                    .columns
+                    .get(column.source_index)
+                    .context("invalid CTE column")?;
+                Ok(ProjectionOutput {
+                    field: &column.output,
+                    source: ProjectionSource::Existing(source.field.id),
+                    domain: source.info.domain,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Pipeline {
+            input: Input::Cte {
+                slot,
+                schema: Box::new(schema.clone()),
+            },
+            definitions: BTreeMap::new(),
+            output: Output::Materialize(ProjectionPlan {
+                outputs,
+                expressions: vec![],
+                writes: vec![],
+                schedule: Default::default(),
+            }),
+        })
+    }
+
     fn plan_join_tree(
         &self,
         node: &'a LogicalPlan,
         pipelines: &mut Vec<Pipeline<'a>>,
         schemas: &mut Vec<RelationSchema<'a>>,
+        relations: &[Option<RelationSchema<'a>>],
     ) -> Result<Rows<'a>> {
         let LogicalPlan::InnerJoin {
             distinct_right,
@@ -421,10 +468,32 @@ impl<'a> PhysicalPlanner<'a> {
         } = node
         else {
             // Keep filters pending until we know which kernel will consume them.
-            return self.plan_rows(node);
+            let mut base = node;
+            let mut predicates = Vec::new();
+            while let LogicalPlan::Filter { predicate, input } = base {
+                predicates.push(predicate);
+                base = input;
+            }
+            let pipeline = match base {
+                LogicalPlan::Aggregate { .. } => self.plan_node(base)?,
+                LogicalPlan::Cte { slot, columns, .. } => {
+                    Self::cte_reference(*slot, columns, relations)?
+                }
+                _ => return self.plan_rows(node),
+            };
+
+            let id = PipelineId(pipelines.len());
+            schemas.push(pipeline.schema(schemas)?);
+            pipelines.push(pipeline);
+            let mut rows = Rows::intermediate(id, &schemas[id.0]);
+            for predicate in predicates {
+                rows.resolve(predicate)?;
+                rows.predicates.push(predicate);
+            }
+            return Ok(rows);
         };
-        let left = self.plan_join_tree(left, pipelines, schemas)?;
-        let right = self.plan_join_tree(right, pipelines, schemas)?;
+        let left = self.plan_join_tree(left, pipelines, schemas, relations)?;
+        let right = self.plan_join_tree(right, pipelines, schemas, relations)?;
         if *distinct_right {
             ensure!(
                 keys.len() == 1 && predicates.is_empty(),
@@ -447,7 +516,16 @@ impl<'a> PhysicalPlanner<'a> {
             .collect::<Vec<_>>();
         let mut finish = |mut rows: Rows<'a>, key, build| -> Result<_> {
             if let Input::Intermediate { pipeline } = rows.input {
-                return Ok((pipeline, key, Vec::new()));
+                ensure!(
+                    rows.predicates.is_empty()
+                        || rows.context(self.limits)?.join_filter_fits(
+                            key,
+                            &rows.predicates,
+                            build
+                        )?,
+                    "insufficient bindings for intermediate join filter"
+                );
+                return Ok((pipeline, key, rows.predicates));
             }
             let filters =
                 if rows
@@ -541,6 +619,7 @@ impl<'a> PhysicalPlanner<'a> {
     fn plan_rows(&self, node: &'a LogicalPlan) -> Result<Rows<'a>> {
         match node {
             LogicalPlan::WithInputs { .. }
+            | LogicalPlan::Cte { .. }
             | LogicalPlan::Limit { .. }
             | LogicalPlan::InnerJoin { .. } => {
                 anyhow::bail!("expected pipeline boundary")
@@ -705,6 +784,64 @@ mod tests {
     fn optimize(catalog: &Catalog, sql: &str) -> Result<LogicalPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         Ok(optimizer(Binder::new(catalog).try_bind(&statement)?))
+    }
+
+    #[test]
+    fn grouped_cte_is_shared_by_scalar_and_join() -> Result<()> {
+        let mut catalog = Catalog::default();
+        let field = Field {
+            name: "population".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        catalog.register(
+            "places",
+            Table::new([Column::upload_fixed(
+                &GpuContext::noop(),
+                field,
+                &[1i32, 1, 2],
+            )?])?,
+        )?;
+        let mut logical = optimize(
+            &catalog,
+            "with totals as (
+            select population as k, sum(population) as total from places group by k
+        ) select population, total from places, totals
+          where population = k and total = (select max(total) from totals)",
+        )?;
+        let planner = PhysicalPlanner::new(&catalog);
+        let plan = planner.plan(&logical)?;
+        use crate::query::physical::SubqueryLayout;
+        let [
+            (SubqueryLayout::Relation, producer),
+            (SubqueryLayout::Scalar, scalar),
+        ] = plan.inputs.as_slice()
+        else {
+            panic!("expected one shared producer and its scalar reduction");
+        };
+        assert_eq!(producer.pipelines.len(), 1);
+        for consumer in [scalar, &plan] {
+            assert_eq!(
+                consumer
+                    .pipelines
+                    .iter()
+                    .filter(|p| matches!(p.input, Input::Cte { slot: 0, .. }))
+                    .count(),
+                1
+            );
+        }
+
+        let LogicalPlan::WithInputs { inputs, .. } = &mut logical else {
+            unreachable!()
+        };
+        inputs.swap(0, 1);
+        assert!(
+            planner
+                .plan(&logical)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid CTE input slot")
+        );
+        Ok(())
     }
 
     const MEMBERSHIP: &str =

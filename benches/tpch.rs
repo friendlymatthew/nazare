@@ -28,6 +28,8 @@ const QUERIES: &[(u32, &str, &str)] = &[
     (11, include_str!("queries/tpch/q11.sql"), "partsupp"),
     (12, include_str!("queries/tpch/q12.sql"), "lineitem"),
     (14, include_str!("queries/tpch/q14.sql"), "lineitem"),
+    (15, include_str!("queries/tpch/q15.sql"), "lineitem"),
+    (17, include_str!("queries/tpch/q17.sql"), "lineitem"),
     (18, include_str!("queries/tpch/q18.sql"), "lineitem"),
     (19, include_str!("queries/tpch/q19.sql"), "lineitem"),
 ];

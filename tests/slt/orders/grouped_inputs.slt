@@ -1,0 +1,52 @@
+# The two winning totals exceed one word. The runner-up has a larger low word.
+query II
+WITH totals AS (
+    SELECT owner AS k, sum(amount) AS total FROM measurements GROUP BY k
+)
+SELECT id, t.total FROM orders, totals t
+WHERE id = t.k AND t.total = (SELECT max(total) FROM totals)
+ORDER BY id;
+----
+1 6000000000
+2 6000000000
+
+query II
+WITH totals AS (
+    SELECT owner, sum(amount) AS total FROM measurements WHERE owner = 4 GROUP BY owner
+)
+SELECT id, total FROM orders, totals
+WHERE id = owner AND total = (SELECT max(total) FROM totals)
+ORDER BY id;
+----
+
+# Group 1 ties exactly, group 2 is just above and group 3 just below.
+# Missing groups must not match. Group 5 has a negative average.
+query I
+SELECT id FROM orders o WHERE quantity < (
+    SELECT 0.2 * avg(reading) FROM measurements m WHERE m.owner = o.id
+) ORDER BY id;
+----
+2
+6
+
+query R
+SELECT sum(quantity) / 2.5 FROM orders WHERE quantity < (
+    SELECT avg(reading) * 0.2 FROM measurements WHERE id = owner
+);
+----
+16
+
+query R
+SELECT sum(quantity) / 7.0 FROM orders WHERE id = 0;
+----
+NULL
+
+# The inner definition shadows the outer name only in its own scope.
+query I
+WITH data AS (SELECT id FROM orders)
+SELECT id FROM data WHERE id IN (
+    WITH data AS (SELECT owner FROM measurements WHERE owner = 3)
+    SELECT owner FROM data
+);
+----
+3

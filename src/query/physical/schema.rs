@@ -141,6 +141,7 @@ fn aggregate_schema<'a>(
             FinalizeExpr::Key(id) => {
                 info = source(id).context("unknown grouping key")?;
                 info.ordered = false;
+                info.unique |= matches!(plan.schedule, AggregateSchedule::Grouped { keys, .. } if keys.len()==1);
                 stored(out.field)
             }
             FinalizeExpr::State(id) => {
@@ -153,7 +154,7 @@ fn aggregate_schema<'a>(
                 info.nullable = nullable;
                 StorageKind::DeferredAverage
             }
-            FinalizeExpr::SumRatio { .. } => {
+            FinalizeExpr::DivideSum { .. } | FinalizeExpr::SumRatio { .. } => {
                 info.nullable = nullable;
                 StorageKind::DeferredSumRatio
             }

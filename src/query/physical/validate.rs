@@ -41,6 +41,12 @@ impl<'a> PhysicalPlan<'a> {
 impl<'a> Pipeline<'a> {
     pub(super) fn schema(&self, schemas: &[RelationSchema<'a>]) -> Result<RelationSchema<'a>> {
         let schema = match self.input {
+            Input::Cte { ref schema, .. } => {
+                let Output::Materialize(projection) = &self.output else {
+                    bail!("expected CTE alias projection")
+                };
+                schema.project(projection)?
+            }
             Input::Scan { .. } => self.scan_schema()?,
             Input::Intermediate { pipeline: id } => {
                 let input = schemas.get(id.0).context("invalid pipeline dependency")?;
@@ -405,7 +411,14 @@ impl AggregatePlan<'_> {
                         || matches!(input.expressions.get(id.0),
                     Some(crate::query::expr::Expr::Column { id, data_type }) if *data_type == ty && source(*id).is_some_and(|c| c.total))
                 }
-                Accumulator::Min(id, _) | Accumulator::Max(id, _) => valid(id),
+                Accumulator::Min(id, _) => valid(id),
+                Accumulator::Max(id, ty) => {
+                    valid(id)
+                        || (matches!(
+                            self.schedule,
+                            AggregateSchedule::Reduce { .. } | AggregateSchedule::Metadata { .. }
+                        ) && matches!(input.expressions.get(id.0), Some(crate::query::expr::Expr::Column { id, data_type }) if *data_type == ty && source(*id).is_some_and(|c| c.total && !c.nullable)))
+                }
             };
             ensure!(known, "unknown aggregate expression");
         }
@@ -415,6 +428,10 @@ impl AggregatePlan<'_> {
                 FinalizeExpr::State(id) => {
                     ensure!(id.0 < states.len(), "unknown accumulator")
                 }
+                FinalizeExpr::DivideSum { sum, .. } => ensure!(
+                    states.get(sum.0).is_some_and(|s| s.is_sum()),
+                    "expected SUM numerator"
+                ),
                 FinalizeExpr::SumRatio {
                     numerator,
                     denominator,

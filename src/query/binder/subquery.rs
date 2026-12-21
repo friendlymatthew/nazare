@@ -143,7 +143,108 @@ impl Binder<'_> {
         })
     }
 
-    fn bind_scalar_comparison(
+    // A missing group yields NULL, so an inner join is equivalent only for
+    // a positive WHERE conjunct. Keep the lookup columns out of SELECT *.
+    pub(super) fn bind_average_filter(
+        &mut self,
+        outer: LogicalPlan,
+        lhs: Expr,
+        query: &ast::Query,
+    ) -> Result<LogicalPlan> {
+        let mut query = query.clone();
+        let ast::SetExpr::Select(select) = query.body.as_mut() else {
+            bail!("expected scalar SELECT")
+        };
+        let Some(ast::Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Eq,
+            right,
+        }) = select.selection.take()
+        else {
+            bail!("expected one correlation equality")
+        };
+        let [ast::SelectItem::UnnamedExpr(expr)] = select.projection.as_mut_slice() else {
+            bail!("expected one AVG")
+        };
+        let (multiplier, divisor) = extract_multiplier(expr)?;
+        let mut groups = self.try_bind_query(&query)?;
+        let LogicalPlan::Aggregate {
+            input,
+            keys,
+            outputs,
+        } = &mut groups
+        else {
+            bail!("expected AVG")
+        };
+        ensure!(
+            keys.is_empty() && matches!(input.as_ref(), LogicalPlan::Scan { .. }),
+            "expected global AVG of a scan"
+        );
+        let AggregateValue::Function(AggregateFunction::Avg(arg)) = &outputs[0].value else {
+            bail!("expected AVG")
+        };
+        ensure!(
+            arg.data_type() == lhs.data_type()
+                && matches!(
+                    lhs.data_type(),
+                    DataType::Integer {
+                        kind: IntegerType::I32 | IntegerType::U32,
+                        ..
+                    }
+                ),
+            "expected matching word operands for AVG"
+        );
+        let local = |e: &ast::Expr| super::expr::column_expr(input, e);
+        let (key, remote) = match (local(&left), local(&right)) {
+            (Ok(key), Err(_)) => (key, right),
+            (Err(_), Ok(key)) => (key, left),
+            _ => bail!("expected one local and one outer key"),
+        };
+        if let ast::Expr::CompoundIdentifier(parts) = remote.as_ref()
+            && matches!(input.as_ref(), LogicalPlan::Scan { qualifier, .. } if qualifier == &parts[0].value)
+        {
+            bail!("unknown local correlation column");
+        }
+        let probe = super::expr::column_expr(&outer, &remote)?;
+        keys.push(key.id);
+        let field = LogicalField {
+            id: self.try_allocate_column_id()?,
+            field_ref: key.field_ref.clone(),
+        };
+        let equality = bind_binary(
+            &ast::BinaryOperator::Eq,
+            Expr::from(probe),
+            Expr::from(&field),
+        )?;
+        let residual = Expr::binary(
+            lhs,
+            BinaryOp::BelowAverage {
+                multiplier,
+                divisor,
+            },
+            Expr::from(&outputs[0].field),
+            DataType::Boolean,
+        );
+        outputs.push(AggregateOutput {
+            field,
+            value: AggregateValue::Key(key.id),
+        });
+        let hidden = outputs.len();
+        let mut joined = super::join::combine(outer, groups, None)?;
+        let LogicalPlan::InnerJoin {
+            columns,
+            predicates,
+            ..
+        } = &mut joined
+        else {
+            unreachable!()
+        };
+        columns.truncate(columns.len() - hidden);
+        predicates.extend([equality, residual]);
+        Ok(joined)
+    }
+
+    pub(super) fn bind_scalar_comparison(
         &mut self,
         lhs: Expr,
         op: BinaryOp,
@@ -164,32 +265,7 @@ impl Binder<'_> {
         };
         // Move a constant multiplier to the comparison, keeping SUM in its
         // original decimal units and widening only the final comparison.
-        let mut right_factor = 1;
-        let mut digits = 0;
-        if let ast::Expr::BinaryOp {
-            left,
-            op: ast::BinaryOperator::Multiply,
-            right,
-        } = unnest(expr)
-        {
-            let (call, literal) = if matches!(unnest(left), ast::Expr::Function(_)) {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            let ast::Expr::Value(v) = unnest(literal) else {
-                bail!("expected scalar multiplier")
-            };
-            let ast::Value::Number(n, false) = &v.value else {
-                bail!("expected numeric multiplier")
-            };
-            let ScalarValue::U64 { units, scale } = super::numeric::bind_number(n)? else {
-                bail!("expected positive decimal")
-            };
-            right_factor = u32::try_from(units)?;
-            digits = u32::from(scale);
-            *expr = unnest(call).clone();
-        }
+        let (right_factor, left_factor) = extract_multiplier(expr)?;
         let inner = self.try_bind_query(&query)?;
         let LogicalPlan::Aggregate { keys, outputs, .. } = &inner else {
             bail!("expected a global aggregate")
@@ -198,14 +274,12 @@ impl Binder<'_> {
             keys.is_empty()
                 && matches!(
                     outputs[0].value,
-                    AggregateValue::Function(AggregateFunction::Sum(_))
+                    AggregateValue::Function(AggregateFunction::Sum(_) | AggregateFunction::Max(_))
                 )
+                && lhs.data_type().fixed_width_bytes() == Some(8)
                 && outputs[0].field.field_ref.data_type == lhs.data_type(),
-            "scalar comparison requires a matching global SUM"
+            "scalar comparison requires a matching wide SUM or MAX"
         );
-        let left_factor = 10u32
-            .checked_pow(digits)
-            .context("scalar multiplier scale too large")?;
         let slot = self.inputs.len();
         self.inputs.push((SubqueryKind::Scalar, inner));
         Ok(Expr::Unary {
@@ -219,6 +293,39 @@ impl Binder<'_> {
             result_type: DataType::Boolean,
         })
     }
+}
+
+fn extract_multiplier(expr: &mut ast::Expr) -> Result<(u32, u32)> {
+    let mut right_factor = 1;
+    let mut digits = 0;
+    if let ast::Expr::BinaryOp {
+        left,
+        op: ast::BinaryOperator::Multiply,
+        right,
+    } = unnest(expr)
+    {
+        let (call, literal) = if matches!(unnest(left), ast::Expr::Function(_)) {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let ast::Expr::Value(v) = unnest(literal) else {
+            bail!("expected scalar multiplier")
+        };
+        let ast::Value::Number(n, false) = &v.value else {
+            bail!("expected numeric multiplier")
+        };
+        let ScalarValue::U64 { units, scale } = super::numeric::bind_number(n)? else {
+            bail!("expected positive decimal")
+        };
+        right_factor = u32::try_from(units)?;
+        digits = u32::from(scale);
+        *expr = unnest(call).clone();
+    }
+    let left_factor = 10u32
+        .checked_pow(digits)
+        .context("scalar multiplier scale too large")?;
+    Ok((right_factor, left_factor))
 }
 
 #[cfg(test)]

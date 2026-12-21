@@ -46,7 +46,7 @@ impl AccumulatorLayout {
                 reductions.push(Reduction {
                     op: accumulator,
                     signed: ty.is_signed_integer(),
-                    wide_input: matches!(accumulator, Accumulator::Sum(id, _) if plan.schedule.input().expressions[id.0].data_type().fixed_width_bytes() == Some(8)),
+                    wide_input: matches!(accumulator, Accumulator::Sum(id, _) | Accumulator::Max(id, _) if plan.schedule.input().expressions[id.0].data_type().fixed_width_bytes() == Some(8)),
                     offset,
                 });
             }
@@ -155,6 +155,18 @@ fn finalize(
                     layout: states[id.0].layout,
                     dictionary: None,
                 }),
+                FinalizeExpr::DivideSum {
+                    sum,
+                    divisor,
+                    scale,
+                } => ColumnValue::SumRatio {
+                    numerator: states[sum.0],
+                    denominator: AggregateState {
+                        data_type: crate::DataType::integer(crate::IntegerType::U64, scale),
+                        layout: BufferLayout::Constant(Some(divisor)),
+                    },
+                    factor: 1,
+                },
                 FinalizeExpr::SumRatio {
                     numerator,
                     denominator,
@@ -288,7 +300,7 @@ fn load_rows(
 
         kernel.emit(format_args!("state[lane][{offset}] = {low};"));
 
-        if reduction.op.is_sum() {
+        if reduction.op.words() == 2 {
             kernel.emit(format_args!("state[lane][{}] = {high};", offset + 1));
         }
     }
@@ -341,6 +353,15 @@ fn reduce(
                         state[lane][{hi}] += state[other][{hi}] + carry{i};
                         state[lane][{i}] = low{i};"
             ));
+        } else if reduction.wide_input {
+            let hi = i + 1;
+            let ty = if reduction.signed { "i32" } else { "u32" };
+            kernel.emit(format_args!("
+                if {ty}(state[other][{hi}]) > {ty}(state[lane][{hi}]) ||
+                    (state[other][{hi}] == state[lane][{hi}] && state[other][{i}] > state[lane][{i}]) {{
+                    state[lane][{i}] = state[other][{i}];
+                    state[lane][{hi}] = state[other][{hi}];
+                }}"));
         } else {
             let op = if matches!(reduction.op, Accumulator::Min(..)) {
                 "min"

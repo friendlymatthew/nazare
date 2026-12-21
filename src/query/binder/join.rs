@@ -14,9 +14,12 @@ pub(super) fn combine(
         ensure!(
             matches!(
                 input,
-                LogicalPlan::Scan { .. } | LogicalPlan::InnerJoin { .. }
+                LogicalPlan::Cte { .. }
+                    | LogicalPlan::Scan { .. }
+                    | LogicalPlan::InnerJoin { .. }
+                    | LogicalPlan::Aggregate { .. }
             ),
-            "joins require base tables"
+            "expected a base table or aggregate join input"
         );
         let _ = input.visit_outputs(&mut |field| {
             columns.push(field.id);

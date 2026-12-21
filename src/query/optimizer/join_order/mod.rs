@@ -270,7 +270,7 @@ fn join_root(plan: &mut LogicalPlan) -> Option<&mut LogicalPlan> {
         match node {
             LogicalPlan::InnerJoin { .. } => return Some(node),
             LogicalPlan::WithInputs { body, .. } => node = body,
-            LogicalPlan::Scan { .. } => return None,
+            LogicalPlan::Cte { .. } | LogicalPlan::Scan { .. } => return None,
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::OrderBy { input, .. }
             | LogicalPlan::Limit { input, .. }

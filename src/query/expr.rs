@@ -14,6 +14,7 @@ pub enum BinaryOp {
     Equal,
     NotEqual,
     StartsWith,
+    BelowAverage { multiplier: u32, divisor: u32 },
     LessThan,
     LessThanOrEqual,
     GreaterThan,

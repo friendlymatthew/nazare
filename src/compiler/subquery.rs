@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 
 pub(super) enum Input {
+    Relation(Relation),
     Empty,
     Set {
         bits: BufferId,
@@ -31,6 +32,9 @@ pub(super) fn materialize(
     resources: &mut Vec<Resource>,
     dispatches: &mut Vec<Dispatch>,
 ) -> Result<Input> {
+    if matches!(input, SubqueryLayout::Relation) {
+        return Ok(Input::Relation(relation));
+    }
     let [column] = relation.columns.as_slice() else {
         bail!("expected one subquery column")
     };
@@ -41,6 +45,7 @@ pub(super) fn materialize(
         .layout;
     let ty = column.field.data_type;
     let (base, size, byte_len) = match input {
+        SubqueryLayout::Relation => unreachable!(),
         SubqueryLayout::Scalar => return Ok(Input::Scalar { layout, ty }),
         SubqueryLayout::Empty => return Ok(Input::Empty),
         SubqueryLayout::Bitmap {

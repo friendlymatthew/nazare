@@ -164,6 +164,35 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
             left, op, right, ..
         } => {
             let token = match op {
+                BinaryOp::BelowAverage {
+                    multiplier,
+                    divisor,
+                } => {
+                    let Expr::Column { id, .. } = right.as_ref() else {
+                        bail!("expected grouped AVG")
+                    };
+                    let (source, row) = context.source(*id);
+                    if source.rows.capacity == 0 {
+                        return Ok("false".into());
+                    }
+                    let super::ColumnValue::Average { sum, count } = &source.column(*id)?.value
+                    else {
+                        bail!("expected AVG state")
+                    };
+                    let row = row.unwrap_or(kernel.source_row);
+                    let (sum, _) = kernel.load_fixed(sum.layout, sum.data_type, row)?;
+                    let (count, _) = kernel.load_fixed(count.layout, count.data_type, row)?;
+                    let x = lower_word(left, context, kernel)?;
+                    let signed = left.data_type().is_signed_integer();
+                    kernel.include(super::aggregate::WIDE_PRODUCT);
+                    kernel.include(include_str!("scaled.wgsl"));
+                    let a = kernel.parameter(*divisor);
+                    let b = kernel.parameter(*multiplier);
+                    // count is unsigned even for a signed quantity.
+                    return Ok(format!(
+                        "(compare_scaled(times_count({x}, {count}, {signed}), {a}, {sum}, {b}, {signed}) < 0)"
+                    ));
+                }
                 BinaryOp::StartsWith => {
                     let (Expr::Column { id, .. }, Expr::Literal(ScalarValue::Utf8(prefix))) =
                         (left.as_ref(), right.as_ref())

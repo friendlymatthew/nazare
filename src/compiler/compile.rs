@@ -243,6 +243,12 @@ fn compile_into(
         let relation = |id: PipelineId| relations[id.0].as_ref().context("missing input relation");
         let scan;
         let input = match source.input {
+            Input::Cte { slot, .. } => {
+                let Some(super::subquery::Input::Relation(relation)) = inputs.get(*slot) else {
+                    anyhow::bail!("missing CTE relation")
+                };
+                relation
+            }
             Input::Scan { columns, row_count } => {
                 scan = scans.relation(columns, *row_count, resources)?;
                 &scan

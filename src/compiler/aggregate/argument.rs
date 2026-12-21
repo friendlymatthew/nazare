@@ -33,7 +33,7 @@ impl Reduction {
                 (valid, "0u".into())
             }
             Accumulator::Count => unreachable!("count is stored separately"),
-            Accumulator::Sum(id, _) if self.wide_input => {
+            Accumulator::Sum(id, _) | Accumulator::Max(id, _) if self.wide_input => {
                 (format!("expr{}.x", id.0), format!("expr{}.y", id.0))
             }
             Accumulator::Sum(id, _) | Accumulator::Min(id, _) | Accumulator::Max(id, _) => {
