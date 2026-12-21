@@ -52,6 +52,37 @@ def load_tpch(db, sf):
     db.sql(f"CALL dbgen(sf={sf})")
 
 
+def temporary_bytes(db):
+    # Temporary files can retain unused space. Check live spilled data instead.
+    return db.sql("SELECT sum(temporary_storage_bytes) FROM duckdb_memory()")[0][0]
+
+
+def preload_tpch(db):
+    start = perf_counter_ns()
+    before = temporary_bytes(db)
+    # Touch every native column independently of the SQL being benchmarked.
+    # COUNT(*) alone can be answered from metadata without reading the data.
+    for table in (
+        "region",
+        "nation",
+        "supplier",
+        "customer",
+        "part",
+        "partsupp",
+        "orders",
+        "lineitem",
+    ):
+        db.sql(f"SELECT bit_xor(hash(COLUMNS(*))) FROM {table}")
+    after = temporary_bytes(db)
+    if after:
+        raise RuntimeError(f"DuckDB still has {after} bytes spilled after TPC-H preload")
+    return {
+        "preload_ns": perf_counter_ns() - start,
+        "temporary_bytes_before": before,
+        "temporary_bytes_after": after,
+    }
+
+
 def load(db, suite, source):
     db.sql("ATTACH ':memory:' AS native (COMPRESS)")
     db.sql("USE native")
@@ -63,6 +94,8 @@ def load(db, suite, source):
             db.sql(create_table(table, schema, Path(source)))
 
     db.sql("CHECKPOINT native")
+    if suite == "tpch":
+        return preload_tpch(db)
 
 
 def verify(q, rows, expected):
