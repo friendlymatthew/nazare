@@ -6,7 +6,7 @@ use crate::{
     query::{
         binder::Binder,
         optimizer::{optimizer, reorder_joins},
-        physical::PhysicalPlanner,
+        physical::{LateText, PhysicalPlanner},
     },
 };
 use anyhow::{Result, bail};
@@ -18,9 +18,15 @@ pub fn prepare<'a>(gpu: &'a GpuContext, catalog: &Catalog, sql: &str) -> Result<
         bail!("expected one query");
     };
 
-    let logical = optimizer(Binder::new(catalog).try_bind(statement)?);
+    let mut logical = Binder::new(catalog).try_bind(statement)?;
+    let late_text = LateText::extract(&mut logical, catalog);
+    let logical = optimizer(logical);
     let planner = PhysicalPlanner::new(catalog).with_limits(gpu.limits());
-    let lower = |plan| compile(&planner.plan(plan)?, gpu.limits());
+    let lower = |plan| {
+        let mut physical = planner.plan(plan)?;
+        physical.late_text = late_text.clone();
+        compile(&physical, gpu.limits())
+    };
     // Estimates cannot guarantee a direct-address lookup or a legal binding
     // layout. Retry the written order before allocating any GPU resources.
     let compiled = match reorder_joins(&logical, catalog).as_ref().map(lower) {

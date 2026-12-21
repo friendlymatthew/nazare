@@ -18,6 +18,7 @@ pub struct PhysicalPlan<'a> {
     pub pipelines: Vec<Pipeline<'a>>,
     /// The pipeline whose relation is returned to the caller.
     pub root: PipelineId,
+    pub(crate) late_text: Vec<super::LateText<'a>>,
 }
 
 /// operations that share one input stream without materializing intermediate rows
@@ -49,7 +50,7 @@ pub struct PhysicalColumn<'a> {
 pub enum Output<'a> {
     Limit(u32),
     TopK(super::TopKSchedule),
-    /// The pipeline input is the probe side. The build side has unique keys.
+    /// The pipeline input is the probe side. Semi-joins only store membership.
     Join(JoinPlan<'a>),
     /// Probe a unique-key table inside the aggregate's input kernel.
     DirectJoinAggregate {
@@ -81,6 +82,7 @@ pub enum JoinStrategy {
 #[derive(Debug)]
 pub struct JoinPlan<'a> {
     pub strategy: JoinStrategy,
+    pub semi: bool,
     pub build: PipelineId,
     pub build_key: ColumnId,
     pub probe_key: ColumnId,

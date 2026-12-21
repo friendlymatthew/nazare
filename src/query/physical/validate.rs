@@ -165,7 +165,7 @@ impl<'a> Pipeline<'a> {
 }
 
 impl super::group::ColumnInfo {
-    pub(super) fn join_domain(&self, capacity: usize) -> Result<JoinLookup> {
+    pub(super) fn join_domain(&self, capacity: usize, semi: bool) -> Result<JoinLookup> {
         use crate::{DataType, IntegerType};
         ensure!(
             matches!(
@@ -177,7 +177,7 @@ impl super::group::ColumnInfo {
             ) && !self.nullable,
             "expected non-null 32-bit integer key"
         );
-        ensure!(self.unique, "join requires a unique build key");
+        ensure!(semi || self.unique, "join requires a unique build key");
         if capacity == 0 {
             return Ok(JoinLookup::default());
         }
@@ -245,8 +245,16 @@ impl<'a> RelationSchema<'a> {
             .column(join.build_key)
             .context("missing build key")?
             .info;
+        if join.semi {
+            ensure!(
+                join.strategy == JoinStrategy::Direct
+                    && matches!(&join.residuals, JoinResiduals::Probe(p) if p.is_empty())
+                    && join.columns.iter().all(|&id| self.column(id).is_some()),
+                "semi-join requires a direct lookup without residuals or build payload"
+            );
+        }
         ensure!(
-            build_key.join_domain(build.capacity)? == join.lookup,
+            build_key.join_domain(build.capacity, join.semi)? == join.lookup,
             "invalid join lookup"
         );
         let probe = self

@@ -189,7 +189,32 @@ fn integer_joins_and_limits() -> Result<()> {
         "empty_keys",
         Table::new([Column::upload_fixed(&gpu, integer("id"), &[] as &[i32])?])?,
     )?;
+    // Membership must neither multiply matching probes nor deduplicate them.
+    for sql in [
+        "select s.id from sales s where exists (select * from items i where i.sale = s.id and i.price > s.customer)",
+        "select i.price from sales s where exists (select * from items i where i.sale = s.id)",
+        "select id from sales where exists (select * from items where price > 1)",
+    ] {
+        assert!(prepare(&gpu, &catalog, sql).is_err(), "{sql}");
+    }
     for (sql, expected) in [
+        (
+            "select s.customer, count(*) from sales s where s.id >= 2 and exists
+             (select * from items i where i.sale = s.id and i.price > 1)
+             group by s.customer order by s.customer",
+            "-2 1\n0 1\n1 1\n4 2\n5 1",
+        ),
+        (
+            "select s.id from sales s where exists
+             (select 1 from sales t where s.customer = t.customer and t.id = 6)
+             order by s.id",
+            "5\n6",
+        ),
+        (
+            "select count(*) from sales s where exists
+             (select * from empty_keys e where e.id = s.id)",
+            "0",
+        ),
         (
             "select s.id, sum(i.price) from items i, customers c join sales s
              on c.id = s.customer and c.segment = 'A'
@@ -390,5 +415,67 @@ fn q19_preserves_branch_conditions_and_decimal_bounds() -> Result<()> {
             }]]
         );
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU or software adapter"]
+fn grouped_text_follows_winning_source_keys() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let numbers = |name: &str, values: &[i32]| {
+        Column::upload_fixed(
+            &gpu,
+            Field {
+                name: name.into(),
+                data_type: DataType::integer(IntegerType::I32, 0),
+            },
+            values,
+        )
+    };
+    catalog.register(
+        "customers",
+        Table::new([
+            numbers("id", &[8, 9, 10, 11, 12, 13, 14, 15])?,
+            numbers("non_unique", &[8, 9, 10, 11, 12, 13, 14, 14])?,
+            Column::upload_utf8(&gpu, "name", &["Cat", "Z", "Ana", "A", "B", "C", "D", "李"])?,
+            Column::upload_utf8(&gpu, "note", &["", "a", "bbb", "b", "c", "d", "e", "café"])?,
+        ])?,
+    )?;
+    catalog.register(
+        "sales",
+        Table::new([
+            numbers("buyer", &[8, 15, 15, 10, 9, 8, 8, 15])?,
+            numbers("amount", &[2, 15, 10, 6, 3, 4, 5, 8])?,
+        ])?,
+    )?;
+    let sql = "select name as label, id, sum(amount) as total, note
+               from customers, sales where id=buyer
+               group by id, note, name order by total desc limit";
+    for limit in [1, 2, 8] {
+        let mut query = prepare(&gpu, &catalog, &format!("{sql} {limit}"))?;
+        for _ in 0..2 {
+            let result = query.execute()?;
+            let fields: Vec<_> = result.fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(fields, ["label", "id", "total", "note"]);
+            let rows: Vec<_> = result
+                .rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                &["李|15|33|café", "Cat|8|11|", "Ana|10|6|bbb", "Z|9|3|a"][..limit.min(4)]
+            );
+        }
+    }
+    let invalid = "select non_unique, name, count(*) as n from customers
+                   group by non_unique, name order by n limit 1";
+    assert!(prepare(&gpu, &catalog, invalid).is_err());
     Ok(())
 }

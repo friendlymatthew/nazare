@@ -39,6 +39,7 @@ impl<'a> Graph<'a> {
     // limit or aggregate inside either operand is a boundary.
     fn collect(&mut self, mut node: &'a LogicalPlan, catalog: &'a Catalog) -> Option<()> {
         if let LogicalPlan::InnerJoin {
+            distinct_right: false,
             left,
             right,
             keys,
@@ -215,6 +216,7 @@ impl<'a> Graph<'a> {
             let predicate = Expr::binary(column(a), BinaryOp::Equal, column(b), DataType::Boolean);
             columns.extend(next.columns.keys().copied());
             tree = LogicalPlan::InnerJoin {
+                distinct_right: false,
                 left: Box::new(tree),
                 right: Box::new(next.plan.clone()),
                 keys: vec![JoinKey {

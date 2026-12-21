@@ -135,8 +135,14 @@ pub(super) fn build_table(
         insert.emit(format_args!("if !({keep}) {{ continue; }}"));
     }
     let bucket = key(&mut insert, &build_context, plan, Side::Build)?;
-    let lookup = insert.bind(table, Access::ReadWrite)?;
-    insert.emit(format_args!("{lookup}[{bucket}] = row + 1u;"));
+    if plan.semi {
+        // Concurrent inner duplicates all publish the same membership bit.
+        let lookup = insert.bind(table, Access::Atomic)?;
+        insert.emit(format_args!("atomicStore(&{lookup}[{bucket}], 1u);"));
+    } else {
+        let lookup = insert.bind(table, Access::ReadWrite)?;
+        insert.emit(format_args!("{lookup}[{bucket}] = row + 1u;"));
+    }
     compiler.dispatches.push(insert.finish()?);
 
     Ok(table)
@@ -200,8 +206,8 @@ fn check_residuals(
     Ok(())
 }
 
-/// Direct addressing is safe because the planner proves uniqueness before
-/// emitting the build. Each probe contributes at most one output row.
+/// A unique build key or a membership-only lookup guarantees that each
+/// probe contributes at most one output row.
 pub(super) fn compile(
     compiler: &mut Compiler<'_>,
     build: &Relation,

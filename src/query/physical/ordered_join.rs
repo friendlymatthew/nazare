@@ -20,7 +20,8 @@ impl Candidate<'_, '_> {
     fn max_run(&self) -> Option<usize> {
         let Self { join, probe, build } = *self;
         let key = probe.column(join.probe_key)?;
-        if build.capacity == 0
+        if join.semi
+            || build.capacity == 0
             || probe.capacity == 0
             || probe.computed
             || probe.indexed

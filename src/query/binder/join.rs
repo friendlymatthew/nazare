@@ -24,6 +24,7 @@ pub(super) fn combine(
         });
     }
     let mut plan = LogicalPlan::InnerJoin {
+        distinct_right: false,
         left: Box::new(left),
         right: Box::new(right),
         predicates: Vec::new(),

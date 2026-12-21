@@ -369,6 +369,7 @@ impl<'a> PhysicalPlanner<'a> {
         }
         let mut plan = PhysicalPlan {
             root: PipelineId(pipelines.len() - 1),
+            late_text: Vec::new(),
             pipelines,
         };
         plan.schedule_range_joins(&expansions);
@@ -382,6 +383,7 @@ impl<'a> PhysicalPlanner<'a> {
         schemas: &mut Vec<RelationSchema<'a>>,
     ) -> Result<Rows<'a>> {
         let LogicalPlan::InnerJoin {
+            distinct_right,
             left,
             right,
             keys,
@@ -394,10 +396,17 @@ impl<'a> PhysicalPlanner<'a> {
         };
         let left = self.plan_join_tree(left, pipelines, schemas)?;
         let right = self.plan_join_tree(right, pipelines, schemas)?;
+        if *distinct_right {
+            ensure!(
+                keys.len() == 1 && predicates.is_empty(),
+                "EXISTS requires one correlated equality and no cross-table residuals"
+            );
+        }
         let (chosen, build_left, lookup) = super::join::choose_lookup(
             &left.context(self.limits)?,
             &right.context(self.limits)?,
             keys,
+            *distinct_right,
         )?;
         let key = &keys[chosen];
         let residuals = keys
@@ -453,6 +462,7 @@ impl<'a> PhysicalPlanner<'a> {
             definitions: BTreeMap::new(),
             output: Output::Join(JoinPlan {
                 strategy: JoinStrategy::Direct,
+                semi: *distinct_right,
                 build,
                 build_key,
                 probe_key,

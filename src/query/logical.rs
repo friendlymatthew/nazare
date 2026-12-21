@@ -116,6 +116,8 @@ pub enum LogicalPlan {
         count: u32,
     },
     InnerJoin {
+        /// For EXISTS, join against the distinct filtered right keys only.
+        distinct_right: bool,
         left: Box<LogicalPlan>,
         right: Box<LogicalPlan>,
         /// Bound conditions, then residual predicates after key extraction.

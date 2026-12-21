@@ -102,6 +102,7 @@ pub(super) fn choose_lookup(
     left: &SchedulingContext<'_>,
     right: &SchedulingContext<'_>,
     keys: &[JoinKey],
+    semi: bool,
 ) -> Result<(usize, bool, JoinLookup)> {
     ensure!(!keys.is_empty(), "equijoin requires at least one equality");
     let mut best: Option<(usize, bool, JoinLookup)> = None;
@@ -112,8 +113,11 @@ pub(super) fn choose_lookup(
             "text join equalities are unsupported"
         );
         for (context, id, build_left) in [(left, key.left, true), (right, key.right, false)] {
+            if semi && build_left {
+                continue;
+            }
             let candidate = context.stored_key(id).and_then(|(info, _)| {
-                let lookup = info.join_domain(context.rows)?;
+                let lookup = info.join_domain(context.rows, semi)?;
                 ensure!(
                     lookup.buckets as u64 <= context.limits.max_storage_buffer_bytes / 4,
                     "join lookup exceeds storage buffer limit"

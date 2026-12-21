@@ -180,6 +180,8 @@ pub struct Column {
     domain: Option<ColumnDomain>,
     /// Sum of absolute stored units, bounding every subset of an immutable scan.
     pub(crate) abs_sum: Option<u64>,
+    /// Upper bound for gathering a repeated text row after a join.
+    pub(crate) max_text_bytes: usize,
     ordered: bool,
     pub(crate) unique: bool,
     /// Bits shared by every unique 32-bit key. Their values come from the minimum.
@@ -273,6 +275,7 @@ impl Column {
             constant_bits: 0,
             max_run_length: None,
             abs_sum: None,
+            max_text_bytes: 0,
             storage: ColumnStorage::FixedWidth(buffer.into_raw()),
         })
     }
@@ -363,6 +366,7 @@ impl Column {
             (false, 0, None)
         };
         Ok(Self {
+            max_text_bytes: 0,
             abs_sum: abs_sum(field.data_type, values),
             field: Arc::new(field),
             row_count: values.len(),
@@ -411,6 +415,7 @@ impl Column {
             constant_bits: 0,
             max_run_length: None,
             abs_sum: None,
+            max_text_bytes: 0,
             storage: ColumnStorage::Dictionary {
                 codes: PackedBuffer::upload(gpu, codes, max)?,
                 dictionary,
@@ -473,6 +478,7 @@ impl Column {
         Ok(Self {
             field: Arc::new(field),
             row_count,
+            max_text_bytes: values.len(),
             storage: ColumnStorage::VariableWidth { offsets, values },
             domain: None,
             ordered: false,
@@ -490,14 +496,16 @@ impl Column {
     ) -> Result<Self> {
         let (offsets, bytes) = encode_utf8(values)?;
 
-        Self::variable_width(
+        let mut column = Self::variable_width(
             Field {
                 name: field_name.into(),
                 data_type: DataType::Utf8,
             },
             gpu.upload_buffer(&offsets)?,
             gpu.upload_buffer(&bytes)?,
-        )
+        )?;
+        column.max_text_bytes = values.iter().map(|s| s.len()).max().unwrap_or(0);
+        Ok(column)
     }
 
     pub fn field(&self) -> &FieldRef {

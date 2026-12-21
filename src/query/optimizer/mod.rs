@@ -161,6 +161,7 @@ fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: boo
             count,
         },
         InnerJoin {
+            distinct_right,
             left,
             right,
             mut keys,
@@ -178,6 +179,7 @@ fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: boo
                 required.insert(key.right);
             }
             InnerJoin {
+                distinct_right,
                 left: Box::new(prune_columns(left, required, false)),
                 right: Box::new(prune_columns(right, required, false)),
                 predicates,

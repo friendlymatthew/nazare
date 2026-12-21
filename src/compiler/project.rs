@@ -366,3 +366,91 @@ pub(super) fn compile<'a>(
         rows,
     })
 }
+
+/// After top-k, scan only the lengths of the winning strings. Byte offsets
+/// are in result order while source offsets are indexed by the original key.
+pub(super) fn gather_text(
+    compiler: &mut Compiler<'_>,
+    result: &mut Relation,
+    text: &crate::query::physical::LateText<'_>,
+    source: BufferLayout,
+) -> Result<()> {
+    use crate::query::physical::Grid;
+    let BufferLayout::Utf8 {
+        offsets: src_offsets,
+        values: src_values,
+        ..
+    } = source
+    else {
+        anyhow::bail!("expected UTF-8 source")
+    };
+    let rows = result.rows;
+    let layout = if rows.capacity == 0 {
+        BufferLayout::Constant(None)
+    } else {
+        // A full sort retains a permutation over the original physical rows.
+        // Top-k instead produces a compact relation of just the winners.
+        let count = rows.physical_count();
+        let key = result.column(text.key)?;
+        let layout = key
+            .value
+            .stored()
+            .context("expected stored group key")?
+            .layout;
+        let grid = Grid::block(rows.capacity);
+        let bytes = rows
+            .capacity
+            .checked_mul(text.column.max_text_bytes)
+            .context("text size overflow")?;
+        let offsets = (rows.capacity as u64 + 1) * 4;
+        let size = (bytes as u64).max(4).next_multiple_of(4);
+        anyhow::ensure!(
+            u32::try_from(bytes).is_ok()
+                && size.max(offsets) <= compiler.limits.max_storage_buffer_bytes,
+            "late text exceeds buffer limit"
+        );
+        let output = TextOutput {
+            src_offsets,
+            src_values,
+            offsets: compiler.scratch(offsets),
+            values: compiler.zeroed_scratch(size),
+            byte_count: compiler.scratch(4),
+        };
+        let lengths = compiler.scratch(rows.capacity as u64 * 4);
+        let mut kernel = KernelBuilder::new(grid)?;
+        kernel.guard_rows(count)?;
+        let (value, _) = kernel.load_fixed(layout, key.field.data_type, "row")?;
+        let base = kernel.parameter(text.base);
+        kernel.emit(format_args!("let src_row = {value} - {base};"));
+        let mut sizes = kernel.clone();
+        let positions = sizes.bind(src_offsets, Access::Read)?;
+        let dest = sizes.bind(lengths, Access::ReadWrite)?;
+        sizes.emit(format_args!(
+            "{dest}[row] = {positions}[src_row+1u] - {positions}[src_row];"
+        ));
+        compiler.dispatches.push(sizes.finish()?);
+        scan::prefix_live(compiler, grid, lengths, output.byte_count, count)?;
+        kernel.emit("let dst = row;");
+        kernel.source_row = "src_row";
+        compiler
+            .dispatches
+            .push(compact::scatter_text(kernel, output, lengths)?);
+        BufferLayout::Utf8 {
+            offsets: output.offsets,
+            values: output.values,
+            byte_count: Some(output.byte_count),
+        }
+    };
+    result.columns.insert(
+        text.position,
+        RelationColumn {
+            id: text.field.id,
+            field: text.field.field_ref.clone(),
+            value: ColumnValue::Stored(MaterializedColumn {
+                layout,
+                dictionary: None,
+            }),
+        },
+    );
+    Ok(())
+}

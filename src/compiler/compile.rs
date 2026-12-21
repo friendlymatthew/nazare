@@ -226,7 +226,7 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
             resources: &mut resources,
             dispatches: &mut dispatches,
         };
-        relations[i] = Some(match &pipeline.output {
+        let mut result = match &pipeline.output {
             Output::Join(join) => {
                 super::join::compile(&mut compiler, relation(join.build)?, join, schema.capacity)?
             }
@@ -241,7 +241,14 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
                 aggregate::ordered_join(&mut compiler, relation(join.build)?, join, aggregate)?
             }
             _ => compiler.compile_pipeline(pipeline, schema.capacity)?,
-        });
+        };
+        if i == plan.root.0 {
+            for text in &plan.late_text {
+                let source = scans.register(text.column, compiler.resources)?;
+                super::project::gather_text(&mut compiler, &mut result, text, source.layout)?;
+            }
+        }
+        relations[i] = Some(result);
     }
     let output = relations[plan.root.0]
         .take()

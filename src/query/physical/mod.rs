@@ -2,6 +2,8 @@ mod aggregate;
 mod expr;
 mod group;
 mod join;
+mod late_text;
+pub(crate) use late_text::LateText;
 mod order;
 mod ordered_join;
 mod plan;

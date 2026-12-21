@@ -13,6 +13,35 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sqlparser::ast::{self, Statement};
 
+fn split_selection<'a>(
+    expr: &'a ast::Expr,
+    terms: &mut Vec<&'a ast::Expr>,
+    exists: &mut Option<&'a ast::Query>,
+) -> Result<()> {
+    match expr {
+        ast::Expr::Nested(inner) => split_selection(inner, terms, exists)?,
+        ast::Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::And,
+            right,
+        } => {
+            split_selection(left, terms, exists)?;
+            split_selection(right, terms, exists)?;
+        }
+        ast::Expr::Exists {
+            subquery,
+            negated: false,
+        } => {
+            ensure!(
+                exists.replace(subquery).is_none(),
+                "multiple EXISTS predicates are unsupported"
+            );
+        }
+        _ => terms.push(expr),
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct Binder<'a> {
     catalog: &'a Catalog,
@@ -184,6 +213,22 @@ impl<'a> Binder<'a> {
         }
         let mut plan = plan.context("expected a table")?;
         if let Some(expr) = selection {
+            // Only positive, conjunctive EXISTS can filter outer rows directly.
+            let mut terms = Vec::new();
+            let mut exists = None;
+            split_selection(expr, &mut terms, &mut exists)?;
+            if let Some(subquery) = exists {
+                let mut filters = Vec::new();
+                for term in terms {
+                    let predicate = bind_expr(term, &plan)?;
+                    ensure!(
+                        predicate.data_type() == DataType::Boolean,
+                        "where requires a boolean predicate"
+                    );
+                    filters.push(predicate);
+                }
+                return self.bind_exists(plan, subquery, filters);
+            }
             let predicate = bind_expr(expr, &plan)?;
             ensure!(
                 predicate.data_type() == DataType::Boolean,
@@ -199,6 +244,60 @@ impl<'a> Binder<'a> {
             }
         }
         Ok(plan)
+    }
+
+    fn bind_exists(
+        &mut self,
+        outer: LogicalPlan,
+        query: &ast::Query,
+        mut filters: Vec<Expr>,
+    ) -> Result<LogicalPlan> {
+        let LogicalPlan::Scan {
+            qualifier, columns, ..
+        } = &outer
+        else {
+            bail!("EXISTS requires a single outer table");
+        };
+        let outer_len = columns.len();
+        // Bind the inner SELECT through the ordinary clause checks. Its WHERE
+        // alone may reference both scopes. EXISTS discards the projected values.
+        let mut query = query.clone();
+        let ast::SetExpr::Select(select) = query.body.as_mut() else {
+            bail!("expected SELECT in EXISTS");
+        };
+        let condition = select
+            .selection
+            .take()
+            .context("EXISTS requires a correlation")?;
+        if let [ast::SelectItem::UnnamedExpr(ast::Expr::Value(_))] = select.projection.as_slice() {
+            select.projection = vec![ast::SelectItem::Wildcard(Default::default())];
+        }
+        let LogicalPlan::Projection { input, .. } = self.try_bind_query(&query)? else {
+            bail!("EXISTS requires an ungrouped SELECT without ordering or limit");
+        };
+        let LogicalPlan::Scan {
+            qualifier: inner, ..
+        } = &*input
+        else {
+            bail!("EXISTS requires a single inner table");
+        };
+        ensure!(
+            inner != qualifier,
+            "use distinct aliases for correlated tables"
+        );
+        let mut join = super::join::combine(outer, *input, Some(&condition))?;
+        if let LogicalPlan::InnerJoin {
+            distinct_right,
+            columns,
+            predicates,
+            ..
+        } = &mut join
+        {
+            *distinct_right = true;
+            columns.truncate(outer_len);
+            predicates.append(&mut filters);
+        }
+        Ok(join)
     }
 
     fn try_bind_source(&mut self, source: &ast::TableFactor) -> Result<LogicalPlan> {

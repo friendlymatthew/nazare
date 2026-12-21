@@ -193,10 +193,11 @@ pub(super) fn scatter_text(
     let positions_out = kernel.bind(output.offsets, Access::ReadWrite)?;
     let out = kernel.bind(output.values, Access::Atomic)?;
 
+    let source = kernel.source_row;
     kernel.emit(format_args!(
         "
-                    let begin = {positions}[row];
-                    let end = {positions}[row+1u];
+                    let begin = {positions}[{source}];
+                    let end = {positions}[{source}+1u];
                     let start = {starts}[row];
                     if dst == 0u {{ {positions_out}[0] = 0u; }}
                     {positions_out}[dst+1u] = start + (end - begin);

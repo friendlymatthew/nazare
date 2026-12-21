@@ -45,6 +45,11 @@ pub(super) fn column_expr<'a>(
             fn find<'a>(input: &'a LogicalPlan, table: &str) -> Option<&'a LogicalPlan> {
                 match input {
                     LogicalPlan::Scan { qualifier, .. } if qualifier == table => Some(input),
+                    LogicalPlan::InnerJoin {
+                        left,
+                        distinct_right: true,
+                        ..
+                    } => find(left, table),
                     LogicalPlan::InnerJoin { left, right, .. } => {
                         find(left, table).or_else(|| find(right, table))
                     }
