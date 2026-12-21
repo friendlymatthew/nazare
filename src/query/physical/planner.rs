@@ -149,6 +149,22 @@ impl<'a> Rows<'a> {
                 self.resolve(expr)?;
                 None
             }
+            Expr::Case {
+                branches,
+                otherwise,
+            } => {
+                let mut domain = self.resolve(otherwise)?;
+                for (condition, result) in branches {
+                    self.resolve(condition)?;
+                    domain = domain
+                        .zip(self.resolve(result)?)
+                        .map(|(a, b)| ColumnDomain {
+                            min: a.min.min(b.min),
+                            max: a.max.max(b.max),
+                        });
+                }
+                domain
+            }
             Expr::Literal(value) => literal_domain(value),
         };
 

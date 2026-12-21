@@ -423,6 +423,20 @@ fn expression(expr: &Expr) -> String {
 
             format!("({} {symbol} {})", expression(left), expression(right))
         }
+        Expr::Case {
+            branches,
+            otherwise,
+        } => {
+            let mut sql = String::from("CASE");
+            for (condition, result) in branches {
+                sql.push_str(&format!(
+                    " WHEN {} THEN {}",
+                    expression(condition),
+                    expression(result)
+                ));
+            }
+            format!("{sql} ELSE {} END", expression(otherwise))
+        }
         Expr::Unary { op, expr, .. } => format!("{op:?}({})", expression(expr)),
         Expr::Cast { expr, target_type } => {
             format!("CAST({} AS {target_type:?})", expression(expr))

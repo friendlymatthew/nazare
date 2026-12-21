@@ -341,6 +341,16 @@ fn inline(expr: &mut Expr, bindings: &HashMap<ColumnId, &Expr>) {
     match expr {
         Expr::Column { id, .. } => *expr = bindings[id].clone(),
         Expr::Literal(_) => (),
+        Expr::Case {
+            branches,
+            otherwise,
+        } => {
+            for (condition, result) in branches {
+                inline(condition, bindings);
+                inline(result, bindings);
+            }
+            inline(otherwise, bindings);
+        }
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => inline(expr, bindings),
         Expr::Binary { left, right, .. } => {
             inline(left, bindings);

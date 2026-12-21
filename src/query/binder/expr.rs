@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 
 use super::numeric::{bind_arithmetic, bind_number, coerce_integer_literal};
 use crate::{
-    DataType, ScalarValue,
+    DataType, IntegerType, ScalarValue,
     query::{
         expr::{BinaryOp, Expr, UnaryOp},
         logical::{LogicalField, LogicalPlan},
@@ -68,6 +68,29 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             Ok(Expr::from(field))
         }
 
+        ast::Expr::Extract {
+            field: ast::DateTimeField::Year,
+            expr,
+            ..
+        } => {
+            let date = bind_expr(expr, input)?;
+            ensure!(
+                date.data_type() == DataType::Date,
+                "EXTRACT(YEAR) requires a DATE"
+            );
+            Ok(Expr::Unary {
+                op: UnaryOp::Year,
+                expr: Box::new(date),
+                result_type: DataType::integer(IntegerType::I32, 0),
+            })
+        }
+        ast::Expr::Case {
+            operand: None,
+            conditions,
+            else_result: Some(otherwise),
+            ..
+        } => bind_case(conditions, otherwise, input),
+        ast::Expr::Case { .. } => bail!("expected searched CASE with ELSE"),
         ast::Expr::Nested(inner) => bind_expr(inner, input),
         ast::Expr::TypedString(literal) if literal.data_type == ast::DataType::Date => {
             let ast::Value::SingleQuotedString(text) = &literal.value.value else {
@@ -182,6 +205,49 @@ fn bind_list(value: &Expr, list: &[ast::Expr], negated: bool, input: &LogicalPla
         terms.push(bind_binary(&comparison, value.clone(), literal)?);
     }
     Expr::combine(combine, terms).context("IN requires a nonempty list")
+}
+
+fn bind_case(
+    conditions: &[ast::CaseWhen],
+    otherwise: &ast::Expr,
+    input: &LogicalPlan,
+) -> Result<Expr> {
+    let mut branches = Vec::with_capacity(conditions.len());
+    for branch in conditions {
+        let condition = bind_expr(&branch.condition, input)?;
+        ensure!(
+            condition.data_type() == DataType::Boolean,
+            "CASE WHEN requires a boolean"
+        );
+        branches.push((condition, bind_expr(&branch.result, input)?));
+    }
+    let mut otherwise = bind_expr(otherwise, input)?;
+    // Use the existing word type for computed values. For literals alone,
+    // preserve every fractional digit before narrowing to a signed word.
+    let mut computed = None;
+    let mut scale = 0;
+    for value in branches.iter().map(|(_, v)| v).chain([&otherwise]) {
+        let DataType::Integer { scale: digits, .. } = value.data_type() else {
+            bail!("CASE requires numeric results");
+        };
+        scale = scale.max(digits);
+        if !matches!(value, Expr::Literal(_)) {
+            computed = Some(value.data_type());
+        }
+    }
+    let ty = computed.unwrap_or(DataType::integer(IntegerType::I32, scale));
+    ensure!(
+        ty.fixed_width_bytes() == Some(4),
+        "CASE requires 32-bit results"
+    );
+    for value in branches.iter_mut().map(|(_, v)| v).chain([&mut otherwise]) {
+        coerce_integer_literal(value, ty)?;
+        ensure!(value.data_type() == ty, "incompatible CASE results");
+    }
+    Ok(Expr::Case {
+        branches,
+        otherwise: Box::new(otherwise),
+    })
 }
 
 fn bind_date(text: &str) -> Result<Expr> {
@@ -308,6 +374,23 @@ mod tests {
             assert!(bind_order_expr(&catalog, expr).is_err(), "{expr}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_year_and_case_operands() -> Result<()> {
+        let catalog = date_catalog()?;
+        for expr in [
+            "extract(year from label)",
+            "extract(month from ship_date)",
+            "case when label then 1 else 0 end",
+            "case when true then 1 end",
+            "case when true then 1 else label end",
+            "case when true then 2147483648 else 0 end",
+            "case when true then extract(year from ship_date) else 0.5 end",
+        ] {
+            assert!(bind_order_expr(&catalog, expr).is_err(), "{expr}");
+        }
         Ok(())
     }
 

@@ -38,3 +38,24 @@ WHERE ship_date BETWEEN DATE '1994-01-01' AND CAST('1994-12-31' AS DATE)
 4
 5
 7
+
+# Group by a computed year across the epoch and a leap day.
+query II
+SELECT y, count(*) FROM (SELECT extract(year FROM ship_date) AS y FROM orders) d
+GROUP BY y ORDER BY y;
+----
+1969 1
+1970 1
+1993 1
+1994 4
+1995 2
+2000 1
+
+# Exercise both kinds of century boundary and a negative Gregorian cycle.
+query IIIII
+SELECT extract(year FROM date '1600-12-31') AS y1600, extract(year FROM date '1601-01-01') AS y1601,
+       extract(year FROM date '1900-12-31') AS y1900, extract(year FROM date '2000-12-31') AS y2000,
+       extract(year FROM date '2001-01-01') AS y2001
+FROM orders WHERE id = 1;
+----
+1600 1601 1900 2000 2001

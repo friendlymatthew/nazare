@@ -27,6 +27,7 @@ pub enum BinaryOp {
 pub enum UnaryOp {
     Not,
     Negate,
+    Year,
     IsNull,
     IsNotNull,
 }
@@ -49,6 +50,10 @@ pub enum Expr {
         op: UnaryOp,
         expr: Box<Expr>,
         result_type: DataType,
+    },
+    Case {
+        branches: Vec<(Expr, Expr)>,
+        otherwise: Box<Expr>,
     },
     Cast {
         expr: Box<Expr>,
@@ -86,6 +91,7 @@ impl Expr {
             Self::Column { data_type, .. } => *data_type,
             Self::Literal(value) => value.data_type(),
             Self::Binary { result_type, .. } | Self::Unary { result_type, .. } => *result_type,
+            Self::Case { otherwise, .. } => otherwise.data_type(),
             Self::Cast { target_type, .. } => *target_type,
         }
     }
@@ -94,8 +100,9 @@ impl Expr {
     pub(super) fn is_strict(&self) -> bool {
         match self {
             Self::Column { .. } | Self::Literal(_) => true,
+            Self::Case { .. } => false,
             Self::Unary { op, expr, .. } => {
-                matches!(op, UnaryOp::Not | UnaryOp::Negate) && expr.is_strict()
+                matches!(op, UnaryOp::Not | UnaryOp::Negate | UnaryOp::Year) && expr.is_strict()
             }
             Self::Cast { expr, .. } => expr.is_strict(),
             Self::Binary {
@@ -110,6 +117,16 @@ impl Expr {
         match self {
             Self::Column { id, .. } => visitor(*id),
             Self::Literal(_) => {}
+            Self::Case {
+                branches,
+                otherwise,
+            } => {
+                for (condition, result) in branches {
+                    condition.visit_columns(visitor);
+                    result.visit_columns(visitor);
+                }
+                otherwise.visit_columns(visitor);
+            }
             Self::Unary { expr, .. } | Self::Cast { expr, .. } => {
                 expr.visit_columns(visitor);
             }

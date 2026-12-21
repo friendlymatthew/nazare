@@ -1,0 +1,24 @@
+# Two conditional aggregates share one input.
+query II
+SELECT sum(CASE WHEN id = 1 OR id = 2 THEN 1 ELSE 0 END),
+       sum(CASE WHEN id <> 1 AND id <> 2 THEN 1 ELSE 0 END)
+FROM orders;
+----
+2 8
+
+# First matching branch wins. Preserve decimal scale and signed literals.
+query IN
+SELECT id, CASE WHEN id = 1 THEN -1 WHEN id <= 2 THEN discount ELSE 0 END AS amount
+FROM orders WHERE id <= 3 ORDER BY id;
+----
+1 -1.00
+2 0.04
+3 0.00
+
+# Inline the derived expression under the aggregate.
+query N
+SELECT sum(amount) FROM (
+    SELECT CASE WHEN id = 1 THEN 1.25 ELSE 0 END AS amount FROM orders
+) d;
+----
+1.25

@@ -102,6 +102,27 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
             context.load_word(kernel, *id, kernel.source_row)?
         }
         Expr::Literal(value) => kernel.parameter(literal(value)?),
+        Expr::Case {
+            branches,
+            otherwise,
+        } => {
+            let mut value = lower(otherwise, context, kernel)?;
+            for (condition, result) in branches.iter().rev() {
+                let test = lower(condition, context, kernel)?;
+                let yes = lower(result, context, kernel)?;
+                value = format!("select({value}, {yes}, {test})");
+            }
+            return Ok(value);
+        }
+        Expr::Unary {
+            op: UnaryOp::Year,
+            expr,
+            ..
+        } => {
+            let date = lower(expr, context, kernel)?;
+            kernel.include(include_str!("year.wgsl"));
+            return Ok(format!("calendar_year({date})"));
+        }
         Expr::Unary {
             op: UnaryOp::Not,
             expr,
