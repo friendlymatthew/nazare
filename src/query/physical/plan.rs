@@ -91,6 +91,10 @@ pub struct JoinPlan<'a> {
     pub build: PipelineId,
     pub build_key: ColumnId,
     pub probe_key: ColumnId,
+    /// Second (build, probe) key for an open-addressed pair lookup.
+    pub pair: Option<(ColumnId, ColumnId)>,
+    /// Keep variable-width probe payloads in place and select row IDs.
+    pub select_probe: bool,
     /// Evaluated against original input rows before inserting or probing.
     pub build_predicates: Vec<&'a Expr>,
     pub probe_predicates: Vec<&'a Expr>,
@@ -116,6 +120,15 @@ pub struct JoinLookup {
 }
 
 impl JoinLookup {
+    pub(super) fn pair(rows: usize) -> Option<Self> {
+        let buckets = rows.checked_mul(2)?;
+        u32::try_from(buckets).ok()?;
+        Some(Self {
+            buckets,
+            ..Self::default()
+        })
+    }
+
     pub(super) fn new(min: u32, max: u32, constant_bits: u32) -> Option<Self> {
         let mut best_span = max.wrapping_sub(min);
         let mut best = Self {
@@ -236,6 +249,7 @@ pub enum Accumulator {
     SumProduct {
         left: ExprId,
         right: ExprId,
+        subtract: Option<(ExprId, ExprId)>,
         data_type: DataType,
     },
     Min(ExprId, DataType),

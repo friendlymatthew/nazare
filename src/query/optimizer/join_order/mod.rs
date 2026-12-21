@@ -107,6 +107,7 @@ impl<'a> Graph<'a> {
     fn extend(&self, prefix: &Prefix, i: usize) -> Option<Prefix> {
         let next = &self.inputs[i];
         let mut best: Option<Edge> = None;
+        let mut pairs = BTreeMap::new();
         for &j in &prefix.order {
             for (&a, left) in &self.inputs[j].columns {
                 for (&b, right) in &next.columns {
@@ -120,7 +121,10 @@ impl<'a> Graph<'a> {
                         (true, true) => left.row_count().max(right.row_count()),
                         (true, false) => left.row_count(),
                         (false, true) => right.row_count(),
-                        (false, false) => continue,
+                        (false, false) => {
+                            pairs.entry(b).or_insert(a);
+                            continue;
+                        }
                     };
                     let rows = prefix.rows * next.rows / domain.max(1) as f64;
                     if best.as_ref().is_none_or(|old| rows < old.rows) {
@@ -133,10 +137,26 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let Edge { left, right, rows } = best?;
+        // When neither column is unique a two-column hash lookup can
+        // still connect the inputs. The GPU checks the full build key.
+        let mut edges = Vec::new();
+        let Edge { left, right, rows } = if let Some(edge) = best {
+            edge
+        } else {
+            let mut keys = pairs.into_iter();
+            let (right, left) = keys.next()?;
+            let (b, a) = keys.find(|(b, _)| !self.classes.equivalent(*b, right))?;
+            edges.push((a, b));
+            Edge {
+                left,
+                right,
+                rows: prefix.rows.max(next.rows),
+            }
+        };
         let mut joined = prefix.clone();
         joined.order.push(i);
-        joined.edges.push((left, right));
+        edges.push((left, right));
+        joined.edges.push(edges);
         // A row can repeat only if its partner's key is non-unique.
         if !next.columns[&right].unique {
             joined.unique.clear();
@@ -208,22 +228,29 @@ impl<'a> Graph<'a> {
         let mut tree = first.plan.clone();
         let mut columns = first.columns.keys().copied().collect::<Vec<_>>();
 
-        for ((a, b), i) in prefix.edges.into_iter().zip(order) {
+        for (edge, i) in prefix.edges.into_iter().zip(order) {
             let next = &self.inputs[i];
-            let data_type = next.columns[&b].field().data_type;
-            let column = |id| Expr::Column { id, data_type };
-            enforced.connect(a, b);
-            let predicate = Expr::binary(column(a), BinaryOp::Equal, column(b), DataType::Boolean);
+            let keys = edge
+                .into_iter()
+                .map(|(a, b)| {
+                    let data_type = next.columns[&b].field().data_type;
+                    let column = |id| Expr::Column { id, data_type };
+                    enforced.connect(a, b);
+                    let predicate =
+                        Expr::binary(column(a), BinaryOp::Equal, column(b), DataType::Boolean);
+                    JoinKey {
+                        left: a,
+                        right: b,
+                        predicate,
+                    }
+                })
+                .collect();
             columns.extend(next.columns.keys().copied());
             tree = LogicalPlan::InnerJoin {
                 distinct_right: false,
                 left: Box::new(tree),
                 right: Box::new(next.plan.clone()),
-                keys: vec![JoinKey {
-                    left: a,
-                    right: b,
-                    predicate,
-                }],
+                keys,
                 predicates: vec![],
                 columns: columns.clone(),
             };
@@ -258,7 +285,7 @@ struct Edge {
 #[derive(Clone)]
 struct Prefix {
     order: Vec<usize>,
-    edges: Vec<(ColumnId, ColumnId)>,
+    edges: Vec<Vec<(ColumnId, ColumnId)>>,
     unique: BTreeSet<ColumnId>,
     rows: f64,
     cost: f64,

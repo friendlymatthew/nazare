@@ -153,6 +153,8 @@ impl<'a> SchedulingContext<'a> {
             Read::Column(id) => {
                 if let Some(definition) = self.definitions.get(&id) {
                     self.reads(definition, inputs);
+                } else if let Some(ColumnBuffers::Text(offsets, bytes)) = self.sources[&id].scan {
+                    inputs.extend([offsets, bytes].map(Read::Column));
                 } else if let Some(buffer) = self.sources[&id].binding {
                     inputs.insert(Read::Column(buffer));
                 }
@@ -168,15 +170,23 @@ impl<'a> SchedulingContext<'a> {
         key: ColumnId,
         predicates: &[&Expr],
         build: bool,
+        pair: Option<(ColumnId, ColumnId)>,
     ) -> Result<bool> {
         let (_, binding) = self.stored_key(key)?;
         let mut reads = HashSet::from([Read::Column(binding)]);
+        if let Some((a, b)) = pair {
+            reads.insert(Read::Column(self.stored_key(if build { a } else { b })?.1));
+        }
         for predicate in predicates {
             self.reads(predicate, &mut reads);
         }
         // Both kernels bind parameters and the lookup. Probing additionally
         // writes matching IDs, the selection bitmap and per-block totals.
-        let fixed = if build { 2 } else { 5 };
+        let fixed = if build {
+            2
+        } else {
+            5 + 2 * usize::from(pair.is_some())
+        };
         Ok(reads.len() + fixed + self.row_bindings() <= self.limits.max_storage_bindings)
     }
 

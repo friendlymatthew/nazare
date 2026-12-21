@@ -46,7 +46,12 @@ impl Reduction {
 
                 (low, high)
             }
-            Accumulator::SumProduct { left, right, .. } => {
+            Accumulator::SumProduct {
+                left,
+                right,
+                subtract,
+                ..
+            } => {
                 kernel.include(WIDE_PRODUCT);
                 let product = format!("product{}", self.offset);
 
@@ -55,7 +60,20 @@ impl Reduction {
                     left.0, right.0, self.signed
                 ));
 
-                (format!("{product}.x"), format!("{product}.y"))
+                if let Some((a, b)) = subtract {
+                    let i = self.offset;
+                    kernel.emit(format_args!(
+                        "let rhs{i} = wide_product(expr{}, expr{}, {});
+                         let diff{i} = {product} - rhs{i} - vec2u(0u, u32({product}.x < rhs{i}.x));",
+                        a.0,b.0,self.signed
+                    ));
+                    (
+                        format!("diff{}.x", self.offset),
+                        format!("diff{}.y", self.offset),
+                    )
+                } else {
+                    (format!("{product}.x"), format!("{product}.y"))
+                }
             }
         })
     }

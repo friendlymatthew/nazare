@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sqlparser::ast::{self, Statement};
 
-fn split_selection<'a>(
+pub(super) fn split_selection<'a>(
     expr: &'a ast::Expr,
     terms: &mut Vec<&'a ast::Expr>,
     exists: &mut Option<&'a ast::Query>,
@@ -284,8 +284,8 @@ impl<'a> Binder<'a> {
                 {
                     let lhs = bind_expr(left, &plan)?;
                     match op {
-                        ast::BinaryOperator::Lt => {
-                            plan = self.bind_average_filter(plan, lhs, query)?
+                        ast::BinaryOperator::Lt | ast::BinaryOperator::Gt => {
+                            plan = self.bind_group_filter(plan, lhs, op, query)?
                         }
                         ast::BinaryOperator::Eq => filters.push(self.bind_scalar_comparison(
                             lhs,

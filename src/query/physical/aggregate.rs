@@ -164,6 +164,48 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
     }
 
     fn sum(&mut self, arg: &'a Expr, data_type: DataType) -> Result<Accumulator> {
+        if let Expr::Binary {
+            left,
+            op: BinaryOp::Subtract,
+            right,
+            ..
+        } = arg
+            && let (
+                Expr::Binary {
+                    left: a,
+                    op: BinaryOp::Multiply,
+                    right: b,
+                    ..
+                },
+                Expr::Binary {
+                    left: c,
+                    op: BinaryOp::Multiply,
+                    right: d,
+                    ..
+                },
+            ) = (&**left, &**right)
+            && matches!(arg.data_type(), DataType::Integer { scale: 1.., .. })
+        {
+            let mut product = |value: &Expr| -> Result<_> {
+                match self.rows.range(value)? {
+                    ExprRange::Word(Some(d)) | ExprRange::Wide(d) => Ok(d),
+                    ExprRange::Word(None) => bail!("unbounded decimal product"),
+                }
+            };
+            let x = product(left)?;
+            let y = product(right)?;
+            let difference = crate::storage::ColumnDomain {
+                min: x.min - y.max,
+                max: x.max - y.min,
+            };
+            self.rows.check_sum_range(arg, difference, data_type)?;
+            return Ok(Accumulator::SumProduct {
+                left: self.expressions.register(a),
+                right: self.expressions.register(b),
+                subtract: Some((self.expressions.register(c), self.expressions.register(d))),
+                data_type,
+            });
+        }
         let ExprRange::Wide(domain) = self.rows.range(arg)? else {
             return Ok(Accumulator::Sum(self.expressions.register(arg), data_type));
         };
@@ -183,6 +225,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
         Ok(Accumulator::SumProduct {
             left: self.expressions.register(left),
             right: self.expressions.register(right),
+            subtract: None,
             data_type,
         })
     }

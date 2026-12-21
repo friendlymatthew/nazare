@@ -173,6 +173,42 @@ impl KernelBuilder {
         ))
     }
 
+    pub fn text_match(
+        &mut self,
+        offsets: BufferId,
+        values: BufferId,
+        row: &str,
+        pattern: &str,
+        contains: bool,
+    ) -> Result<String> {
+        if pattern.is_empty() {
+            return Ok("true".into());
+        }
+        let offsets = self.bind(offsets, Access::Read)?;
+        let byte = self.load_at(values, 8, "(pos + i)")?;
+        let start = self.parameters.len();
+        self.parameters.extend(pattern.bytes().map(u32::from));
+        let len = pattern.len();
+        let name = format!("text_match_{start}");
+        // UTF-8 literals can only start at a code point boundary in valid UTF-8.
+        self.include(&format!(
+            "
+        fn {name}(r: u32) -> bool {{
+            let begin = {offsets}[r];
+            let end = {offsets}[r + 1u];
+            if end - begin < {len}u {{ return false; }}
+            let last = select(begin, end - {len}u, {contains});
+            for (var pos = begin; pos <= last; pos++) {{
+                var i = 0u;
+                while i < {len}u && {byte} == params[{start}u + i] {{ i++; }}
+                if i == {len}u {{ return true; }}
+            }}
+            return false;
+        }}"
+        ));
+        Ok(format!("{name}({row})"))
+    }
+
     /// Dictionary codes are dense but labels need not be sorted.
     pub fn membership(&mut self, code: &str, matches: impl Iterator<Item = bool>) -> String {
         let base = self.parameters.len();

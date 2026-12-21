@@ -131,6 +131,35 @@ fn slt() -> Result<()> {
         ])?,
     )?;
 
+    catalog.register(
+        "offers",
+        Table::new([
+            integer("item", &[1, 1, 2, 2, 3, 3])?,
+            integer("vendor", &[1, 2, 1, 2, 1, 2])?,
+            integer("stock", &[5, 6, 1, 10, 100, 1])?,
+            Column::upload_utf8(
+                &gpu,
+                "label",
+                &["green", "forest green", "forest", "égreen", "gre", "en"],
+            )?,
+        ])?,
+    )?;
+    catalog.register(
+        "sales",
+        Table::new([
+            integer("sku", &[1, 1, 1, 2, 2, 3, 3])?,
+            integer("seller", &[1, 1, 2, 1, 2, 2, 2])?,
+            integer("day", &[1, 2, 1, 1, 3, 2, 3])?,
+            Column::upload_fixed(
+                &gpu,
+                Field {
+                    name: "qty".into(),
+                    data_type: DataType::integer(IntegerType::I32, 2),
+                },
+                &[400i32, 600, 1199, 201, 100, 200, 200],
+            )?,
+        ])?,
+    )?;
     // Non-contiguous prefix matches on both sides of a bitmap word boundary.
     let labels: Vec<_> = (0..35)
         .map(|i| match i {

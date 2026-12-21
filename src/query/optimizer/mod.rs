@@ -289,6 +289,48 @@ fn fuse_aggregate_input(
             _ => break,
         }
     }
+    // A computed grouping key needs a projection, but materializing a
+    // decimal measure there can truncate products before SUM widens them.
+    if predicates.is_empty()
+        && let LogicalPlan::Projection {
+            input: child,
+            assignments,
+        } = &mut input
+        && matches!(child.as_ref(), LogicalPlan::InnerJoin { .. })
+    {
+        let mut needed = HashSet::new();
+        for out in outputs.iter_mut() {
+            if let AggregateValue::Function(AggregateFunction::Sum(arg)) = &mut out.value
+                && let Expr::Column { id, .. } = arg
+                && !keys.contains(id)
+                && let Some(source) = assignments.iter().find(|a| a.output.id == *id)
+                && matches!(source.expr, Expr::Binary { .. })
+            {
+                *arg = source.expr.clone();
+                arg.visit_columns(&mut |id| {
+                    needed.insert(id);
+                });
+            }
+        }
+        if !needed.is_empty() {
+            let mut keep: HashSet<_> = keys.iter().copied().collect();
+            for arg in outputs.iter().flat_map(|o| o.value.arguments()) {
+                arg.visit_columns(&mut |id| {
+                    keep.insert(id);
+                });
+            }
+            assignments.retain(|a| keep.contains(&a.output.id));
+            let _ = child.visit_outputs(&mut |field| {
+                if needed.remove(&field.id) {
+                    assignments.push(Assignment {
+                        output: field.clone(),
+                        expr: Expr::from(field),
+                    });
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+    }
     for predicate in predicates.into_iter().rev() {
         input = LogicalPlan::Filter {
             input: Box::new(input),

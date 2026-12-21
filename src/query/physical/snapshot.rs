@@ -288,6 +288,16 @@ fn aggregate(f: &mut Formatter<'_>, plan: &AggregatePlan<'_>) -> fmt::Result {
             Accumulator::CountValid(id) => writeln!(f, "COUNT(#{})", id.0)?,
             Accumulator::Count => writeln!(f, "COUNT(*)")?,
             Accumulator::Sum(id, _) => writeln!(f, "SUM(${})", id.0)?,
+            Accumulator::SumProduct {
+                left,
+                right,
+                subtract: Some((a, b)),
+                ..
+            } => writeln!(
+                f,
+                "SUM(WideProduct(${}, ${}) - WideProduct(${}, ${}))",
+                left.0, right.0, a.0, b.0
+            )?,
             Accumulator::SumProduct { left, right, .. } => {
                 writeln!(f, "SUM(WideProduct(${}, ${}))", left.0, right.0)?
             }
@@ -423,6 +433,8 @@ fn expression(expr: &Expr) -> String {
                 BinaryOp::Divide => "/",
                 BinaryOp::Modulo => "%",
                 BinaryOp::BelowAverage { .. } => "BELOW_AVERAGE",
+                BinaryOp::Contains => "CONTAINS",
+                BinaryOp::AboveSum { .. } => "ABOVE_SUM",
                 BinaryOp::StartsWith => "STARTS_WITH",
                 BinaryOp::Equal => "=",
                 BinaryOp::NotEqual => "!=",

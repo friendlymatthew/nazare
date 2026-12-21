@@ -259,9 +259,40 @@ impl<'a> RelationSchema<'a> {
                 "semi-join requires a direct lookup without residuals or build payload"
             );
         }
+        if let Some((a, b)) = join.pair {
+            ensure!(
+                !join.semi
+                    && join.strategy == JoinStrategy::Direct
+                    && JoinLookup::pair(build.capacity) == Some(join.lookup),
+                "invalid pair lookup"
+            );
+            for (x, y) in [(join.build_key, join.probe_key), (a, b)] {
+                let x = build.column(x).context("missing build key")?.info;
+                let y = self.column(y).context("missing probe key")?.info;
+                ensure!(
+                    matches!(
+                        x.ty,
+                        crate::DataType::Integer {
+                            kind: crate::IntegerType::I32 | crate::IntegerType::U32,
+                            scale: 0
+                        }
+                    ) && x.ty == y.ty
+                        && !x.nullable
+                        && !y.nullable,
+                    "invalid pair keys"
+                );
+            }
+        } else {
+            ensure!(
+                build_key.join_domain(build.capacity, join.semi)? == join.lookup,
+                "invalid join lookup"
+            );
+        }
         ensure!(
-            build_key.join_domain(build.capacity, join.semi)? == join.lookup,
-            "invalid join lookup"
+            !join.select_probe
+                || (join.strategy == JoinStrategy::Direct
+                    && join.columns.iter().all(|id| self.column(*id).is_some())),
+            "invalid probe selection"
         );
         let probe = self
             .column(join.probe_key)
@@ -286,14 +317,14 @@ impl<'a> RelationSchema<'a> {
             let mut column = match (self.column(id), build.column(id)) {
                 (Some(c), None) => {
                     let mut c = c.clone();
-                    if id == join.probe_key {
+                    if id == join.probe_key && join.pair.is_none() {
                         c.info.dependency = dependency;
                     }
                     c
                 }
                 (None, Some(c)) => {
                     let mut c = c.clone();
-                    c.info.unique &= probe.unique;
+                    c.info.unique &= probe.unique && join.pair.is_none();
                     c.info.dependency = dependency;
                     c
                 }
@@ -301,12 +332,14 @@ impl<'a> RelationSchema<'a> {
             };
             ensure!(
                 !column.info.nullable
-                    && (column.info.ty.fixed_width_bytes().is_some() || column.info.dictionary),
+                    && (join.select_probe
+                        || column.info.ty.fixed_width_bytes().is_some()
+                        || column.info.dictionary),
                 "unsupported join payload"
             );
             column.info.ordered = false;
             column.identity = id;
-            column.storage = if column.info.dictionary {
+            column.storage = if column.info.ty == crate::DataType::Utf8 {
                 super::StorageKind::Text
             } else {
                 super::StorageKind::Scalar
@@ -322,7 +355,7 @@ impl<'a> RelationSchema<'a> {
             columns,
             capacity,
             computed: capacity != 0,
-            indexed: false,
+            indexed: join.select_probe && capacity != 0,
         };
         let candidate = super::join::Candidate {
             join,
@@ -405,7 +438,16 @@ impl AggregatePlan<'_> {
             let known = match state {
                 Accumulator::CountValid(id) => source(id).is_some_and(|c| c.nullable),
                 Accumulator::Count => bail!("duplicate row count state"),
-                Accumulator::SumProduct { left, right, .. } => valid(left) && valid(right),
+                Accumulator::SumProduct {
+                    left,
+                    right,
+                    subtract,
+                    ..
+                } => {
+                    valid(left)
+                        && valid(right)
+                        && subtract.is_none_or(|(a, b)| valid(a) && valid(b))
+                }
                 Accumulator::Sum(id, ty) => {
                     valid(id)
                         || matches!(input.expressions.get(id.0),

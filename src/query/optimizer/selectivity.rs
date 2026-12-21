@@ -41,6 +41,11 @@ pub(in crate::query) fn estimate(
         };
         let column = columns.get(id)?;
         let value = match value {
+            // Pattern frequencies are unknown. Retain the full cardinality
+            // estimate so these filters do not prevent join enumeration.
+            ScalarValue::Utf8(_) if matches!(op, BinaryOp::StartsWith | BinaryOp::Contains) => {
+                continue;
+            }
             ScalarValue::Utf8(_) if op == BinaryOp::Equal => {
                 let ColumnStorage::Dictionary { dictionary, .. } = column.storage() else {
                     return None;

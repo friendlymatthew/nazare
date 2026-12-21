@@ -1,0 +1,47 @@
+# Equal and missing thresholds are excluded. A sale outside [1,3)
+# must not create a matching group. 6 exceeds half of 11.99.
+query II
+SELECT item, vendor FROM offers o
+WHERE stock > (SELECT 0.5 * sum(qty) FROM sales s
+ WHERE sku = o.item AND seller = o.vendor AND day >= 1 AND day < 3)
+ORDER BY item, vendor;
+----
+1 2
+
+# A match at the end of a multibyte string, with no cross-row matches.
+query T
+SELECT label FROM offers WHERE label LIKE '%green%' ORDER BY label;
+----
+forest green
+green
+égreen
+
+query T
+SELECT label FROM offers WHERE label LIKE 'forest%' ORDER BY label;
+----
+forest
+forest green
+
+query I
+SELECT count(*) FROM parts WHERE kind LIKE '%ROMO%';
+----
+3
+
+# Keep a probe-side string and its companion column aligned through a sort.
+query TI
+SELECT label, stock FROM offers JOIN orders ON item = id
+WHERE id <= 2 AND vendor = 2 ORDER BY label;
+----
+forest green 6
+égreen 10
+
+# Owner 1 requires a borrow from the high word. Both products for owner 2 exceed 32 bits.
+query IN
+SELECT yr, sum(net) FROM (
+    SELECT extract(year FROM ship_date) AS yr,
+           amount * discount - amount * extendedprice AS net
+    FROM measurements JOIN orders ON owner = id WHERE owner <= 2
+) AS grouped_sales GROUP BY yr ORDER BY yr;
+----
+1969 -60060000000.00
+1970 -14760000000.00

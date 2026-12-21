@@ -35,6 +35,17 @@ fn lifetimes(plan: &CompiledPlan) -> Result<Vec<Lifetime>> {
             .last_use = plan.dispatches.len();
     }
 
+    for (i, resource) in plan.resources.iter().enumerate() {
+        if matches!(
+            resource,
+            Resource::Scratch {
+                initialization: Initialization::CheckedLookup,
+                ..
+            }
+        ) {
+            times[i].last_use = plan.dispatches.len();
+        }
+    }
     Ok(times)
 }
 
@@ -118,7 +129,7 @@ impl<'a> Resources<'a> {
                 let allocation = Scratch::acquire(gpu, bytes)?;
                 let buffer = allocation.buffer.clone();
 
-                if init == Initialization::Zeroed {
+                if init != Initialization::Uninitialized {
                     clear.push(buffer.clone());
                 }
 

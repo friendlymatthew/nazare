@@ -145,6 +145,17 @@ impl<'a> Rows<'a> {
                 let b = self.resolve(right)?;
                 return result_range(*op, *result_type, a, b);
             }
+            Expr::Unary {
+                op: crate::query::expr::UnaryOp::Year,
+                expr,
+                ..
+            } => {
+                // Every complete year has between 365 and 366 days.
+                self.resolve(expr)?.map(|d| ColumnDomain {
+                    min: 1970 + d.min.div_euclid(365).min(d.min.div_euclid(366)),
+                    max: 1970 + d.max.div_euclid(365).max(d.max.div_euclid(366)),
+                })
+            }
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
                 self.resolve(expr)?;
                 None
@@ -492,6 +503,7 @@ impl<'a> PhysicalPlanner<'a> {
             }
             return Ok(rows);
         };
+        let grouped_right = matches!(right.as_ref(), LogicalPlan::Aggregate { .. });
         let left = self.plan_join_tree(left, pipelines, schemas, relations)?;
         let right = self.plan_join_tree(right, pipelines, schemas, relations)?;
         if *distinct_right {
@@ -500,42 +512,39 @@ impl<'a> PhysicalPlanner<'a> {
                 "EXISTS requires one correlated equality and no cross-table residuals"
             );
         }
-        let (chosen, build_left, lookup) = super::join::choose_lookup(
+        let super::join::LookupChoice {
+            index: chosen,
+            build_left,
+            lookup,
+            pair,
+        } = super::join::choose_lookup(
             &left.context(self.limits)?,
             &right.context(self.limits)?,
             keys,
             *distinct_right,
+            grouped_right,
         )?;
         let key = &keys[chosen];
         let residuals = keys
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i != chosen)
+            .filter(|(i, _)| *i != chosen && pair.is_none())
             .map(|(_, k)| &k.predicate)
             .chain(predicates)
             .collect::<Vec<_>>();
         let mut finish = |mut rows: Rows<'a>, key, build| -> Result<_> {
+            let fits =
+                rows.context(self.limits)?
+                    .join_filter_fits(key, &rows.predicates, build, pair)?;
             if let Input::Intermediate { pipeline } = rows.input {
-                ensure!(
-                    rows.predicates.is_empty()
-                        || rows.context(self.limits)?.join_filter_fits(
-                            key,
-                            &rows.predicates,
-                            build
-                        )?,
-                    "insufficient bindings for intermediate join filter"
-                );
+                ensure!(fits, "insufficient bindings for intermediate join filter");
                 return Ok((pipeline, key, rows.predicates));
             }
-            let filters =
-                if rows
-                    .context(self.limits)?
-                    .join_filter_fits(key, &rows.predicates, build)?
-                {
-                    std::mem::take(&mut rows.predicates)
-                } else {
-                    Vec::new()
-                };
+            let filters = if fits {
+                std::mem::take(&mut rows.predicates)
+            } else {
+                Vec::new()
+            };
             // Without predicates this projection simply references scan buffers.
             let output = self.materialize(&mut rows)?;
             let pipeline = rows.finish(output);
@@ -560,6 +569,7 @@ impl<'a> PhysicalPlanner<'a> {
         let residuals = super::join::schedule_residuals(
             &schemas[probe.0],
             probe_key,
+            pair,
             &probe_predicates,
             residuals,
             self.limits,
@@ -570,6 +580,15 @@ impl<'a> PhysicalPlanner<'a> {
             output: Output::Join(JoinPlan {
                 strategy: JoinStrategy::Direct,
                 semi: *distinct_right,
+                pair,
+                select_probe: columns
+                    .iter()
+                    .all(|id| schemas[probe.0].column(*id).is_some())
+                    && columns.iter().any(|id| {
+                        schemas[probe.0].column(*id).is_some_and(|c| {
+                            c.info.ty == crate::DataType::Utf8 && !c.info.dictionary
+                        })
+                    }),
                 build,
                 build_key,
                 probe_key,
@@ -674,6 +693,11 @@ impl<'a> PhysicalPlanner<'a> {
             );
 
             // resolve aliases once and reject forward references before binding the output
+            if matches!(assignment.expr, Expr::Column { id, .. } if id == field.id && rows.columns.contains_key(&id))
+            {
+                rows.fields.push(field);
+                continue;
+            }
             let binding = match &assignment.expr {
                 Expr::Column { id, .. } => {
                     let source = rows.columns.get(id).context("unknown column")?;

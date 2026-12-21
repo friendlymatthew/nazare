@@ -193,22 +193,50 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
                         "(compare_scaled(times_count({x}, {count}, {signed}), {a}, {sum}, {b}, {signed}) < 0)"
                     ));
                 }
-                BinaryOp::StartsWith => {
-                    let (Expr::Column { id, .. }, Expr::Literal(ScalarValue::Utf8(prefix))) =
+                BinaryOp::AboveSum {
+                    multiplier,
+                    divisor,
+                } => {
+                    let lhs = lower_word(left, context, kernel)?;
+                    let rhs = wide_integer(right, context, kernel)?;
+                    let signed = left.data_type().is_signed_integer();
+                    kernel.include(super::aggregate::WIDE_PRODUCT);
+                    kernel.include(include_str!("scaled.wgsl"));
+                    let a = kernel.parameter(*divisor);
+                    let b = kernel.parameter(*multiplier);
+                    return Ok(format!(
+                        "(compare_scaled(times_count({lhs}, 1u, {signed}), {a}, {rhs}, {b}, {signed}) > 0)"
+                    ));
+                }
+                BinaryOp::StartsWith | BinaryOp::Contains => {
+                    let (Expr::Column { id, .. }, Expr::Literal(ScalarValue::Utf8(pattern))) =
                         (left.as_ref(), right.as_ref())
                     else {
-                        bail!("expected dictionary column and prefix");
+                        bail!("expected text column and literal pattern")
                     };
-                    let dictionary = context
-                        .column(*id)?
-                        .dictionary
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("LIKE requires dictionary encoding"))?;
-                    let code = context.load_word(kernel, *id, kernel.source_row)?;
-                    return Ok(kernel.membership(
-                        &code,
-                        dictionary.values().iter().map(|s| s.starts_with(prefix)),
-                    ));
+                    let value = context.column(*id)?;
+                    let contains = *op == BinaryOp::Contains;
+                    if let Some(dictionary) = &value.dictionary {
+                        let code = context.load_word(kernel, *id, kernel.source_row)?;
+                        return Ok(kernel.membership(
+                            &code,
+                            dictionary.values().iter().map(|s| {
+                                if contains {
+                                    s.contains(pattern.as_str())
+                                } else {
+                                    s.starts_with(pattern.as_str())
+                                }
+                            }),
+                        ));
+                    }
+                    let super::BufferLayout::Utf8 {
+                        offsets, values, ..
+                    } = value.layout
+                    else {
+                        bail!("expected UTF-8 storage")
+                    };
+                    let row = context.source(*id).1.unwrap_or(kernel.source_row);
+                    return kernel.text_match(offsets, values, row, pattern, contains);
                 }
                 BinaryOp::Add => "+",
                 BinaryOp::Subtract => "-",

@@ -145,91 +145,140 @@ impl Binder<'_> {
 
     // A missing group yields NULL, so an inner join is equivalent only for
     // a positive WHERE conjunct. Keep the lookup columns out of SELECT *.
-    pub(super) fn bind_average_filter(
+    pub(super) fn bind_group_filter(
         &mut self,
         outer: LogicalPlan,
         lhs: Expr,
+        op: &ast::BinaryOperator,
         query: &ast::Query,
     ) -> Result<LogicalPlan> {
         let mut query = query.clone();
         let ast::SetExpr::Select(select) = query.body.as_mut() else {
             bail!("expected scalar SELECT")
         };
-        let Some(ast::Expr::BinaryOp {
-            left,
-            op: ast::BinaryOperator::Eq,
-            right,
-        }) = select.selection.take()
-        else {
-            bail!("expected one correlation equality")
-        };
+        let selection = select
+            .selection
+            .take()
+            .context("expected a correlated predicate")?;
         let [ast::SelectItem::UnnamedExpr(expr)] = select.projection.as_mut_slice() else {
-            bail!("expected one AVG")
+            bail!("expected one grouped measure")
         };
         let (multiplier, divisor) = extract_multiplier(expr)?;
-        let mut groups = self.try_bind_query(&query)?;
         let LogicalPlan::Aggregate {
-            input,
-            keys,
-            outputs,
-        } = &mut groups
+            mut input,
+            mut keys,
+            mut outputs,
+        } = self.try_bind_query(&query)?
         else {
-            bail!("expected AVG")
+            bail!("expected aggregate")
         };
         ensure!(
             keys.is_empty() && matches!(input.as_ref(), LogicalPlan::Scan { .. }),
-            "expected global AVG of a scan"
+            "expected a global aggregate over a scan"
         );
-        let AggregateValue::Function(AggregateFunction::Avg(arg)) = &outputs[0].value else {
-            bail!("expected AVG")
+        let DataType::Integer { kind, scale } = lhs.data_type() else {
+            bail!("expected integer comparison")
         };
         ensure!(
-            arg.data_type() == lhs.data_type()
-                && matches!(
-                    lhs.data_type(),
-                    DataType::Integer {
-                        kind: IntegerType::I32 | IntegerType::U32,
-                        ..
-                    }
-                ),
-            "expected matching word operands for AVG"
+            matches!(kind, IntegerType::I32 | IntegerType::U32),
+            "expected a word operand"
         );
-        let local = |e: &ast::Expr| super::expr::column_expr(input, e);
-        let (key, remote) = match (local(&left), local(&right)) {
-            (Ok(key), Err(_)) => (key, right),
-            (Err(_), Ok(key)) => (key, left),
-            _ => bail!("expected one local and one outer key"),
+        let comparison = match (op, &outputs[0].value) {
+            (ast::BinaryOperator::Lt, AggregateValue::Function(AggregateFunction::Avg(arg)))
+                if arg.data_type() == lhs.data_type() =>
+            {
+                BinaryOp::BelowAverage {
+                    multiplier,
+                    divisor,
+                }
+            }
+            (ast::BinaryOperator::Gt, AggregateValue::Function(AggregateFunction::Sum(arg))) => {
+                let DataType::Integer {
+                    kind: rhs,
+                    scale: digits,
+                } = arg.data_type()
+                else {
+                    bail!("expected an integer sum")
+                };
+                ensure!(kind == rhs, "incompatible SUM operands");
+                let rescale = |n: u32, extra: u8| {
+                    10u32
+                        .checked_pow(extra.into())
+                        .and_then(|m| n.checked_mul(m))
+                        .context("SUM scale overflow")
+                };
+                BinaryOp::AboveSum {
+                    multiplier: rescale(multiplier, scale.saturating_sub(digits))?,
+                    divisor: rescale(divisor, digits.saturating_sub(scale))?,
+                }
+            }
+            _ => bail!("unsupported grouped comparison"),
         };
-        if let ast::Expr::CompoundIdentifier(parts) = remote.as_ref()
-            && matches!(input.as_ref(), LogicalPlan::Scan { qualifier, .. } if qualifier == &parts[0].value)
-        {
-            bail!("unknown local correlation column");
-        }
-        let probe = super::expr::column_expr(&outer, &remote)?;
-        keys.push(key.id);
-        let field = LogicalField {
-            id: self.try_allocate_column_id()?,
-            field_ref: key.field_ref.clone(),
-        };
-        let equality = bind_binary(
-            &ast::BinaryOperator::Eq,
-            Expr::from(probe),
-            Expr::from(&field),
-        )?;
-        let residual = Expr::binary(
+        let mut conditions = vec![Expr::binary(
             lhs,
-            BinaryOp::BelowAverage {
-                multiplier,
-                divisor,
-            },
+            comparison,
             Expr::from(&outputs[0].field),
             DataType::Boolean,
-        );
-        outputs.push(AggregateOutput {
-            field,
-            value: AggregateValue::Key(key.id),
-        });
+        )];
+        let mut terms = vec![];
+        let mut exists = None;
+        super::bind::split_selection(&selection, &mut terms, &mut exists)?;
+        ensure!(exists.is_none(), "unexpected nested EXISTS");
+        let mut local_filters = Vec::new();
+        for term in terms {
+            if let Ok(predicate) = bind_expr(term, &input) {
+                ensure!(
+                    predicate.data_type() == DataType::Boolean,
+                    "expected boolean filter"
+                );
+                local_filters.push(predicate);
+                continue;
+            }
+            let ast::Expr::BinaryOp {
+                left,
+                op: ast::BinaryOperator::Eq,
+                right,
+            } = term
+            else {
+                bail!("expected correlation equality")
+            };
+            let local = |e: &ast::Expr| super::expr::column_expr(&input, e);
+            let (key, remote) = match (local(left), local(right)) {
+                (Ok(key), Err(_)) => (key, right),
+                (Err(_), Ok(key)) => (key, left),
+                _ => bail!("expected one local and one outer key"),
+            };
+            if let ast::Expr::CompoundIdentifier(parts) = remote.as_ref()
+                && matches!(input.as_ref(),LogicalPlan::Scan { qualifier,.. } if qualifier==&parts[0].value)
+            {
+                bail!("unknown local correlation column");
+            }
+            let probe = super::expr::column_expr(&outer, remote)?;
+            keys.push(key.id);
+            let field = LogicalField {
+                id: self.try_allocate_column_id()?,
+                field_ref: key.field_ref.clone(),
+            };
+            conditions.push(bind_binary(
+                &ast::BinaryOperator::Eq,
+                Expr::from(probe),
+                Expr::from(&field),
+            )?);
+            outputs.push(AggregateOutput {
+                field,
+                value: AggregateValue::Key(key.id),
+            });
+        }
+        ensure!(!keys.is_empty(), "missing correlation key");
+        if let Some(predicate) = Expr::combine(BinaryOp::And, local_filters) {
+            input = Box::new(LogicalPlan::Filter { input, predicate });
+        }
         let hidden = outputs.len();
+        let groups = LogicalPlan::Aggregate {
+            input,
+            keys,
+            outputs,
+        };
         let mut joined = super::join::combine(outer, groups, None)?;
         let LogicalPlan::InnerJoin {
             columns,
@@ -240,7 +289,7 @@ impl Binder<'_> {
             unreachable!()
         };
         columns.truncate(columns.len() - hidden);
-        predicates.extend([equality, residual]);
+        predicates.extend(conditions);
         Ok(joined)
     }
 

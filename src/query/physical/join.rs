@@ -25,7 +25,9 @@ impl Candidate<'_, '_> {
     pub(super) fn direct_bindings(&self, aggregate: &AggregatePlan<'_>) -> Option<usize> {
         let join = self.join;
 
-        if join.strategy != JoinStrategy::Direct
+        if join.pair.is_some()
+            || join.select_probe
+            || join.strategy != JoinStrategy::Direct
             || self.build.capacity == 0
             || self.probe.capacity == 0
         {
@@ -78,7 +80,8 @@ impl JoinPlan<'_> {
         computed_build: bool,
         limits: GpuLimits,
     ) -> bool {
-        if self.strategy != JoinStrategy::Ordered
+        if join.pair.is_some()
+            || self.strategy != JoinStrategy::Ordered
             || !matches!(aggregate.schedule, AggregateSchedule::Grouped { .. })
         {
             return false;
@@ -97,13 +100,21 @@ impl JoinPlan<'_> {
     }
 }
 
+pub(super) struct LookupChoice {
+    pub index: usize,
+    pub build_left: bool,
+    pub lookup: JoinLookup,
+    pub pair: Option<(ColumnId, ColumnId)>,
+}
+
 /// Prefer a smaller direct-address table. Ties retain predicate and FROM order.
 pub(super) fn choose_lookup(
     left: &SchedulingContext<'_>,
     right: &SchedulingContext<'_>,
     keys: &[JoinKey],
     semi: bool,
-) -> Result<(usize, bool, JoinLookup)> {
+    grouped_right: bool,
+) -> Result<LookupChoice> {
     ensure!(!keys.is_empty(), "equijoin requires at least one equality");
     let mut best: Option<(usize, bool, JoinLookup)> = None;
     let mut failure = None;
@@ -139,29 +150,68 @@ pub(super) fn choose_lookup(
             }
         }
     }
-    best.ok_or_else(|| failure.expect("at least one join key"))
-        .context("no feasible join build side")
+    if let Some((index, build_left, lookup)) = best {
+        return Ok(LookupChoice {
+            index,
+            build_left,
+            lookup,
+            pair: None,
+        });
+    }
+    let [_, second] = keys else {
+        return Err(failure.expect("at least one join key")).context("no feasible join build side");
+    };
+    ensure!(!semi, "expected a single membership key");
+    // A grouped correlation produces one row per tuple even when the
+    // upper bound on its cardinality exceeds the probe size.
+    let build_left = left.rows < right.rows && !grouped_right;
+    let (build, pair) = if build_left {
+        (left, (second.left, second.right))
+    } else {
+        (right, (second.right, second.left))
+    };
+    let lookup = JoinLookup::pair(build.rows).context("pair table exceeds 32-bit indexing")?;
+    ensure!(
+        (lookup.buckets as u64) < build.limits.max_storage_buffer_bytes / 4,
+        "pair table exceeds storage buffer limit"
+    );
+    Ok(LookupChoice {
+        index: 0,
+        build_left,
+        lookup,
+        pair: Some(pair),
+    })
 }
 
 pub(super) fn schedule_residuals<'a>(
     probe: &RelationSchema<'_>,
     key: ColumnId,
+    pair: Option<(ColumnId, ColumnId)>,
     filters: &[&Expr],
     residuals: Vec<&'a Expr>,
     limits: GpuLimits,
 ) -> Result<JoinResiduals<'a>> {
     let mut reads = HashSet::from([key].map(Read::Column));
-    for expr in filters.iter().chain(&residuals) {
+    if let Some((_, second)) = pair {
+        reads.insert(Read::Column(second));
+    }
+    for expr in filters {
+        expr.visit_reads(&mut |read| {
+            reads.insert(read);
+        });
+    }
+    // Pair probes verify both key words against the stored build row.
+    let fixed = 5 + usize::from(probe.computed) + 2 * usize::from(pair.is_some());
+    ensure!(
+        reads.len() + fixed <= limits.max_storage_bindings,
+        "insufficient join probe bindings"
+    );
+    for expr in &residuals {
         expr.visit_reads(&mut |id| {
             reads.insert(id);
         });
     }
     // Lookup, matches, bitmap, offsets, parameters and optional live count.
-    let fixed = 5 + usize::from(probe.computed);
-    ensure!(
-        fixed < limits.max_storage_bindings,
-        "insufficient join probe bindings"
-    );
     if residuals.is_empty() || reads.len() + fixed <= limits.max_storage_bindings {
         return Ok(JoinResiduals::Probe(residuals));
     }

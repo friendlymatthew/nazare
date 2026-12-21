@@ -117,6 +117,15 @@ fn expand(
     Ok(RowCount::Computed(count))
 }
 
+// Mix both words before probing. Slot zero holds a duplicate flag that
+// travels with the normal output metadata, avoiding a separate submission.
+const PAIR_HASH: &str = "
+fn pair_hash(a: u32, b: u32) -> u32 {
+    var h = a * 0x9e3779b9u ^ b * 0x85ebca6bu;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    return h ^ (h >> 15u);
+}";
+
 pub(super) fn build_table(
     compiler: &mut Compiler<'_>,
     build: &Relation,
@@ -128,12 +137,49 @@ pub(super) fn build_table(
     );
     let build_context =
         PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
-    let table = compiler.zeroed_scratch(plan.lookup.buckets as u64 * 4);
+    let bytes = plan.lookup.buckets as u64 * 4;
+    let table = if plan.pair.is_some() {
+        ensure!(
+            bytes + 4 <= compiler.limits.max_storage_buffer_bytes,
+            "pair table exceeds buffer limit"
+        );
+        compiler.allocate(bytes + 4, super::Initialization::CheckedLookup)
+    } else {
+        compiler.zeroed_scratch(bytes)
+    };
     let mut insert = KernelBuilder::new(Grid::block(build.rows.capacity))?;
     insert.guard_rows(build.rows.count)?;
     if !plan.build_predicates.is_empty() {
         let keep = expr::condition(&build_context, &plan.build_predicates, &mut insert)?;
         insert.emit(format_args!("if !({keep}) {{ continue; }}"));
+    }
+    if let Some((second, _)) = plan.pair {
+        let lookup = insert.bind(table, Access::Atomic)?;
+        let a = build_context.load_word(&mut insert, plan.build_key, "row")?;
+        let b = build_context.load_word(&mut insert, second, "row")?;
+        let x = build_context.load_word(&mut insert, plan.build_key, "other")?;
+        let y = build_context.load_word(&mut insert, second, "other")?;
+        let size = insert.parameter(plan.lookup.buckets as u32);
+        insert.include(PAIR_HASH);
+        insert.emit(format_args!(
+            "
+            let a = {a}; let b = {b};
+            var slot = pair_hash(a,b) % {size};
+            loop {{
+                let claim = atomicCompareExchangeWeak(&{lookup}[slot+1u], 0u, row+1u);
+                if claim.exchanged {{ break; }}
+                if claim.old_value != 0u {{
+                    let other = claim.old_value - 1u;
+                    if {x} == a && {y} == b {{
+                        atomicStore(&{lookup}[0], 1u);
+                        break;
+                    }}
+                    slot = (slot + 1u) % {size};
+                }}
+            }}"
+        ));
+        compiler.dispatches.push(insert.finish()?);
+        return Ok(table);
     }
     let bucket = key(&mut insert, &build_context, plan, Side::Build)?;
     if plan.semi {
@@ -156,6 +202,30 @@ pub(super) struct Probe<'a> {
 
 impl Probe<'_> {
     fn lookup(&self, context: &PipelineContext<'_>, kernel: &mut KernelBuilder) -> Result<()> {
+        if let Some((second, probe)) = self.join.pair {
+            let a = context.load_word(kernel, self.join.probe_key, "row")?;
+            let b = context.load_word(kernel, probe, "row")?;
+            let build = context.build.context("pair lookup needs build columns")?;
+            let source = PipelineContext::new(build, context.definitions, context.inputs);
+            let x = source.load_word(kernel, self.join.build_key, "other")?;
+            let y = source.load_word(kernel, second, "other")?;
+            let size = kernel.parameter(self.join.lookup.buckets as u32);
+            let lookup = kernel.bind(self.table, Access::Read)?;
+            kernel.include(PAIR_HASH);
+            kernel.emit(format_args!(
+                "
+                let a = {a}; let b = {b};
+                var slot = pair_hash(a,b) % {size};
+                loop {{
+                    let entry = {lookup}[slot+1u];
+                    if entry == 0u {{ break; }}
+                    let other = entry - 1u;
+                    if {x} == a && {y} == b {{ hit = entry; break; }}
+                    slot = (slot+1u) % {size};
+                }}"
+            ));
+            return Ok(());
+        }
         let bucket = key(kernel, context, self.join, Side::Probe)?;
         let lookup = kernel.bind(self.table, Access::Read)?;
         let size = kernel.parameter(u32::try_from(self.join.lookup.buckets)?);
@@ -224,6 +294,10 @@ pub(super) fn compile(
     let mut columns = Vec::new();
     let mut payloads = Vec::new();
     for &id in plan.columns {
+        if plan.select_probe {
+            columns.push(probe.column(id)?.clone());
+            continue;
+        }
         let (column, side) = match probe.column(id) {
             Ok(c) => (c, Side::Probe),
             Err(_) => (build.column(id)?, Side::Build),
@@ -327,7 +401,7 @@ pub(super) fn compile(
         format!("row < {n} && ({condition})")
     };
     mark.emit(format_args!("var hit = 0u; if {keep} {{"));
-    Probe { join: plan, table }.lookup(&compiler.context, &mut mark)?;
+    Probe { join: plan, table }.lookup(&pair, &mut mark)?;
     let ids = mark.bind(matches, Access::ReadWrite)?;
     match &plan.residuals {
         JoinResiduals::Probe(predicates) => {
@@ -376,6 +450,17 @@ pub(super) fn compile(
     }
     scan::prefix_blocks(compiler, grid, offsets, count, rows)?;
 
+    if plan.select_probe {
+        let indices = compiler.scratch(capacity as u64 * 4);
+        let mut gather = KernelBuilder::new(grid)?;
+        gather.guard_rows(rows)?;
+        compact::selected(&mut gather, grid.lanes, bitmap, offsets)?;
+        let dest = gather.bind(indices, Access::ReadWrite)?;
+        gather.emit(format_args!("{dest}[dst] = row;"));
+        compiler.dispatches.push(gather.finish()?);
+        output.rows.indices = Some(indices);
+        output.rows.source_count = Some(rows);
+    }
     // Bitmap, offsets, match IDs, parameters and an optional live count.
     let fixed = 4 + usize::from(matches!(rows, RowCount::Computed(_)));
     let batch = compiler.limits.max_storage_bindings.saturating_sub(fixed) / 2;
@@ -584,13 +669,64 @@ mod tests {
     }
 
     #[test]
-    fn jointly_unique_columns_still_require_a_unique_lookup_key() -> Result<()> {
+    fn composite_lookup_checks_binding_and_storage_limits() -> Result<()> {
         let catalog = catalog(&GpuContext::noop())?;
         let sql = "select l.id from dim l join dim r on l.a=r.a and l.b=r.b";
         let stmt = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         let logical = optimizer(Binder::new(&catalog).try_bind(&stmt)?);
-        let err = PhysicalPlanner::new(&catalog).plan(&logical).unwrap_err();
-        assert!(format!("{err:#}").contains("unique build key"));
+        let limits = crate::gpu::GpuLimits {
+            max_storage_bindings: 9,
+            ..Default::default()
+        };
+        let planner = |limits| {
+            PhysicalPlanner::new(&catalog)
+                .with_limits(limits)
+                .plan(&logical)
+        };
+        compiler::compile(&planner(limits)?, limits)?;
+        for (bindings, bytes, message) in [(8, 1024, "bindings"), (9, 24, "pair table")] {
+            let limits = crate::gpu::GpuLimits {
+                max_storage_bindings: bindings,
+                max_storage_buffer_bytes: bytes,
+                ..limits
+            };
+            assert!(planner(limits).unwrap_err().to_string().contains(message));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn pair_lookups_match_both_components_and_reject_duplicate_build_pairs() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let catalog = catalog(&gpu)?;
+        let mut query = crate::execution::prepare(
+            &gpu,
+            &catalog,
+            "select f.seq, d.id from facts f join dim d on f.a=d.a and f.b=d.b order by f.seq",
+        )?;
+        for _ in 0..2 {
+            let rows = query.execute()?.rows;
+            assert_eq!(
+                rows,
+                [[3, 20], [4, 20], [5, 10], [6, 30], [7, 10]]
+                    .map(|row| row.map(|units| ScalarValue::I32 { units, scale: 0 }))
+            );
+        }
+        let mut duplicate = crate::execution::prepare(
+            &gpu,
+            &catalog,
+            "select count(*) from facts l join facts r on l.a=r.a and l.b=r.b",
+        )?;
+        for _ in 0..2 {
+            assert!(
+                duplicate
+                    .execute()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unique build pairs")
+            );
+        }
         Ok(())
     }
 

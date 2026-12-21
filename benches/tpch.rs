@@ -24,6 +24,7 @@ const QUERIES: &[(u32, &str, &str)] = &[
     (6, include_str!("queries/tpch/q6.sql"), "lineitem"),
     (7, include_str!("queries/tpch/q7.sql"), "lineitem"),
     (8, include_str!("queries/tpch/q8.sql"), "lineitem"),
+    (9, include_str!("queries/tpch/q9.sql"), "lineitem"),
     (10, include_str!("queries/tpch/q10.sql"), "lineitem"),
     (11, include_str!("queries/tpch/q11.sql"), "partsupp"),
     (12, include_str!("queries/tpch/q12.sql"), "lineitem"),
@@ -32,6 +33,7 @@ const QUERIES: &[(u32, &str, &str)] = &[
     (17, include_str!("queries/tpch/q17.sql"), "lineitem"),
     (18, include_str!("queries/tpch/q18.sql"), "lineitem"),
     (19, include_str!("queries/tpch/q19.sql"), "lineitem"),
+    (20, include_str!("queries/tpch/q20.sql"), "lineitem"),
 ];
 
 fn main() -> Result<()> {

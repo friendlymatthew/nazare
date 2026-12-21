@@ -92,14 +92,16 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             let Expr::Literal(ScalarValue::Utf8(pattern)) = bind_expr(pattern, input)? else {
                 bail!("LIKE requires a literal pattern");
             };
-            let prefix = pattern
-                .strip_suffix('%')
-                .filter(|s| !s.contains(['%', '_']))
-                .context("LIKE requires a literal prefix followed by %")?;
+            let literal = pattern.strip_suffix('%').context("expected a trailing %")?;
+            let (op, literal) = match literal.strip_prefix('%') {
+                Some(s) => (BinaryOp::Contains, s),
+                None => (BinaryOp::StartsWith, literal),
+            };
+            ensure!(!literal.contains(['%', '_']), "unsupported LIKE wildcard");
             let test = Expr::binary(
                 Expr::from(column),
-                BinaryOp::StartsWith,
-                Expr::Literal(ScalarValue::Utf8(prefix.into())),
+                op,
+                Expr::Literal(ScalarValue::Utf8(literal.into())),
                 DataType::Boolean,
             );
             Ok(if *negated {

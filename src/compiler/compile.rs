@@ -53,6 +53,8 @@ pub enum Initialization {
     /// the producer writes every value before it can be read
     Uninitialized,
     Zeroed,
+    /// Zero before use and check word zero for duplicate composite keys.
+    CheckedLookup,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -504,7 +506,7 @@ impl<'a> Compiler<'a> {
         self.allocate(bytes, Initialization::Zeroed)
     }
 
-    fn allocate(&mut self, byte_len: u64, initialization: Initialization) -> BufferId {
+    pub(super) fn allocate(&mut self, byte_len: u64, initialization: Initialization) -> BufferId {
         let id = BufferId(self.resources.len());
 
         self.resources.push(Resource::Scratch {
