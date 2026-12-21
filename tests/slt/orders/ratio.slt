@@ -1,0 +1,41 @@
+# Dictionary prefixes are case-sensitive, include exact matches and span words.
+query III
+SELECT sum(CASE WHEN kind LIKE 'PROMO%' THEN 1 ELSE 0 END),
+       sum(CASE WHEN kind NOT LIKE 'PROMO%' THEN 1 ELSE 0 END),
+       sum(CASE WHEN kind LIKE 'absent%' THEN 1 ELSE 0 END)
+FROM parts;
+----
+3 32 0
+
+# Percentage with a conditional decimal numerator and shared denominator.
+query RN
+SELECT 100.00 * sum(CASE WHEN id = 2 THEN discount ELSE 0 END) / sum(discount),
+       sum(discount)
+FROM orders WHERE id IN (2, 5);
+----
+40 0.10
+
+# Regroup a derived expression and order by the group key.
+query IR
+SELECT y, sum(CASE WHEN n = 4 THEN v ELSE 0 END) / sum(v) AS share
+FROM (SELECT extract(year FROM ship_date) AS y, id AS n, quantity AS v FROM orders) t
+WHERE n IN (4, 7, 9) GROUP BY y ORDER BY y;
+----
+1994 0.5
+1995 0
+
+# Unequal scales and identical aggregate states.
+query RR
+SELECT sum(discount) / sum(id), sum(id) / sum(id) FROM orders WHERE id = 2;
+----
+0.02 1
+
+query R
+SELECT sum(id) / sum(quantity) FROM orders WHERE id > 100;
+----
+NULL
+
+query RR
+SELECT sum(id) / sum(quantity), sum(quantity) / sum(quantity) FROM orders WHERE id = 5;
+----
+inf NaN

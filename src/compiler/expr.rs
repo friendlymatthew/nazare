@@ -135,6 +135,23 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
             left, op, right, ..
         } => {
             let token = match op {
+                BinaryOp::StartsWith => {
+                    let (Expr::Column { id, .. }, Expr::Literal(ScalarValue::Utf8(prefix))) =
+                        (left.as_ref(), right.as_ref())
+                    else {
+                        bail!("expected dictionary column and prefix");
+                    };
+                    let dictionary = context
+                        .column(*id)?
+                        .dictionary
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("LIKE requires dictionary encoding"))?;
+                    let code = context.load_word(kernel, *id, kernel.source_row)?;
+                    return Ok(kernel.membership(
+                        &code,
+                        dictionary.values().iter().map(|s| s.starts_with(prefix)),
+                    ));
+                }
                 BinaryOp::Add => "+",
                 BinaryOp::Subtract => "-",
                 BinaryOp::Multiply => "*",

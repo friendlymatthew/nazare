@@ -36,12 +36,6 @@ impl RequiredColumns {
         self.words[word] |= 1u64 << (id % u64::BITS);
     }
 
-    fn aggregate(&mut self, function: &AggregateFunction) {
-        if let Some(expr) = function.argument() {
-            expr.visit_columns(&mut |id| self.insert(id));
-        }
-    }
-
     fn contains(&self, ColumnId(id): ColumnId) -> bool {
         self.words
             .get((id / u64::BITS) as usize)
@@ -212,8 +206,8 @@ fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: boo
                 required.insert(key);
             }
             for output in &outputs {
-                if let AggregateValue::Function(function) = &output.value {
-                    required.aggregate(function);
+                for arg in output.value.arguments() {
+                    arg.visit_columns(&mut |id| required.insert(id));
                 }
             }
             let input = prune_columns(*input, required, false);
@@ -300,10 +294,7 @@ fn inline_projection(
     // Do not expand a shared computation into an exponentially
     // growing expression tree across nested projections.
     let mut used = HashSet::new();
-    let arguments = outputs.iter().filter_map(|o| match &o.value {
-        AggregateValue::Function(f) => f.argument(),
-        _ => None,
-    });
+    let arguments = outputs.iter().flat_map(|o| o.value.arguments());
     for expr in arguments.chain(predicates.iter()) {
         used.clear();
         let mut shared = false;
@@ -325,6 +316,11 @@ fn inline_projection(
     for output in outputs.iter_mut() {
         match &mut output.value {
             AggregateValue::Key(key) => *key = source(*key).unwrap(),
+            AggregateValue::SumRatio { args, .. } => {
+                for arg in args {
+                    inline(arg, &bindings);
+                }
+            }
             AggregateValue::Function(Count) => (),
             AggregateValue::Function(
                 CountValid(arg) | Sum(arg) | Avg(arg) | Min(arg) | Max(arg),

@@ -13,6 +13,7 @@ pub enum BinaryOp {
     // comparison
     Equal,
     NotEqual,
+    StartsWith,
     LessThan,
     LessThanOrEqual,
     GreaterThan,

@@ -173,7 +173,24 @@ impl KernelBuilder {
         ))
     }
 
-    /// slot zero is reserved for the row count
+    /// Dictionary codes are dense but labels need not be sorted.
+    pub fn membership(&mut self, code: &str, matches: impl Iterator<Item = bool>) -> String {
+        let base = self.parameters.len();
+        for (index, matches) in matches.enumerate() {
+            if index % 32 == 0 {
+                self.parameters.push(0);
+            }
+            if matches {
+                self.parameters[base + index / 32] |= 1 << (index % 32);
+            }
+        }
+        if self.parameters.len() == base {
+            return "false".into();
+        }
+        format!("((params[{base}u + ({code} >> 5u)] & (1u << ({code} & 31u))) != 0u)")
+    }
+
+    /// Slot zero is reserved for the row count.
     pub fn parameter(&mut self, value: u32) -> String {
         let index = self.parameters.len();
         self.parameters.push(value);

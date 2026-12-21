@@ -406,6 +406,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<OutputColumn> {
         let value = match column.value {
             ColumnValue::Stored(ref value) => value.clone(),
+            ColumnValue::SumRatio { .. } => anyhow::bail!("ordering by a SUM ratio is unsupported"),
             ColumnValue::Average { sum, count } => {
                 let values = if let Some(id) = self.averages.get(&(sum, count)) {
                     *id

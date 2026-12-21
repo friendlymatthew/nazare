@@ -269,6 +269,11 @@ pub struct PhysicalAggregateOutput<'a> {
 pub enum FinalizeExpr {
     Key(ColumnId),
     State(AccumulatorId),
+    SumRatio {
+        numerator: AccumulatorId,
+        denominator: AccumulatorId,
+        factor: u64,
+    },
     Average {
         sum: AccumulatorId,
         count: AccumulatorId,

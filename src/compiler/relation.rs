@@ -28,6 +28,11 @@ pub struct RelationColumn {
 #[derive(Debug, Clone)]
 pub enum ColumnValue {
     Stored(MaterializedColumn),
+    SumRatio {
+        numerator: AggregateState,
+        denominator: AggregateState,
+        factor: u64,
+    },
     Average {
         sum: AggregateState,
         count: AggregateState,
@@ -38,7 +43,7 @@ impl ColumnValue {
     pub fn stored(&self) -> Option<&MaterializedColumn> {
         match self {
             Self::Stored(value) => Some(value),
-            Self::Average { .. } => None,
+            Self::Average { .. } | Self::SumRatio { .. } => None,
         }
     }
 }
@@ -72,6 +77,11 @@ impl Relation {
             .flat_map(|column| {
                 let (first, second) = match &column.value {
                     ColumnValue::Stored(value) => (value.layout, None),
+                    ColumnValue::SumRatio {
+                        numerator,
+                        denominator,
+                        ..
+                    } => (numerator.layout, Some(denominator.layout)),
                     ColumnValue::Average { sum, count } => (sum.layout, Some(count.layout)),
                 };
                 std::iter::once(first).chain(second)

@@ -81,6 +81,17 @@ pub struct AggregateOutput {
 pub enum AggregateValue {
     Key(ColumnId),
     Function(AggregateFunction),
+    SumRatio { args: [Expr; 2], factor: u64 },
+}
+
+impl AggregateValue {
+    pub fn arguments(&self) -> &[Expr] {
+        match self {
+            Self::Key(_) => &[],
+            Self::Function(f) => f.argument().map_or(&[], std::slice::from_ref),
+            Self::SumRatio { args, .. } => args,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

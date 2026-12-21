@@ -79,6 +79,18 @@ pub(super) fn render(plan: &CompiledPlan) -> (String, String) {
                 )
                 .unwrap();
             }
+            ColumnValue::SumRatio {
+                numerator,
+                denominator,
+                factor,
+            } => {
+                writeln!(
+                    summary,
+                    "{} {:?}: {factor} * {:?} / {:?}",
+                    field.name, field.data_type, numerator.layout, denominator.layout
+                )
+                .unwrap();
+            }
             ColumnValue::Average { sum, count } => {
                 writeln!(
                     summary,

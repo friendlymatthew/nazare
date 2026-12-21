@@ -68,6 +68,41 @@ pub(super) fn bind_expr(expr: &ast::Expr, input: &LogicalPlan) -> Result<Expr> {
             Ok(Expr::from(field))
         }
 
+        ast::Expr::Like {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char: None,
+        } => {
+            let column = column_expr(input, expr)?;
+            ensure!(
+                column.field_ref.data_type == DataType::Utf8,
+                "LIKE requires a text column"
+            );
+            let Expr::Literal(ScalarValue::Utf8(pattern)) = bind_expr(pattern, input)? else {
+                bail!("LIKE requires a literal pattern");
+            };
+            let prefix = pattern
+                .strip_suffix('%')
+                .filter(|s| !s.contains(['%', '_']))
+                .context("LIKE requires a literal prefix followed by %")?;
+            let test = Expr::binary(
+                Expr::from(column),
+                BinaryOp::StartsWith,
+                Expr::Literal(ScalarValue::Utf8(prefix.into())),
+                DataType::Boolean,
+            );
+            Ok(if *negated {
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(test),
+                    result_type: DataType::Boolean,
+                }
+            } else {
+                test
+            })
+        }
         ast::Expr::Extract {
             field: ast::DateTimeField::Year,
             expr,
@@ -374,6 +409,21 @@ mod tests {
             assert!(bind_order_expr(&catalog, expr).is_err(), "{expr}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn like_rejects_non_prefix_patterns_and_non_text_inputs() -> Result<()> {
+        let catalog = date_catalog()?;
+        for expr in [
+            "label LIKE '%suffix'",
+            "label LIKE 'a%b%'",
+            "label LIKE 'a_%'",
+            "label LIKE label",
+            "ship_date LIKE '1994%'",
+        ] {
+            assert!(bind_order_expr(&catalog, expr).is_err(), "{expr}");
+        }
         Ok(())
     }
 

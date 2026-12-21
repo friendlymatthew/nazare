@@ -91,6 +91,18 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
 
                 FinalizeExpr::Key(*id)
             }
+            AggregateValue::SumRatio { args, factor } => {
+                let mut register = |arg: &'a Expr| -> Result<_> {
+                    let ty = arg.data_type().sum_type().unwrap_or(arg.data_type());
+                    let sum = self.sum(arg, ty)?;
+                    Ok(self.accumulators.register(sum))
+                };
+                FinalizeExpr::SumRatio {
+                    numerator: register(&args[0])?,
+                    denominator: register(&args[1])?,
+                    factor: *factor,
+                }
+            }
             AggregateValue::Function(function) => {
                 self.plan_function(function, output.field.field_ref.data_type)?
             }

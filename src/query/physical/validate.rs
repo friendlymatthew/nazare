@@ -407,6 +407,18 @@ impl AggregatePlan<'_> {
                 FinalizeExpr::State(id) => {
                     ensure!(id.0 < states.len(), "unknown accumulator")
                 }
+                FinalizeExpr::SumRatio {
+                    numerator,
+                    denominator,
+                    ..
+                } => {
+                    ensure!(
+                        [numerator, denominator]
+                            .iter()
+                            .all(|id| states.get(id.0).is_some_and(|s| s.is_sum())),
+                        "ratio requires two sums"
+                    );
+                }
                 FinalizeExpr::Average { sum, count } => {
                     ensure!(
                         states.get(sum.0).is_some_and(|s| s.is_sum())

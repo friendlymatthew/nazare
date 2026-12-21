@@ -154,6 +154,15 @@ fn finalize(
                     layout: states[id.0].layout,
                     dictionary: None,
                 }),
+                FinalizeExpr::SumRatio {
+                    numerator,
+                    denominator,
+                    factor,
+                } => ColumnValue::SumRatio {
+                    numerator: states[numerator.0],
+                    denominator: states[denominator.0],
+                    factor,
+                },
                 FinalizeExpr::Average { sum, count } => ColumnValue::Average {
                     sum: states[sum.0],
                     count: states[count.0],

@@ -18,6 +18,7 @@ impl Reduction {
             Accumulator::CountValid(id) => {
                 let layout = match &compiler.context.input.column(id)?.value {
                     ColumnValue::Stored(value) => value.layout,
+                    ColumnValue::SumRatio { numerator, .. } => numerator.layout,
                     ColumnValue::Average { count, .. } => count.layout,
                 };
                 let valid = match layout {

@@ -98,6 +98,21 @@ fn slt() -> Result<()> {
     let mut catalog = Catalog::default();
     catalog.register("orders", orders(&gpu)?)?;
 
+    // Non-contiguous prefix matches on both sides of a bitmap word boundary.
+    let labels: Vec<_> = (0..35)
+        .map(|i| match i {
+            0 => "PROMO".to_owned(),
+            31 | 32 => format!("PROMO {i}"),
+            33 => "promo".to_owned(),
+            _ => format!("OTHER {i}"),
+        })
+        .collect();
+    let labels: Vec<_> = labels.iter().map(String::as_str).collect();
+    catalog.register(
+        "parts",
+        Table::new([Column::upload_dictionary(&gpu, "kind", &labels)?])?,
+    )?;
+
     let mut runner = Runner::new(|| async {
         Ok(Connection {
             gpu: &gpu,

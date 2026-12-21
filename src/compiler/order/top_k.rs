@@ -110,6 +110,14 @@ fn gather(
     for column in &mut columns {
         match &mut column.value {
             ColumnValue::Stored(v) => remap(&mut v.layout)?,
+            ColumnValue::SumRatio {
+                numerator,
+                denominator,
+                ..
+            } => {
+                remap(&mut numerator.layout)?;
+                remap(&mut denominator.layout)?;
+            }
             ColumnValue::Average { sum, count } => {
                 remap(&mut sum.layout)?;
                 remap(&mut count.layout)?;

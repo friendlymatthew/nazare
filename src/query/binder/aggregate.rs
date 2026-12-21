@@ -1,3 +1,4 @@
+use crate::query::expr::Expr;
 use std::sync::Arc;
 
 use super::expr::{bind_expr, column_expr};
@@ -10,7 +11,9 @@ use anyhow::{Context, Result, bail, ensure};
 use sqlparser::ast;
 
 pub(super) fn has_aggregate(items: &[ast::SelectItem]) -> bool {
-    items.iter().any(|item| aggregate_call(item).is_some())
+    items
+        .iter()
+        .any(|item| aggregate_call(item).is_some() || sum_ratio(item).is_some())
 }
 
 pub(super) fn bind_keys(group: &[ast::Expr], input: &LogicalPlan) -> Result<Vec<ColumnId>> {
@@ -30,6 +33,17 @@ pub(super) fn bind_output(
     input: &LogicalPlan,
     keys: &[ColumnId],
 ) -> Result<(AggregateValue, FieldRef)> {
+    if let Some((expr, alias)) = sum_ratio(item) {
+        let value = bind_ratio(expr, input)?;
+        let name = alias.map_or_else(|| expr.to_string(), |a| a.value.clone());
+        return Ok((
+            value,
+            Arc::new(Field {
+                name,
+                data_type: DataType::Float64,
+            }),
+        ));
+    }
     if let Some((call, alias)) = aggregate_call(item) {
         let (function, data_type) = bind_aggregate(call, input)?;
         let name = alias.map_or_else(|| call.to_string(), |a| a.value.clone());
@@ -67,6 +81,66 @@ pub(super) fn bind_output(
     };
 
     Ok((AggregateValue::Key(key.id), field))
+}
+
+fn unnest(mut expr: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn sum_ratio(item: &ast::SelectItem) -> Option<(&ast::Expr, Option<&ast::Ident>)> {
+    let (expr, alias) = match item {
+        ast::SelectItem::UnnamedExpr(expr) => (expr, None),
+        ast::SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+        _ => return None,
+    };
+    let expr = unnest(expr);
+    match expr {
+        ast::Expr::BinaryOp {
+            op: ast::BinaryOperator::Divide,
+            right,
+            ..
+        } if matches!(unnest(right), ast::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("sum")) => {
+            Some((expr, alias))
+        }
+        _ => None,
+    }
+}
+
+fn bind_ratio(expr: &ast::Expr, input: &LogicalPlan) -> Result<AggregateValue> {
+    let ast::Expr::BinaryOp { left, right, .. } = expr else {
+        unreachable!()
+    };
+    let (factor, numerator) = match unnest(left) {
+        ast::Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Multiply,
+            right,
+        } => {
+            let Expr::Literal(crate::ScalarValue::U64 { units, scale: 0 }) =
+                bind_expr(left, input)?
+            else {
+                bail!("expected a whole number multiplier");
+            };
+            (units, right.as_ref())
+        }
+        other => (1, other),
+    };
+    let sum = |expr: &ast::Expr| -> Result<Expr> {
+        let ast::Expr::Function(call) = unnest(expr) else {
+            bail!("expected a SUM ratio")
+        };
+        let (AggregateFunction::Sum(arg), _) = bind_aggregate(call, input)? else {
+            bail!("expected a SUM ratio");
+        };
+        Ok(arg)
+    };
+    Ok(AggregateValue::SumRatio {
+        args: [sum(numerator)?, sum(right)?],
+        factor,
+    })
 }
 
 fn aggregate_call(item: &ast::SelectItem) -> Option<(&ast::Function, Option<&ast::Ident>)> {

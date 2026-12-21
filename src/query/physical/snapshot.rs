@@ -302,6 +302,11 @@ fn aggregate(f: &mut Formatter<'_>, plan: &AggregatePlan<'_>) -> fmt::Result {
 
         match output.value {
             FinalizeExpr::Key(id) => writeln!(f, "#{}", id.0)?,
+            FinalizeExpr::SumRatio {
+                numerator,
+                denominator,
+                factor,
+            } => writeln!(f, "{factor} * @{} / @{}", numerator.0, denominator.0)?,
             FinalizeExpr::Average { sum, count } => writeln!(f, "AVG(@{}, @{})", sum.0, count.0)?,
             FinalizeExpr::State(id) => writeln!(f, "@{}", id.0)?,
         }
@@ -411,6 +416,7 @@ fn expression(expr: &Expr) -> String {
                 BinaryOp::Multiply => "*",
                 BinaryOp::Divide => "/",
                 BinaryOp::Modulo => "%",
+                BinaryOp::StartsWith => "STARTS_WITH",
                 BinaryOp::Equal => "=",
                 BinaryOp::NotEqual => "!=",
                 BinaryOp::LessThan => "<",

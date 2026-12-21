@@ -97,6 +97,11 @@ pub(super) fn decode_rows<'a>(
                     ColumnValue::Stored(value) => {
                         decode_value(value.layout, ty, value.dictionary.as_deref(), row, &words)
                     }
+                    ColumnValue::SumRatio {
+                        numerator,
+                        denominator,
+                        factor,
+                    } => sum_ratio(state(*numerator)?, state(*denominator)?, *factor),
                     ColumnValue::Average { sum, count } => average(state(*sum)?, state(*count)?),
                 }
             })
@@ -104,6 +109,25 @@ pub(super) fn decode_rows<'a>(
         rows.push(values);
     }
     Ok(QueryResult { fields, rows })
+}
+
+// As with AVG, keep the GPU reductions exact until the final row is decoded.
+// A zero denominator follows floating-point division (infinity or NaN).
+fn sum_ratio(numerator: ScalarValue, denominator: ScalarValue, factor: u64) -> Result<ScalarValue> {
+    if numerator.is_null() || denominator.is_null() {
+        return Ok(ScalarValue::Null(DataType::Float64));
+    }
+    let decimal = |value| -> Result<f64> {
+        let (units, scale) = match value {
+            ScalarValue::I64 { units, scale } => (units as f64, scale),
+            ScalarValue::U64 { units, scale } => (units as f64, scale),
+            _ => bail!("expected an integer sum"),
+        };
+        Ok(units / 10f64.powi(i32::from(scale)))
+    };
+    Ok(ScalarValue::F64(
+        factor as f64 * decimal(numerator)? / decimal(denominator)?,
+    ))
 }
 
 fn average(sum: ScalarValue, count: ScalarValue) -> Result<ScalarValue> {

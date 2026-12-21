@@ -148,7 +148,7 @@ fn aggregate_schema<'a>(
                 info.total = state.is_count() || state.is_sum();
                 StorageKind::Shared
             }
-            FinalizeExpr::Average { .. } => {
+            FinalizeExpr::Average { .. } | FinalizeExpr::SumRatio { .. } => {
                 info.nullable = nullable;
                 StorageKind::Deferred
             }
