@@ -15,7 +15,10 @@ use crate::{
     gpu::GpuLimits,
     query::{
         expr::Expr,
-        logical::{AggregateOutput, Assignment, ColumnId, LogicalField, LogicalPlan, ScanColumn},
+        logical::{
+            AggregateOutput, AggregateValue, Assignment, ColumnId, JoinKey, LogicalField,
+            LogicalPlan, ScanColumn,
+        },
     },
     storage::ColumnDomain,
 };
@@ -188,6 +191,23 @@ impl<'a> Rows<'a> {
             input: self.input,
             definitions: self.definitions,
             output,
+        }
+    }
+}
+
+impl<'a> Pipeline<'a> {
+    // Alias columns with fresh query IDs while retaining the producer's
+    // storage identities. This projection has no writes or dispatches.
+    pub(super) fn alias(input: Input<'a>, outputs: Vec<ProjectionOutput<'a>>) -> Self {
+        Self {
+            input,
+            definitions: BTreeMap::new(),
+            output: Output::Materialize(ProjectionPlan {
+                outputs,
+                expressions: vec![],
+                writes: vec![],
+                schedule: Default::default(),
+            }),
         }
     }
 }
@@ -423,8 +443,6 @@ impl<'a> PhysicalPlanner<'a> {
         Ok((plan, schemas.pop().context("missing root schema")?))
     }
 
-    // Alias columns with fresh query IDs while retaining the producer's
-    // storage identities. This projection has no writes or dispatches.
     fn cte_reference(
         slot: usize,
         columns: &'a [ScanColumn],
@@ -448,19 +466,70 @@ impl<'a> PhysicalPlanner<'a> {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(Pipeline {
-            input: Input::Cte {
+        Ok(Pipeline::alias(
+            Input::Cte {
                 slot,
                 schema: Box::new(schema.clone()),
             },
-            definitions: BTreeMap::new(),
-            output: Output::Materialize(ProjectionPlan {
-                outputs,
-                expressions: vec![],
-                writes: vec![],
-                schedule: Default::default(),
-            }),
-        })
+            outputs,
+        ))
+    }
+
+    fn append_pipeline(
+        pipeline: Pipeline<'a>,
+        pipelines: &mut Vec<Pipeline<'a>>,
+        schemas: &mut Vec<RelationSchema<'a>>,
+    ) -> Result<Rows<'a>> {
+        let id = PipelineId(pipelines.len());
+        schemas.push(pipeline.schema(schemas)?);
+        pipelines.push(pipeline);
+        Ok(Rows::intermediate(id, &schemas[id.0]))
+    }
+
+    fn reuse_probe_groups(
+        &self,
+        left: &Rows<'a>,
+        right: &'a LogicalPlan,
+        keys: &[JoinKey],
+        pipelines: &mut Vec<Pipeline<'a>>,
+        schemas: &mut Vec<RelationSchema<'a>>,
+    ) -> Option<Pipeline<'a>> {
+        let Input::Intermediate { pipeline } = left.input else {
+            return None;
+        };
+        let LogicalPlan::Aggregate {
+            input,
+            keys: groups,
+            outputs,
+        } = right
+        else {
+            return None;
+        };
+        let ([key], [group]) = (keys, groups.as_slice()) else {
+            return None;
+        };
+        if !outputs.iter().any(|o| {
+            o.field.id == key.right && matches!(o.value, AggregateValue::Key(k) if k == *group)
+        }) {
+            return None;
+        }
+        let alias = super::join::group_input(
+            self.catalog,
+            pipelines,
+            pipeline,
+            &schemas[pipeline.0],
+            key.left,
+            *group,
+            input,
+        )?;
+        // A live row count costs an extra binding. Keep the original scan
+        // available until the aggregate fits on this device.
+        let schema = alias.schema(schemas).ok()?;
+        let rows = Rows::intermediate(PipelineId(pipelines.len()), &schema);
+        let aggregate = self.plan_aggregate(rows, groups, outputs).ok()?;
+        pipelines.push(alias);
+        schemas.push(schema);
+        Some(aggregate)
     }
 
     fn plan_join_tree(
@@ -512,10 +581,7 @@ impl<'a> PhysicalPlanner<'a> {
                 _ => return self.plan_rows(node),
             };
 
-            let id = PipelineId(pipelines.len());
-            schemas.push(pipeline.schema(schemas)?);
-            pipelines.push(pipeline);
-            let mut rows = Rows::intermediate(id, &schemas[id.0]);
+            let mut rows = Self::append_pipeline(pipeline, pipelines, schemas)?;
             for predicate in predicates {
                 rows.resolve(predicate)?;
                 rows.predicates.push(predicate);
@@ -524,7 +590,10 @@ impl<'a> PhysicalPlanner<'a> {
         };
         let grouped_right = matches!(right.as_ref(), LogicalPlan::Aggregate { .. });
         let left = self.plan_join_tree(left, pipelines, schemas, relations)?;
-        let right = self.plan_join_tree(right, pipelines, schemas, relations)?;
+        let right = match self.reuse_probe_groups(&left, right, keys, pipelines, schemas) {
+            Some(aggregate) => Self::append_pipeline(aggregate, pipelines, schemas)?,
+            None => self.plan_join_tree(right, pipelines, schemas, relations)?,
+        };
         if *distinct_right {
             ensure!(
                 keys.len() == 1 && predicates.is_empty(),
@@ -618,10 +687,7 @@ impl<'a> PhysicalPlanner<'a> {
                 lookup,
             }),
         };
-        let id = PipelineId(pipelines.len());
-        schemas.push(pipeline.schema(schemas)?);
-        pipelines.push(pipeline);
-        Ok(Rows::intermediate(id, &schemas[id.0]))
+        Self::append_pipeline(pipeline, pipelines, schemas)
     }
 
     // A selective membership test can leave very few live groups. Compact row
@@ -895,6 +961,45 @@ mod tests {
     fn optimize(catalog: &Catalog, sql: &str) -> Result<LogicalPlan> {
         let statement = Parser::parse_sql(&GenericDialect, sql)?.remove(0);
         Ok(optimizer(Binder::new(catalog).try_bind(&statement)?))
+    }
+
+    #[test]
+    fn reuse_only_complete_probe_groups() -> Result<()> {
+        let mut catalog = Catalog::default();
+        let gpu = GpuContext::noop();
+        let column = |name: &str, values: &[i32]| {
+            Column::upload_fixed(
+                &gpu,
+                Field {
+                    name: name.into(),
+                    data_type: DataType::integer(IntegerType::I32, 0),
+                },
+                values,
+            )
+        };
+        catalog.register(
+            "sales",
+            Table::new([column("sku", &[1, 1, 2])?, column("qty", &[2, 6, 3])?])?,
+        )?;
+        catalog.register("items", Table::new([column("id", &[1, 2])?])?)?;
+        for (filter, scans) in [("", 2), ("AND s.qty > 1", 3)] {
+            let sql = format!(
+                "SELECT sum(s.qty) FROM sales s JOIN items i ON i.id=s.sku
+                WHERE i.id=1 {filter} AND s.qty < (
+                    SELECT 0.5 * avg(t.qty) FROM sales t WHERE t.sku=i.id)"
+            );
+            let logical = optimize(&catalog, &sql)?;
+            let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+            assert_eq!(
+                plan.pipelines
+                    .iter()
+                    .filter(|p| matches!(p.input, Input::Scan { .. }))
+                    .count(),
+                scans,
+                "{sql}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

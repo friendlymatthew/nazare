@@ -241,3 +241,84 @@ pub(super) fn schedule_residuals<'a>(
     passes.push(batch);
     Ok(JoinResiduals::Filter(passes))
 }
+
+/// A filtered unique build retains either every probe row of a key or none.
+/// When the aggregate joins back on that key, the omitted groups cannot
+/// contribute. Alias the retained columns instead of scanning the probe again.
+pub(super) fn group_input<'a>(
+    catalog: &crate::catalog::Catalog,
+    pipelines: &[super::Pipeline<'a>],
+    id: super::PipelineId,
+    schema: &RelationSchema<'a>,
+    outer_key: ColumnId,
+    group: ColumnId,
+    input: &'a crate::query::logical::LogicalPlan,
+) -> Option<super::Pipeline<'a>> {
+    use super::{Input, Output, Pipeline, ProjectionOutput, ProjectionRows, ProjectionSource};
+    use crate::query::logical::LogicalPlan;
+    let LogicalPlan::Scan { table, columns, .. } = input else {
+        return None;
+    };
+    let Pipeline {
+        input: Input::Intermediate { pipeline },
+        output: Output::Join(join),
+        ..
+    } = &pipelines[id.0]
+    else {
+        return None;
+    };
+    if join.semi
+        || join.pair.is_some()
+        || join.select_probe
+        || join.build_predicates.is_empty()
+        || !join.probe_predicates.is_empty()
+        || !matches!(&join.residuals, JoinResiduals::Probe(p) if p.is_empty())
+        || ![join.probe_key, join.build_key].contains(&outer_key)
+    {
+        return None;
+    }
+    let Pipeline {
+        input: Input::Scan { columns: probe, .. },
+        output: Output::Materialize(scan),
+        ..
+    } = &pipelines[pipeline.0]
+    else {
+        return None;
+    };
+    if !matches!(scan.schedule.rows, ProjectionRows::Input) || !scan.writes.is_empty() {
+        return None;
+    }
+    let table = catalog.table_by_id(*table)?;
+    let outputs = columns
+        .iter()
+        .map(|column| {
+            let source = table.columns().get(column.source_index)?;
+            let probe_id = probe
+                .iter()
+                .find(|c| std::ptr::eq(c.column, source))?
+                .output
+                .id;
+            let source_id = if column.output.id == group {
+                if probe_id != join.probe_key {
+                    return None;
+                }
+                outer_key
+            } else {
+                probe_id
+            };
+            let field = schema.column(source_id)?;
+            if field.info.ty != column.output.field_ref.data_type {
+                return None;
+            }
+            Some(ProjectionOutput {
+                field: &column.output,
+                source: ProjectionSource::Existing(source_id),
+                domain: field.info.domain,
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(Pipeline::alias(
+        Input::Intermediate { pipeline: id },
+        outputs,
+    ))
+}

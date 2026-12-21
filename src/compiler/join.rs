@@ -302,7 +302,14 @@ pub(super) fn compile(
             Ok(c) => (c, Side::Probe),
             Err(_) => (build.column(id)?, Side::Build),
         };
-        let value = column
+        // Matching keys are equal. Read the probe's key in its own storage
+        // format so a key-only build needs no row IDs during gather.
+        let (source, side) = if id == plan.build_key && plan.strategy == JoinStrategy::Direct {
+            (probe.column(plan.probe_key)?, Side::Probe)
+        } else {
+            (column, side)
+        };
+        let value = source
             .value
             .stored()
             .context("expected stored join column")?;
@@ -387,7 +394,10 @@ pub(super) fn compile(
     // Mark matches in probe order and save the build row for the gather.
     let bitmap = compiler.scratch(capacity.div_ceil(32) as u64 * 4);
     let offsets = compiler.scratch(grid.blocks() as u64 * 4);
-    let matches = compiler.scratch(capacity as u64 * 4);
+    let matches = payloads
+        .iter()
+        .any(|p| matches!(p.side, Side::Build))
+        .then(|| compiler.scratch(capacity as u64 * 4));
     let count = compiler.scratch(4);
     let mut mark = KernelBuilder::new(grid)?;
     let rows = probe.rows.count;
@@ -402,14 +412,14 @@ pub(super) fn compile(
     };
     mark.emit(format_args!("var hit = 0u; if {keep} {{"));
     Probe { join: plan, table }.lookup(&pair, &mut mark)?;
-    let ids = mark.bind(matches, Access::ReadWrite)?;
     match &plan.residuals {
         JoinResiduals::Probe(predicates) => {
             check_residuals(&pair, predicates, &mut mark)?;
-            mark.emit(format_args!(
-                "            if hit != 0u {{ {ids}[row] = hit - 1u; }}
-        }}"
-            ));
+            if let Some(matches) = matches {
+                let ids = mark.bind(matches, Access::ReadWrite)?;
+                mark.emit(format_args!("if hit != 0u {{ {ids}[row] = hit - 1u; }}"));
+            }
+            mark.emit("}");
             compiler
                 .dispatches
                 .push(compact::select(mark, "hit != 0u", bitmap, offsets)?);
@@ -417,6 +427,8 @@ pub(super) fn compile(
         JoinResiduals::Filter(passes) => {
             // Record every lane, including misses. Keep the one-based lookup
             // encoding until all predicates have had a chance to reject it.
+            let matches = matches.unwrap_or_else(|| compiler.scratch(capacity as u64 * 4));
+            let ids = mark.bind(matches, Access::ReadWrite)?;
             mark.emit(format_args!("}} {ids}[row] = hit;"));
             compiler.dispatches.push(mark.finish()?);
             for predicates in passes {
@@ -469,8 +481,10 @@ pub(super) fn compile(
         let mut gather = KernelBuilder::new(grid)?;
         gather.guard_rows(rows)?;
         compact::selected(&mut gather, grid.lanes, bitmap, offsets)?;
-        let ids = gather.bind(matches, Access::Read)?;
-        gather.emit(format_args!("let build_row = {ids}[row];"));
+        if let Some(matches) = matches {
+            let ids = gather.bind(matches, Access::Read)?;
+            gather.emit(format_args!("let build_row = {ids}[row];"));
+        }
         for payload in chunk {
             payload.write(&mut gather, "row", "build_row")?;
         }
@@ -567,6 +581,26 @@ mod tests {
         let plan = compiler::compile(&physical, limits)?;
         snapshot::render(&plan);
         Ok(plan)
+    }
+
+    #[test]
+    fn key_only_build_skips_match_ids() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let catalog = catalog(&gpu)?;
+        for (payload, buffers) in [("d.id", 1), ("d.a", 2)] {
+            let sql = format!("select {payload} from facts f join dim d on f.fk=d.id");
+            let plan = aggregate_plan(&catalog, &sql, gpu.limits(), false)?;
+            // Seven probe rows need one payload buffer and, only for a
+            // non-key build payload, a second buffer of build row IDs.
+            assert_eq!(
+                plan.resources
+                    .iter()
+                    .filter(|r| matches!(r, compiler::Resource::Scratch { byte_len: 28, .. }))
+                    .count(),
+                buffers
+            );
+        }
+        Ok(())
     }
 
     #[test]

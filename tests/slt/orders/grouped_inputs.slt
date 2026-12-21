@@ -50,3 +50,38 @@ SELECT id FROM data WHERE id IN (
 );
 ----
 3
+
+# A unique filtered dimension retains every sale for each selected SKU.
+query I
+SELECT sum(s.day) FROM sales s JOIN vendors v ON s.sku = v.code
+WHERE v.code <= 2 AND s.qty < (
+    SELECT 1.0 * avg(t.qty) FROM sales t WHERE t.sku = v.code
+);
+----
+6
+
+# Filtering individual sales must not change the average for their SKU.
+query I
+SELECT sum(s.day) FROM sales s JOIN vendors v ON s.sku = v.code
+WHERE v.code <= 2 AND s.day = 3 AND s.qty < (
+    SELECT 1.0 * avg(t.qty) FROM sales t WHERE t.sku = v.code
+);
+----
+3
+
+# The inner scan may filter different sales or group by a different key.
+query I
+SELECT sum(s.day) FROM sales s JOIN vendors v ON s.sku = v.code
+WHERE v.code <= 2 AND s.qty < (
+    SELECT 1.0 * avg(t.qty) FROM sales t WHERE t.sku = v.code AND t.day > 1
+);
+----
+1
+
+query I
+SELECT sum(s.day) FROM sales s JOIN vendors v ON s.sku = v.code
+WHERE v.code <= 2 AND s.qty < (
+    SELECT 1.0 * avg(t.qty) FROM sales t WHERE t.seller = v.code
+);
+----
+5
