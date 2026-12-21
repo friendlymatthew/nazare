@@ -103,8 +103,11 @@ def run_pair(executables, directory, q, builds, args):
         duckdb = results["duckdb"]
         if candidate["input_rows"] != duckdb["input_rows"]:
             raise ValueError(f"Q{q} input row count mismatch")
-        verify(q, candidate["rows"], duckdb["rows"])
-        verify(q, candidate["warm_rows"], duckdb["warm_rows"])
+        for key in ("rows", "warm_rows"):
+            try:
+                verify(q, candidate[key], duckdb[key])
+            except ValueError as error:
+                raise ValueError(f"{key}: {error}") from error
     return results
 
 
@@ -159,13 +162,19 @@ def options(argv):
         "--query", type=int, action="append", help="repeat for multiple queries"
     )
     parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="check first and repeated results against DuckDB without benchmarking",
+    )
+    parser.add_argument(
         "--with-duckdb", action="store_true", default=os.getenv("NAZARE_DUCKDB") == "1"
     )
     parser.add_argument(
         "--compare", metavar="REV", help="compare working tree against Git revision"
     )
     parser.add_argument(
-        "--rounds", type=int,
+        "--rounds",
+        type=int,
         help="fresh processes per query; use an even count to balance engine order",
     )
     parser.add_argument("--seed", type=int, default=4788)
@@ -181,6 +190,15 @@ def options(argv):
         args.query = [int(selected)] if selected else enabled
     if len(set(args.query)) != len(args.query) or not set(args.query) <= set(enabled):
         parser.error(f"select distinct queries from {enabled}")
+    if args.verify:
+        if any(
+            x is not None
+            for x in (args.compare, args.samples, args.warmup, args.rounds)
+        ) or set(args.criterion) - {"--bench"}:
+            parser.error("--verify cannot be combined with benchmark options")
+        args.with_duckdb = True
+        # Criterion test mode exercises the prepared query once without sampling.
+        args.criterion = ["--test"]
     if args.rounds is None:
         args.rounds = 12 if args.compare else 1
     if args.warmup is not None and not (args.compare or args.samples):
@@ -240,7 +258,12 @@ def run_schedule(args, executables, plan, out):
             failures.append(f"Round {r} Q{q} failed: {error}")
             print(failures[-1], file=sys.stderr, flush=True)
             (out / "failures.json").write_text(json.dumps(failures, indent=2))
-    if args.samples:
+    if args.verify:
+        passed = sum(bool(runs) for runs in results.values())
+        print(
+            f"{passed}/{len(results)} queries matched DuckDB on first and repeated execution"
+        )
+    elif args.samples:
         report = {
             q: summarize(runs, args.seed)
             for q, runs in results.items()

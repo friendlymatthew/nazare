@@ -42,6 +42,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+      - name: Test TPC-H runner and result comparisons
+        run: python3 -m unittest discover -s benches -p 'test_tpch_runner.py'
       - name: Install software Vulkan (Lavapipe)
         if: runner.os == 'Linux'
         run: |
@@ -50,3 +52,10 @@ jobs:
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
       # GPU tests are ignored by default for machines without an adapter.
       - run: cargo test --locked -- --include-ignored
+      - name: Verify enabled TPC-H queries against DuckDB at SF1
+        if: inputs.metal
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tpch"
+          export NAZARE_PYTHON="$RUNNER_TEMP/tpch/bin/python"
+          "$NAZARE_PYTHON" -m pip install duckdb==2.0.1
+          cargo bench --locked --bench tpch -- --verify --sf 1

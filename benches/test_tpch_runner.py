@@ -28,6 +28,66 @@ class RunnerTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.args(*invalid)
 
+    def test_verify_uses_all_enabled_queries_without_sampling(self):
+        args = self.args("--verify")
+        self.assertEqual(args.query, [1, 3, 5, 6])
+        self.assertTrue(args.with_duckdb)
+        self.assertEqual(
+            (args.rounds, args.samples, args.criterion), (1, 0, ["--test"])
+        )
+        self.assertEqual(self.args("--verify", "--query", "3").query, [3])
+        with redirect_stderr(StringIO()):
+            for option in (
+                "--samples",
+                "--warmup",
+                "--compare",
+                "--rounds",
+                "--sample-size",
+            ):
+                with self.assertRaises(SystemExit):
+                    self.args("--verify", option, "2")
+
+    def test_verify_reports_bad_repeated_result_and_continues(self):
+        def launch(exe, engine, directory, q, args):
+            value = "NULL" if q == 6 and engine == "nazare" else "1"
+            return {"rows": [["1"]], "warm_rows": [[value]], "input_rows": 42}
+
+        output = StringIO()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(runner, "capture", return_value="host"),
+            patch.object(runner, "launch", side_effect=launch) as run,
+            redirect_stdout(output),
+            redirect_stderr(StringIO()),
+        ):
+            out = Path(tmp) / "results"
+            args = self.args("--verify", "--out", str(out))
+            self.assertEqual(runner.main(args), 1)
+            self.assertEqual(run.call_count, 8)
+            self.assertIn("3/4 queries matched", output.getvalue())
+            self.assertIn(
+                "warm_rows: Q6 row 1 column 1", (out / "failures.json").read_text()
+            )
+            self.assertFalse((out / "summary.json").exists())
+
+    def test_comparison_preserves_q11_ties_and_rejects_unsorted_results(self):
+        rows = [["2", "5.0"], ["1", "5"], ["3", "4"]]
+        runner.verify(11, rows, [rows[1], rows[0], rows[2]])
+        self.assertEqual(rows[0][0], "2")
+        with self.assertRaisesRegex(ValueError, "out of order"):
+            runner.verify(11, rows[::-1], rows)
+
+    def test_result_shape_and_nulls(self):
+        runner.verify(6, [["NULL"]], [[None]])
+        for actual, expected, reason in (
+            ([], [["1"]], "rows"),
+            ([["1", "2"]], [["1"]], "columns"),
+            ([["1"]], [[None]], "column 1"),
+            ([["bad"]], [["1"]], "column 1"),
+        ):
+            with self.assertRaisesRegex(ValueError, reason):
+                runner.verify(6, actual, expected)
+
     def test_alternates_each_query_and_replays_seed(self):
         def plan():
             return list(runner.schedule([1, 3, 5, 6], 12, 4788, True))
@@ -47,7 +107,9 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(orders[:2], orders[2:])
                 self.assertEqual(sum(o[0] == "duckdb" for o in orders), 2)
                 if compare:
-                    self.assertLess(orders[0].index("baseline"), orders[0].index("candidate"))
+                    self.assertLess(
+                        orders[0].index("baseline"), orders[0].index("candidate")
+                    )
             self.assertEqual({o[0] == "duckdb" for _, _, o in runs[:3]}, {False, True})
 
     def test_duckdb_first_verifies_both_results_and_input_count(self):
@@ -59,16 +121,24 @@ class RunnerTests(unittest.TestCase):
                 result = dict(gpu)
                 if key:
                     result[key] = 41 if key == "input_rows" else [["3"]]
-                with patch.object(runner, "launch", side_effect=[cpu, result]) as launch:
-                    params = ({"candidate": "exe"}, Path(tmp) / str(key), 6,
-                              ["duckdb", "candidate"], args)
+                with patch.object(
+                    runner, "launch", side_effect=[cpu, result]
+                ) as launch:
+                    params = (
+                        {"candidate": "exe"},
+                        Path(tmp) / str(key),
+                        6,
+                        ["duckdb", "candidate"],
+                        args,
+                    )
                     if key:
                         with self.assertRaises(ValueError):
                             runner.run_pair(*params)
                     else:
                         runner.run_pair(*params)
-                    self.assertEqual([c.args[1] for c in launch.call_args_list],
-                                     ["duckdb", "nazare"])
+                    self.assertEqual(
+                        [c.args[1] for c in launch.call_args_list], ["duckdb", "nazare"]
+                    )
 
     def test_comparison_uses_pairs_and_requires_enough_rounds(self):
         pairs = [(100, 104), (1000, 1040)] * 5

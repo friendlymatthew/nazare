@@ -74,7 +74,9 @@ def preload_tpch(db):
         db.sql(f"SELECT bit_xor(hash(COLUMNS(*))) FROM {table}")
     after = temporary_bytes(db)
     if after:
-        raise RuntimeError(f"DuckDB still has {after} bytes spilled after TPC-H preload")
+        raise RuntimeError(
+            f"DuckDB still has {after} bytes spilled after TPC-H preload"
+        )
     return {
         "preload_ns": perf_counter_ns() - start,
         "temporary_bytes_before": before,
