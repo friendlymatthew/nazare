@@ -45,3 +45,22 @@ SELECT yr, sum(net) FROM (
 ----
 1969 -60060000000.00
 1970 -14760000000.00
+
+# Membership on the second correlated key selects whole groups. The two
+# sales for (1,1) together reach the strict threshold and must both count.
+query II
+SELECT item, vendor FROM offers o
+WHERE item IN (SELECT seller FROM sales WHERE seller = 1)
+AND stock > (SELECT 0.5 * sum(qty) FROM sales s
+ WHERE seller = o.vendor AND sku = o.item)
+ORDER BY item, vendor;
+----
+1 2
+
+query II
+SELECT item, vendor FROM offers o
+WHERE item IN (SELECT seller FROM sales WHERE seller = 0)
+AND stock > (SELECT 0.5 * sum(qty) FROM sales s
+ WHERE seller = o.vendor AND sku = o.item)
+ORDER BY item, vendor;
+----

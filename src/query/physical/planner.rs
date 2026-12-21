@@ -493,7 +493,18 @@ impl<'a> PhysicalPlanner<'a> {
                     outputs,
                 } => {
                     let rows = self.plan_join_tree(input, pipelines, schemas, relations)?;
-                    self.plan_aggregate(rows, keys, outputs)?
+                    if let Some(aggregate) = self.filtered_hash(
+                        input,
+                        &rows.predicates,
+                        keys,
+                        outputs,
+                        pipelines,
+                        schemas,
+                    ) {
+                        aggregate
+                    } else {
+                        self.plan_aggregate(rows, keys, outputs)?
+                    }
                 }
                 LogicalPlan::Cte { slot, columns, .. } => {
                     Self::cte_reference(*slot, columns, relations)?
@@ -611,6 +622,75 @@ impl<'a> PhysicalPlanner<'a> {
         schemas.push(pipeline.schema(schemas)?);
         pipelines.push(pipeline);
         Ok(Rows::intermediate(id, &schemas[id.0]))
+    }
+
+    // A selective membership test can leave very few live groups. Compact row
+    // IDs first so hashing clears and visits only a GPU-sized prefix. Keep the
+    // fused plan when indexing needs too many bindings or cannot shrink the table.
+    fn filtered_hash(
+        &self,
+        mut input: &'a LogicalPlan,
+        predicates: &[&'a Expr],
+        keys: &'a [ColumnId],
+        outputs: &'a [AggregateOutput],
+        pipelines: &mut Vec<Pipeline<'a>>,
+        schemas: &mut Vec<RelationSchema<'a>>,
+    ) -> Option<Pipeline<'a>> {
+        use super::{AggregateSchedule, GroupExecution};
+        use crate::query::expr::UnaryOp;
+
+        if self.grouping != GroupStrategy::Auto
+            || !predicates.iter().any(|p| {
+                matches!(
+                    p,
+                    Expr::Unary {
+                        op: UnaryOp::InSet(_),
+                        ..
+                    }
+                )
+            })
+        {
+            return None;
+        }
+        while let LogicalPlan::Filter { input: child, .. } = input {
+            input = child;
+        }
+        if !matches!(input, LogicalPlan::Scan { .. }) {
+            return None;
+        }
+
+        // The unfiltered projection aliases the original scan buffers.
+        let scan = self.plan_node(input).ok()?;
+        let schema = scan.schema(schemas).ok()?;
+        let rows = Rows::intermediate(PipelineId(pipelines.len()), &schema);
+        let grid = rows
+            .context(self.limits)
+            .ok()?
+            .filter_grid(predicates)
+            .ok()?;
+        let filter = rows.finish(Output::Filter {
+            grid,
+            predicates: predicates.to_vec(),
+        });
+        let filtered = schema.filtered(grid, predicates).ok()?;
+        let rows = Rows::intermediate(PipelineId(pipelines.len() + 1), &filtered);
+        let pipeline = self.plan_aggregate(rows, keys, outputs).ok()?;
+        let Output::Aggregate(aggregate) = &pipeline.output else {
+            return None;
+        };
+        let AggregateSchedule::Grouped {
+            execution: GroupExecution::Buckets(groups),
+            ..
+        } = &aggregate.schedule
+        else {
+            return None;
+        };
+        if !groups.dynamic_hash {
+            return None;
+        }
+        pipelines.extend([scan, filter]);
+        schemas.extend([schema, filtered]);
+        Some(pipeline)
     }
 
     fn plan_node(&self, node: &'a LogicalPlan) -> Result<Pipeline<'a>> {
@@ -990,6 +1070,73 @@ mod tests {
                 .contains("invalid Membership input slot 0"),
             "{error}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn membership_filters_group_keys_before_hashing() -> Result<()> {
+        use crate::query::physical::{AggregateSchedule, GroupExecution};
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let column = |name: &str, values: &[i32]| {
+            Column::upload_fixed(
+                &gpu,
+                Field {
+                    name: name.into(),
+                    data_type: DataType::integer(IntegerType::I32, 0),
+                },
+                values,
+            )
+        };
+        catalog.register(
+            "items",
+            Table::new([
+                column("id", &[5000, 1, 5000])?,
+                column("vendor", &[2, 1, 2])?,
+                column("qty", &[1, 2, 3])?,
+            ])?,
+        )?;
+        let logical = optimize(
+            &catalog,
+            "
+            select id from items o where id in (select id from items where qty = 2)
+            and qty > (select 0.5 * sum(i.qty) from items i where i.vendor = o.vendor and i.id = o.id)",
+        )?;
+        let limits = GpuLimits {
+            max_storage_bindings: 16,
+            ..gpu.limits()
+        };
+        for (strategy, dynamic) in [(GroupStrategy::Auto, true), (GroupStrategy::Hash, false)] {
+            let plan = PhysicalPlanner::new(&catalog)
+                .with_group_strategy(strategy)
+                .with_limits(limits)
+                .plan(&logical)?;
+            crate::compiler::compile(&plan, limits)?;
+            let (index, aggregate) = plan
+                .pipelines
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| match &p.output {
+                    Output::Aggregate(a) => Some((i, a)),
+                    _ => None,
+                })
+                .expect("grouped inner input");
+            let AggregateSchedule::Grouped {
+                execution: GroupExecution::Buckets(group),
+                input,
+                ..
+            } = &aggregate.schedule
+            else {
+                panic!("expected buckets")
+            };
+            assert_eq!(group.dynamic_hash, dynamic);
+            assert_eq!(input.predicates.is_empty(), dynamic);
+            if dynamic {
+                assert!(
+                    matches!(&plan.pipelines[index-1].output, Output::Filter {predicates,..} if predicates.len()==1)
+                );
+            }
+        }
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 use crate::query::{
-    expr::{BinaryOp, Expr},
-    logical::{JoinKey, LogicalPlan},
+    expr::{BinaryOp, Expr, UnaryOp},
+    logical::{AggregateValue, JoinKey, LogicalPlan},
 };
 use std::{collections::HashSet, ops::ControlFlow};
 
@@ -61,5 +61,64 @@ pub(super) fn normalize(
             residual.push(predicate);
         }
     }
+    let right = propagate_membership(&left, right, keys);
     (left, right, residual)
+}
+
+/// An inner equality can only match groups whose key passes the same
+/// membership test. Keep the original probe filter and reuse its bitmap.
+/// Filtering whole groups preserves every row of each surviving aggregate.
+fn propagate_membership(
+    mut left: &LogicalPlan,
+    right: LogicalPlan,
+    equalities: &[JoinKey],
+) -> LogicalPlan {
+    let LogicalPlan::Aggregate {
+        mut input,
+        keys,
+        outputs,
+    } = right
+    else {
+        return right;
+    };
+    while let LogicalPlan::Filter {
+        input: child,
+        predicate,
+    } = left
+    {
+        left = child;
+        let Expr::Unary {
+            op: UnaryOp::InSet(slot),
+            expr,
+            result_type,
+        } = predicate
+        else {
+            continue;
+        };
+        let Expr::Column { id, data_type } = **expr else {
+            continue;
+        };
+        for equality in equalities.iter().filter(|k| k.left == id) {
+            let Some(output) = outputs.iter().find(|o| o.field.id == equality.right) else {
+                continue;
+            };
+            let AggregateValue::Key(key) = output.value else {
+                continue;
+            };
+            if data_type != output.field.field_ref.data_type {
+                continue;
+            }
+            let test = Expr::Unary {
+                op: UnaryOp::InSet(*slot),
+                expr: Box::new(Expr::Column { id: key, data_type }),
+                result_type: *result_type,
+            };
+            input = Box::new(push(*input, test));
+        }
+    }
+    LogicalPlan::Aggregate {
+        input,
+        keys,
+        outputs,
+    }
 }

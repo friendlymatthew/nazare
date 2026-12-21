@@ -38,6 +38,29 @@ impl<'a> PhysicalPlan<'a> {
     }
 }
 
+impl RelationSchema<'_> {
+    pub(super) fn filtered(
+        &self,
+        grid: Grid,
+        predicates: &[&crate::query::expr::Expr],
+    ) -> Result<Self> {
+        ensure!(grid == Grid::block(self.capacity), "invalid filter grid");
+        ensure!(
+            !predicates.is_empty()
+                && predicates
+                    .iter()
+                    .all(|p| p.data_type() == crate::DataType::Boolean),
+            "expected filter predicates"
+        );
+        self.validate_reads(predicates)?;
+        Ok(Self {
+            computed: self.capacity > 0,
+            indexed: self.capacity > 0,
+            ..self.clone()
+        })
+    }
+}
+
 impl<'a> Pipeline<'a> {
     pub(super) fn schema(&self, schemas: &[RelationSchema<'a>]) -> Result<RelationSchema<'a>> {
         let schema = match self.input {
@@ -105,22 +128,7 @@ impl<'a> Pipeline<'a> {
                         );
                         joined.aggregate(aggregate)?
                     }
-                    Output::Filter { grid, predicates } => {
-                        ensure!(*grid == Grid::block(input.capacity), "invalid filter grid");
-                        ensure!(
-                            !predicates.is_empty()
-                                && predicates
-                                    .iter()
-                                    .all(|p| p.data_type() == crate::DataType::Boolean),
-                            "expected filter predicates"
-                        );
-                        input.validate_reads(predicates)?;
-                        RelationSchema {
-                            computed: input.capacity > 0,
-                            indexed: input.capacity > 0,
-                            ..input.clone()
-                        }
-                    }
+                    Output::Filter { grid, predicates } => input.filtered(*grid, predicates)?,
                     Output::TopK(top) => {
                         top.grid.validate(input.capacity)?;
                         ensure!(
