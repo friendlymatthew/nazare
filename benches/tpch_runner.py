@@ -13,6 +13,8 @@ from math import ceil
 from pathlib import Path
 from statistics import median
 
+from benchmark_results import verify
+
 
 def capture(*args):
     return subprocess.check_output(args, text=True).strip()
@@ -53,15 +55,20 @@ def baseline(revision, directory):
     raise RuntimeError("missing baseline executable")
 
 
-def schedule(queries, rounds, seed, compare):
+def schedule(queries, rounds, seed, compare, with_duckdb=False):
     rng = random.Random(seed)
     order = list(queries)
+    # Stagger the starting engine across queries, then swap every round.
+    duckdb_first = set(order[1::2])
     for r in range(rounds):
         rng.shuffle(order)
         for q in order:
             builds = ["baseline", "candidate"] if compare else ["candidate"]
             if r % 2:
                 builds.reverse()
+            if with_duckdb:
+                first = (q in duckdb_first) != bool(r % 2)
+                builds.insert(0 if first else len(builds), "duckdb")
             yield r + 1, q, builds
 
 
@@ -82,17 +89,22 @@ def launch(exe, engine, directory, q, args):
 
 def run_pair(executables, directory, q, builds, args):
     results = {}
+    directory.mkdir(parents=True)
     for build in builds:
-        dest = directory / build
-        dest.mkdir(parents=True)
-        results[build] = launch(executables[build], "nazare", dest, q, args)
+        engine = "duckdb" if build == "duckdb" else "nazare"
+        binary = "candidate" if build == "duckdb" else build
+        dest = directory / binary
+        dest.mkdir(exist_ok=True)
+        results[build] = launch(executables[binary], engine, dest, q, args)
     candidate = results["candidate"]
     if "baseline" in results and results["baseline"]["rows"] != candidate["rows"]:
         raise ValueError("result mismatch between builds")
-    if args.with_duckdb:
-        results["duckdb"] = launch(
-            executables["candidate"], "duckdb", directory / "candidate", q, args
-        )
+    if "duckdb" in results:
+        duckdb = results["duckdb"]
+        if candidate["input_rows"] != duckdb["input_rows"]:
+            raise ValueError(f"Q{q} input row count mismatch")
+        verify(q, candidate["rows"], duckdb["rows"])
+        verify(q, candidate["warm_rows"], duckdb["warm_rows"])
     return results
 
 
@@ -152,7 +164,10 @@ def options(argv):
     parser.add_argument(
         "--compare", metavar="REV", help="compare working tree against Git revision"
     )
-    parser.add_argument("--rounds", type=int)
+    parser.add_argument(
+        "--rounds", type=int,
+        help="fresh processes per query; use an even count to balance engine order",
+    )
     parser.add_argument("--seed", type=int, default=4788)
     parser.add_argument(
         "--samples", type=int, help="fixed executions per process instead of Criterion"
@@ -245,7 +260,9 @@ def main(args):
         root.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(dir=root)).resolve()
     print(f"Results in {out}", flush=True)
-    plan = list(schedule(args.query, args.rounds, args.seed, args.compare))
+    plan = list(
+        schedule(args.query, args.rounds, args.seed, args.compare, args.with_duckdb)
+    )
     manifest = manifest_for(args, plan)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str))
     executables = {"candidate": args.executable}
@@ -260,7 +277,7 @@ def main(args):
         print(f"Repeating flagged queries {flagged} to confirm", flush=True)
         confirm = out / "confirmation"
         confirm.mkdir()
-        repeat = list(schedule(flagged, args.rounds, args.seed, True))
+        repeat = list(schedule(flagged, args.rounds, args.seed, True, args.with_duckdb))
         (confirm / "schedule.json").write_text(json.dumps(repeat, indent=2))
         second, errors = run_schedule(args, executables, repeat, confirm)
         failed |= errors

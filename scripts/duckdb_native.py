@@ -59,14 +59,17 @@ def fetch(func, *args, value=number):
     try:
         if func(*args, c.byref(result)):
             raise RuntimeError(error(result))
-        indices = range(columns(result))
-
-        return [
-            [None if is_null(result, j, i) else value(result, j, i) for j in indices]
-            for i in range(rows(result))
-        ]
+        return read_rows(result, value)
     finally:
         destroy(result)
+
+
+def read_rows(result, value):
+    indices = range(columns(result))
+    return [
+        [None if is_null(result, j, i) else value(result, j, i) for j in indices]
+        for i in range(rows(result))
+    ]
 
 
 class Prepared:
@@ -77,6 +80,12 @@ class Prepared:
         return fetch(execute, self.handle, value=text_value)
 
     def elapsed_ns(self):
+        return self._timed(False)
+
+    def timed_rows(self):
+        return self._timed(True)
+
+    def _timed(self, read):
         # execute_prepared materializes the result. Validation and release are untimed.
         result = Result()
         out = c.byref(result)
@@ -88,6 +97,8 @@ class Prepared:
 
             if status:
                 raise RuntimeError(error(result))
+            if read:
+                return elapsed, read_rows(result, text_value)
             return elapsed
         finally:
             destroy(out)

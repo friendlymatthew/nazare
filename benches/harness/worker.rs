@@ -49,6 +49,7 @@ impl Worker {
         Self::start(cmd.args(["benches/duckdb_worker.py", suite]).arg(source))
     }
 
+    #[allow(dead_code)] // Only ClickBench verifies inside the worker.
     pub fn verify(&mut self, q: u32, sql: &str, rows: &[Vec<impl ToString>]) -> Result<()> {
         let rows = rows
             .iter()

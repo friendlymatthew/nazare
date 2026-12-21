@@ -38,6 +38,38 @@ class RunnerTests(unittest.TestCase):
             first = [builds[0] for _, query, builds in runs if query == q]
             self.assertEqual(first, ["baseline", "candidate"] * 6)
 
+    def test_duckdb_alternates_per_query_and_preserves_build_order(self):
+        for compare in (False, True):
+            runs = list(runner.schedule([1, 3, 5], 4, 4788, compare, True))
+            for q in (1, 3, 5):
+                orders = [order for _, query, order in runs if query == q]
+                self.assertEqual(orders[1], orders[0][::-1])
+                self.assertEqual(orders[:2], orders[2:])
+                self.assertEqual(sum(o[0] == "duckdb" for o in orders), 2)
+                if compare:
+                    self.assertLess(orders[0].index("baseline"), orders[0].index("candidate"))
+            self.assertEqual({o[0] == "duckdb" for _, _, o in runs[:3]}, {False, True})
+
+    def test_duckdb_first_verifies_both_results_and_input_count(self):
+        args = self.args("--with-duckdb")
+        cpu = {"rows": [["2.00"]], "warm_rows": [["2.00"]], "input_rows": 42}
+        gpu = {"rows": [["2"]], "warm_rows": [["2"]], "input_rows": 42}
+        with tempfile.TemporaryDirectory() as tmp:
+            for key in (None, "rows", "warm_rows", "input_rows"):
+                result = dict(gpu)
+                if key:
+                    result[key] = 41 if key == "input_rows" else [["3"]]
+                with patch.object(runner, "launch", side_effect=[cpu, result]) as launch:
+                    params = ({"candidate": "exe"}, Path(tmp) / str(key), 6,
+                              ["duckdb", "candidate"], args)
+                    if key:
+                        with self.assertRaises(ValueError):
+                            runner.run_pair(*params)
+                    else:
+                        runner.run_pair(*params)
+                    self.assertEqual([c.args[1] for c in launch.call_args_list],
+                                     ["duckdb", "nazare"])
+
     def test_comparison_uses_pairs_and_requires_enough_rounds(self):
         pairs = [(100, 104), (1000, 1040)] * 5
         self.assertIsNone(runner.comparison(pairs[:-1], 1)["regression"])

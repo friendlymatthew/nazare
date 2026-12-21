@@ -1,16 +1,15 @@
 """Time DuckDB ingestion or verify and time prepared queries."""
 
 import json
-import math
 import os
 import platform
 import subprocess
 import sys
-from decimal import Decimal
 from pathlib import Path
 from time import perf_counter_ns
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from benchmark_results import verify
 from duckdb_native import database
 from generate_clickbench import HITS, COHORT
 
@@ -98,46 +97,6 @@ def load(db, suite, source):
         return preload_tpch(db)
 
 
-def verify(q, rows, expected):
-    # Q11 orders by value only. Check descending order and allow ties.
-    if q == 11:
-        for result in (rows, expected):
-            if any(Decimal(a[1]) < Decimal(b[1]) for a, b in zip(result, result[1:])):
-                raise ValueError("Q11 values out of order")
-            result.sort(key=lambda row: int(row[0]))
-
-    floats = {1: (6, 7, 8), 8: (1,), 14: (0,), 17: (0,)}
-    decimals = {
-        1: (2, 3, 4, 5),
-        2: (0,),
-        3: (1,),
-        5: (1,),
-        6: (0,),
-        7: (3,),
-        9: (2,),
-        10: (2, 3),
-        11: (1,),
-        15: (4,),
-        18: (4, 5),
-        19: (0,),
-        22: (2,),
-    }
-
-    for row, reference in zip(rows, expected, strict=True):
-        for i, (actual, value) in enumerate(zip(row, reference, strict=True)):
-            if actual == ("NULL" if value is None else value):
-                continue
-
-            if i in floats.get(q, ()):
-                if math.isclose(
-                    float(actual), float(value), rel_tol=1e-12 if q == 17 else 2e-15
-                ):
-                    continue
-            elif i in decimals.get(q, ()) and Decimal(actual) == Decimal(value):
-                continue
-            raise ValueError(f"Q{q} column {i}: {actual!r} != {value!r}")
-
-
 def host_summary():
     if sys.platform == "darwin":
         try:
@@ -196,7 +155,7 @@ def main(suite, source):
             return ingest(db, Path(source))
 
         start = perf_counter_ns()
-        load(db, suite, source)
+        residency = load(db, suite, source)
         load_ns = perf_counter_ns() - start
 
         request = sys.stdin.readline()
@@ -205,17 +164,31 @@ def main(suite, source):
             request = sys.stdin.readline()
 
         while request:
-            q, sql, rows = json.loads(request)
+            q, sql, data = json.loads(request)
+            if suite == "tpch":
+                table = data.replace('"', '""')
+                count = db.sql(f'SELECT count(*) FROM "{table}"')[0][0]
             start = perf_counter_ns()
             with db.prepared(sql) as plan:
                 if suite == "tpch":
-                    first_ns = (perf_counter_ns() - start) + plan.elapsed_ns()
-                verify(q if suite == "tpch" else None, rows, plan.rows())
-                print("ok", flush=True)
+                    prepare_ns = perf_counter_ns() - start
+                    elapsed_ns, rows = plan.timed_rows()
+                    residency["temporary_bytes_after_first"] = temporary_bytes(db)
+                    report = {
+                        "load_ns": load_ns,
+                        "first_ns": prepare_ns + elapsed_ns,
+                        "residency": residency,
+                        "input_rows": count,
+                        "rows": rows,
+                    }
+                    print(json.dumps(report), flush=True)
+                else:
+                    verify(None, data, plan.rows())
+                    print("ok", flush=True)
                 # The next query starts with a JSON array. Numbers are sample sizes.
                 while (request := sys.stdin.readline()) and not request.startswith("["):
-                    if suite == "tpch" and request.strip() == "timings":
-                        print(json.dumps([load_ns, first_ns]), flush=True)
+                    if suite == "tpch" and request.strip() == "rows":
+                        print(json.dumps(plan.rows()), flush=True)
                         continue
                     elapsed = sum(plan.elapsed_ns() for _ in range(int(request)))
                     print(elapsed, flush=True)

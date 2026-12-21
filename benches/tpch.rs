@@ -52,7 +52,7 @@ fn main() -> Result<()> {
     let engine = env::var("NAZARE_TPCH_ENGINE")?;
     let report = match engine.as_str() {
         "nazare" => run_nazare(&name, sf, number, sql, input)?,
-        "duckdb" => run_duckdb(&name, sf, number, sql, output)?,
+        "duckdb" => run_duckdb(&name, sf, number, sql, input)?,
         _ => anyhow::bail!("unknown engine {engine}"),
     };
     fs::write(
@@ -85,11 +85,12 @@ fn run_nazare(name: &str, sf: u32, number: u32, sql: &str, input: &str) -> Resul
             }]]
         );
     }
-    let rows: Vec<Vec<_>> = result
-        .rows
-        .iter()
-        .map(|row| row.iter().map(ToString::to_string).collect())
-        .collect();
+    let format_rows = |rows: &[Vec<ScalarValue>]| {
+        rows.iter()
+            .map(|row| row.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let rows = format_rows(&result.rows);
     drop(result);
     let count = catalog
         .table_by_name(input)
@@ -105,25 +106,27 @@ fn run_nazare(name: &str, sf: u32, number: u32, sql: &str, input: &str) -> Resul
         }
         Ok(elapsed)
     })?;
+    let warm_rows = format_rows(&query.execute()?.rows);
     Ok(json!({
         "load_ns": load.as_nanos(),
         "upload_wait_ns": upload_wait.as_nanos(),
         "first_ns": first.as_nanos(),
         "samples_ns": samples,
         "rows": rows,
+        "warm_rows": warm_rows,
         "input_rows": count,
     }))
 }
 
-fn run_duckdb(name: &str, sf: u32, number: u32, sql: &str, output: &Path) -> Result<Value> {
-    let mut saved: Value = serde_json::from_slice(&fs::read(output.join("nazare.json"))?)?;
-    let count = saved["input_rows"].as_u64().context("missing row count")?;
+fn run_duckdb(name: &str, sf: u32, number: u32, sql: &str, input: &str) -> Result<Value> {
     let mut worker = worker::Worker::duckdb("tpch", sf.to_string())?;
     let config: [String; 3] = serde_json::from_str(&worker.request("config")?)?;
     eprintln!("{}", config[2]);
-    let rows: Vec<Vec<String>> = serde_json::from_value(saved["rows"].take())?;
-    worker.verify(number, sql, &rows)?;
-    let [load, first]: [u64; 2] = serde_json::from_str(&worker.request("timings")?)?;
+    let request = serde_json::to_string(&(number, sql, input))?;
+    let mut report: Value = serde_json::from_str(&worker.request(&request)?)?;
+    let count = report["input_rows"].as_u64().context("missing row count")?;
+    let load = report["load_ns"].as_u64().context("missing load time")?;
+    let first = report["first_ns"].as_u64().context("missing first time")?;
     let samples = measure(
         name,
         "duckdb",
@@ -132,12 +135,10 @@ fn run_duckdb(name: &str, sf: u32, number: u32, sql: &str, output: &Path) -> Res
         Duration::from_nanos(first),
         |n| Ok(worker.sample(n)),
     )?;
-    Ok(json!({
-        "load_ns": load,
-        "first_ns": first,
-        "samples_ns": samples,
-        "config": config,
-    }))
+    report["warm_rows"] = serde_json::from_str(&worker.request("rows")?)?;
+    report["samples_ns"] = json!(samples);
+    report["config"] = json!(config);
+    Ok(report)
 }
 
 fn measure(
