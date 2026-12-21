@@ -103,6 +103,16 @@ impl GpuContext {
         self.create_buffer(values.len(), values)
     }
 
+    /// Submit pending staging copies and wait for all work through this submission.
+    pub fn wait_for_uploads(&self) -> Result<()> {
+        let index = self.queue.submit([]).context("submitting GPU uploads")?;
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: None,
+        })?;
+        Ok(())
+    }
+
     fn create_buffer<T: Pod>(&self, len: usize, values: &[T]) -> Result<Buffer<T>> {
         let width = size_of::<T>();
         ensure!(width > 0, "buffer elements must have a nonzero size");
@@ -161,6 +171,16 @@ fn storage_size_bytes(byte_len: u64, limit: u64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn upload_wait_completes_without_a_query() -> Result<()> {
+        let gpu = pollster::block_on(GpuContext::try_new())?;
+        let _data = gpu.upload_buffer(&[42u32; 4096])?;
+        gpu.wait_for_uploads()?;
+        assert!(gpu.device.poll(wgpu::PollType::Poll)?.is_queue_empty());
+        Ok(())
+    }
 
     #[test]
     fn padding_counts_toward_the_device_limit() {

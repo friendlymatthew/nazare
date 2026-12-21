@@ -66,6 +66,10 @@ fn run_nazare(name: &str, sf: u32, number: u32, sql: &str, input: &str) -> Resul
     let gpu = pollster::block_on(GpuContext::try_new())?;
     let start = Instant::now();
     let catalog = tpch::load(&gpu, f64::from(sf))?;
+    // Charge deferred staging copies to load, before preparing any SQL.
+    let wait_start = Instant::now();
+    gpu.wait_for_uploads()?;
+    let upload_wait = wait_start.elapsed();
     let load = start.elapsed();
 
     let start = Instant::now();
@@ -103,6 +107,7 @@ fn run_nazare(name: &str, sf: u32, number: u32, sql: &str, input: &str) -> Resul
     })?;
     Ok(json!({
         "load_ns": load.as_nanos(),
+        "upload_wait_ns": upload_wait.as_nanos(),
         "first_ns": first.as_nanos(),
         "samples_ns": samples,
         "rows": rows,
