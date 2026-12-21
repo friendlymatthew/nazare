@@ -7,7 +7,7 @@ use crate::{
     DataType,
     query::{
         expr::BinaryOp,
-        physical::{Grid, SubqueryLayout},
+        physical::{Grid, JoinLookup, SubqueryLayout},
     },
 };
 use anyhow::{Context, Result, bail};
@@ -17,8 +17,7 @@ pub(super) enum Input {
     Empty,
     Lookup {
         buffer: BufferId,
-        base: u32,
-        size: u32,
+        lookup: JoinLookup,
         value_base: u32,
     },
     Average {
@@ -37,8 +36,9 @@ pub(super) enum Input {
 }
 
 pub(super) fn materialize(
-    input: SubqueryLayout,
+    input: SubqueryLayout<'_>,
     relation: Relation,
+    inputs: &[Input],
     resources: &mut Vec<Resource>,
     dispatches: &mut Vec<Dispatch>,
 ) -> Result<Input> {
@@ -46,9 +46,9 @@ pub(super) fn materialize(
         return Ok(Input::Relation(relation));
     }
     if let SubqueryLayout::Lookup {
+        filter,
         kind,
-        base,
-        size,
+        lookup,
         byte_len,
         value_base,
     } = input
@@ -58,12 +58,21 @@ pub(super) fn materialize(
             byte_len,
             initialization: Initialization::Zeroed,
         });
-        if size != 0 {
+        if lookup.buckets != 0 {
             let mut kernel = KernelBuilder::new(Grid::block(relation.rows.capacity))?;
             kernel.guard_rows(relation.row_count())?;
             kernel.map_row(relation.order())?;
-            let mut word = |i: usize| -> Result<_> {
-                let c = &relation.columns[i];
+            if let Some(filter) = filter {
+                let definitions = Default::default();
+                let context = PipelineContext::new(&relation, &definitions, inputs);
+                let keep = super::expr::condition(&context, &[filter.predicate], &mut kernel)?;
+                kernel.emit(format!("if !({keep}) {{ continue; }}"));
+            }
+            let mut word = |i: usize, id| -> Result<_> {
+                let c = match id {
+                    Some(id) => relation.column(id)?,
+                    None => &relation.columns[i],
+                };
                 let layout = c
                     .value
                     .stored()
@@ -73,13 +82,13 @@ pub(super) fn materialize(
                     .load_fixed(layout, c.field.data_type, kernel.source_row)?
                     .0)
             };
-            let key = word(0)?;
+            let key = word(0, filter.map(|f| f.key))?;
             let value = (kind == crate::query::logical::SubqueryKind::Different)
-                .then(|| word(1))
+                .then(|| word(1, filter.and_then(|f| f.value)))
                 .transpose()?;
-            let offset = kernel.parameter(base);
+            let bucket = super::join::bucket(&mut kernel, lookup, &key, super::join::Side::Build);
             let dest = kernel.bind(buffer, Access::Atomic)?;
-            kernel.emit(format!("let bucket = {key} - {offset};"));
+            kernel.emit(format!("let bucket = {bucket};"));
             if let Some(value) = value {
                 // Zero means empty. A second distinct value makes the slot
                 // permanently mixed, regardless of insertion order.
@@ -96,8 +105,7 @@ pub(super) fn materialize(
         }
         return Ok(Input::Lookup {
             buffer,
-            base,
-            size,
+            lookup,
             value_base,
         });
     }
@@ -156,17 +164,15 @@ pub(super) fn lookup(
 ) -> Result<String> {
     let Some(Input::Lookup {
         buffer,
-        base,
-        size,
+        lookup,
         value_base,
     }) = context.inputs.get(slot)
     else {
         bail!("missing keyed input")
     };
     let data = kernel.bind(*buffer, Access::Read)?;
-    let base = kernel.parameter(*base);
-    let size = kernel.parameter(*size);
-    let index = format!("({key} - {base})");
+    let size = kernel.parameter(lookup.buckets as u32);
+    let index = super::join::bucket(kernel, *lookup, &key, super::join::Side::Probe);
     let entry = format!("{data}[select(0u, {index}, {index} < {size})]");
     Ok(if let Some(value) = value {
         let first = kernel.parameter(*value_base);

@@ -80,3 +80,48 @@ SELECT count(*) FROM sales WHERE qty >
  (SELECT avg(qty) FROM sales WHERE sku = 99);
 ----
 0
+
+# A late unaligned hit, a multibyte start, and an excluded row. The last
+# two labels concatenate to "green" but neither matches individually.
+query II
+SELECT code, count(stock) FROM vendors LEFT JOIN offers
+ ON code = vendor AND label LIKE '%green%'
+GROUP BY code ORDER BY code;
+----
+1 1
+2 2
+3 0
+
+# The two literal segments cannot reuse bytes. A matching four-byte
+# prefix alone is insufficient.
+query I
+SELECT count(*) FROM offers WHERE label LIKE '%forest%green%';
+----
+1
+
+query I
+SELECT count(*) FROM offers WHERE label LIKE '%fores%rest %' OR label LIKE '%greeX%';
+----
+0
+
+# Removing the five constant low bits of 1 and 33 would alias probe
+# keys 2 and 3 to shipment 1 without a check on those bits.
+query II
+SELECT code, count(carrier) FROM vendors LEFT JOIN shipments
+ ON shipment = code AND carrier > 0 GROUP BY code ORDER BY code;
+----
+1 2
+2 0
+3 0
+
+query I
+SELECT code FROM vendors WHERE EXISTS (
+ SELECT 1 FROM shipments WHERE shipment = code AND carrier <> code);
+----
+1
+
+query I
+SELECT code FROM vendors WHERE EXISTS (
+ SELECT 1 FROM shipments WHERE shipment = code AND carrier > 0);
+----
+1

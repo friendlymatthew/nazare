@@ -1,23 +1,30 @@
-use super::{PhysicalPlan, RelationSchema};
+use super::{JoinLookup, PhysicalPlan, RelationSchema};
 use crate::{
     gpu::GpuLimits,
     query::{
         expr::{Expr, Read},
-        logical::{LogicalPlan, SubqueryKind},
+        logical::{ColumnId, LogicalPlan, SubqueryKind},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SubqueryLayout {
+pub(crate) struct LookupFilter<'a> {
+    pub predicate: &'a Expr,
+    pub key: ColumnId,
+    pub value: Option<ColumnId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SubqueryLayout<'a> {
     Relation,
     Scalar,
     Average,
     Empty,
     Lookup {
+        filter: Option<LookupFilter<'a>>,
         kind: SubqueryKind,
-        base: u32,
-        size: u32,
+        lookup: JoinLookup,
         byte_len: u64,
         value_base: u32,
     },
@@ -28,7 +35,7 @@ pub(crate) enum SubqueryLayout {
     },
 }
 
-impl SubqueryLayout {
+impl SubqueryLayout<'_> {
     pub(super) fn plan(
         kind: SubqueryKind,
         schema: &RelationSchema<'_>,
@@ -68,23 +75,21 @@ impl SubqueryLayout {
                 u32::try_from(schema.capacity).is_ok(),
                 "lookup row count overflow"
             );
-            let (base, size) = if schema.capacity == 0 {
-                (0, 0)
+            let lookup = if schema.capacity == 0 {
+                JoinLookup::default()
             } else {
                 let d = key.info.domain.context("unbounded lookup key")?;
-                (
-                    d.min as u32,
-                    u32::try_from(d.bucket_count().context("invalid lookup domain")?)?,
-                )
+                JoinLookup::new(d.min as u32, d.max as u32, key.info.constant_bits)
+                    .context("invalid lookup domain")?
             };
-            let byte_len = u64::from(size.max(1)) * 4;
+            let byte_len = lookup.buckets.max(1) as u64 * 4;
             ensure!(
                 byte_len <= limits.max_storage_buffer_bytes,
                 "lookup exceeds device limit"
             );
             let mut value_base = 0;
             if let Some(value) = value
-                && size != 0
+                && lookup.buckets != 0
             {
                 let d = value.info.domain.context("unbounded comparison value")?;
                 ensure!(
@@ -94,9 +99,9 @@ impl SubqueryLayout {
                 value_base = d.min as u32;
             }
             return Ok(Self::Lookup {
+                filter: None,
                 kind,
-                base,
-                size,
+                lookup,
                 byte_len,
                 value_base,
             });
@@ -161,7 +166,7 @@ impl SubqueryLayout {
 /// Each producer may reference only earlier slots in the flat input list.
 pub(super) fn validate_slots(
     plan: &LogicalPlan,
-    available: &[(SubqueryLayout, PhysicalPlan<'_>)],
+    available: &[(SubqueryLayout<'_>, PhysicalPlan<'_>)],
 ) -> Result<()> {
     let check = |expr: &Expr| {
         let mut result = Ok(());

@@ -145,6 +145,13 @@ fn slt() -> Result<()> {
         ])?,
     )?;
     catalog.register(
+        "shipments",
+        Table::new([
+            integer("shipment", &[1, 1, 33, 33])?,
+            integer("carrier", &[1, 2, 1, 1])?,
+        ])?,
+    )?;
+    catalog.register(
         "vendors",
         Table::new([
             integer("code", &[1, 2, 3])?,

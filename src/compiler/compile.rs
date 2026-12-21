@@ -206,6 +206,7 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
         inputs.push(super::subquery::materialize(
             *layout,
             relation,
+            &inputs,
             &mut resources,
             &mut dispatches,
         )?);

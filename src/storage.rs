@@ -184,7 +184,7 @@ pub struct Column {
     pub(crate) max_text_bytes: usize,
     ordered: bool,
     pub(crate) unique: bool,
-    /// Bits shared by every unique 32-bit key. Their values come from the minimum.
+    /// Bits proven constant across all stored 32-bit keys. Their values come from the minimum.
     pub(crate) constant_bits: u32,
     /// Longest equal-key run for ordered 32-bit integer columns.
     pub(crate) max_run_length: Option<usize>,
@@ -213,7 +213,8 @@ fn key_statistics(values: &[u32], ordered: bool) -> (bool, u32, Option<usize>) {
             values.iter().all(|&v| seen.insert(v))
         }
     };
-    let constant_bits = if unique && values.len() > 1 {
+    // Ordered keys also back semi joins and grouped lookups with duplicates.
+    let constant_bits = if (unique || ordered) && values.len() > 1 {
         !values
             .iter()
             .fold(0, |bits, &word| bits | (word ^ values[0]))
@@ -643,6 +644,13 @@ mod tests {
             name: name.into(),
             data_type,
         }
+    }
+
+    #[test]
+    fn ordered_duplicates_preserve_constant_key_bits() {
+        let (unique, bits, _) = key_statistics(&[1, 1, 33, 33], true);
+        assert!(!unique);
+        assert_eq!(bits, !32u32);
     }
 
     #[test]

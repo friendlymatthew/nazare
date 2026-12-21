@@ -165,17 +165,17 @@ impl<'a> SchedulingContext<'a> {
         });
     }
 
-    pub(super) fn join_filter_fits(
+    pub(super) fn lookup_filter_fits(
         &self,
         key: ColumnId,
         predicates: &[&Expr],
         build: bool,
-        pair: Option<(ColumnId, ColumnId)>,
+        second: Option<ColumnId>,
     ) -> Result<bool> {
         let (_, binding) = self.stored_key(key)?;
         let mut reads = HashSet::from([Read::Column(binding)]);
-        if let Some((a, b)) = pair {
-            reads.insert(Read::Column(self.stored_key(if build { a } else { b })?.1));
+        if let Some(id) = second {
+            reads.insert(Read::Column(self.stored_key(id)?.1));
         }
         for predicate in predicates {
             self.reads(predicate, &mut reads);
@@ -185,7 +185,7 @@ impl<'a> SchedulingContext<'a> {
         let fixed = if build {
             2
         } else {
-            5 + 2 * usize::from(pair.is_some())
+            5 + 2 * usize::from(second.is_some())
         };
         Ok(reads.len() + fixed + self.row_bindings() <= self.limits.max_storage_bindings)
     }

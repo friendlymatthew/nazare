@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     DataType,
-    query::physical::{Grid, JoinPlan, JoinResiduals, JoinStrategy},
+    query::physical::{Grid, JoinLookup, JoinPlan, JoinResiduals, JoinStrategy},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -23,34 +23,42 @@ pub(super) fn key(
     plan: &JoinPlan<'_>,
     side: Side,
 ) -> Result<String> {
-    let lookup = plan.lookup;
     let id = match side {
         Side::Build => plan.build_key,
         Side::Probe => plan.probe_key,
     };
     let word = context.load_word(kernel, id, kernel.source_row)?;
+    Ok(bucket(kernel, plan.lookup, &word, side))
+}
+
+pub(super) fn bucket(
+    kernel: &mut KernelBuilder,
+    lookup: JoinLookup,
+    word: &str,
+    side: Side,
+) -> String {
     let base = kernel.parameter(lookup.base);
     if lookup.removed == 0 {
-        return Ok(format!("({word} - {base})"));
+        return format!("({word} - {base})");
     }
     let shift = lookup.removed.count_ones();
     let low = kernel.parameter((1 << lookup.removed.trailing_zeros()) - 1);
     let mask = kernel.parameter(u32::MAX >> shift);
     let shift = kernel.parameter(shift);
-    kernel.emit(format_args!(
-        "let raw_key = {word};
-         let packed_key = (raw_key & {low}) | ((raw_key >> {shift}) & ~{low});"
-    ));
-    let bucket = format!("((packed_key - {base}) & {mask})");
+    kernel.include(
+        "fn packed_bucket(key: u32, low: u32, shift: u32, base: u32, mask: u32) -> u32 {
+            let packed = (key & low) | ((key >> shift) & ~low);
+            return (packed - base) & mask;
+        }",
+    );
+    let bucket = format!("packed_bucket({word}, {low}, {shift}, {base}, {mask})");
     if matches!(side, Side::Probe) {
         // Otherwise two distinct probe keys could alias a single build slot.
         let removed = kernel.parameter(lookup.removed);
         let expected = kernel.parameter(lookup.expected);
-        Ok(format!(
-            "select(0xffffffffu, {bucket}, (raw_key & {removed}) == {expected})"
-        ))
+        format!("select(0xffffffffu, {bucket}, ({word} & {removed}) == {expected})")
     } else {
-        Ok(bucket)
+        bucket
     }
 }
 

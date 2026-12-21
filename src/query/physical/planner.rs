@@ -259,8 +259,15 @@ impl<'a> PhysicalPlanner<'a> {
         {
             for (kind, input) in inputs {
                 super::subquery::validate_slots(input, &planned)?;
-                let (plan, schema) = self.plan_query(input, &relations)?;
-                let layout = super::SubqueryLayout::plan(*kind, &schema, self.limits)?;
+                let (mut plan, schema) = self.plan_query(input, &relations)?;
+                let mut layout = super::SubqueryLayout::plan(*kind, &schema, self.limits)?;
+                if let super::SubqueryLayout::Lookup { filter, .. } = &mut layout
+                    && let Some((scan, build)) = self.lookup_filter(input)?
+                {
+                    // Build directly from the scan, skipping selection and key compaction.
+                    plan = self.plan_query(scan, &relations)?.0;
+                    *filter = Some(build);
+                }
                 relations.push(matches!(layout, super::SubqueryLayout::Relation).then_some(schema));
                 planned.push((layout, plan));
             }
@@ -270,6 +277,49 @@ impl<'a> PhysicalPlanner<'a> {
         let (mut plan, _) = self.plan_query(body, &relations)?;
         plan.inputs = planned;
         Ok(plan)
+    }
+
+    fn lookup_filter(
+        &self,
+        node: &'a LogicalPlan,
+    ) -> Result<Option<(&'a LogicalPlan, super::subquery::LookupFilter<'a>)>> {
+        let LogicalPlan::Projection { input, assignments } = node else {
+            return Ok(None);
+        };
+        let LogicalPlan::Filter {
+            input: scan,
+            predicate,
+        } = input.as_ref()
+        else {
+            return Ok(None);
+        };
+        if !matches!(scan.as_ref(), LogicalPlan::Scan { .. }) {
+            return Ok(None);
+        }
+        let column = |a: &Assignment| match a.expr {
+            Expr::Column { id, .. } => Some(id),
+            _ => None,
+        };
+        let (key, value) = match assignments.as_slice() {
+            [a] if let Some(id) = column(a) => (id, None),
+            [a, b] if let (Some(id), Some(v)) = (column(a), column(b)) => (id, Some(v)),
+            _ => return Ok(None),
+        };
+        let rows = self.plan_rows(input)?;
+        if !rows
+            .context(self.limits)?
+            .lookup_filter_fits(key, &rows.predicates, true, value)?
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            scan,
+            super::subquery::LookupFilter {
+                predicate,
+                key,
+                value,
+            },
+        )))
     }
 
     fn plan_query<'plan>(
@@ -621,9 +671,12 @@ impl<'a> PhysicalPlanner<'a> {
             .chain(predicates)
             .collect::<Vec<_>>();
         let mut finish = |mut rows: Rows<'a>, key, build| -> Result<_> {
-            let fits =
-                rows.context(self.limits)?
-                    .join_filter_fits(key, &rows.predicates, build, pair)?;
+            let fits = rows.context(self.limits)?.lookup_filter_fits(
+                key,
+                &rows.predicates,
+                build,
+                pair.map(|(a, b)| if build { a } else { b }),
+            )?;
             if let Input::Intermediate { pipeline } = rows.input {
                 ensure!(fits, "insufficient bindings for intermediate join filter");
                 return Ok((pipeline, key, rows.predicates));
@@ -1062,6 +1115,35 @@ mod tests {
 
     const MEMBERSHIP: &str =
         "select count(*) from places where population in (select population from places)";
+
+    #[test]
+    fn lookup_build_reads_scan_predicates_when_bindings_fit() -> Result<()> {
+        use super::super::SubqueryLayout;
+        let catalog = places()?;
+        for sql in [
+            "select a.population, count(b.city) from places a left join places b
+             on a.population=b.population and b.city like '%Paris%' group by a.population",
+            "select population from places a where not exists (select * from places b
+             where b.population=a.population and b.population<>a.population and b.city like '%Paris%')",
+        ] {
+            let logical = optimize(&catalog, sql)?;
+            let plan = PhysicalPlanner::new(&catalog).plan(&logical)?;
+            let SubqueryLayout::Lookup { filter: Some(build), .. } = plan.inputs[0].0 else {
+                panic!("expected fused lookup build");
+            };
+            let rows = PhysicalPlanner::new(&catalog);
+            let LogicalPlan::WithInputs { inputs, .. } = &logical else { unreachable!() };
+            let LogicalPlan::Projection { input, .. } = &inputs[0].1 else { unreachable!() };
+            let scan = rows.plan_rows(input)?;
+            // Parameters, lookup, key and both text buffers. The repeated key
+            // in the second query must only consume one binding.
+            for (max_storage_bindings, fits) in [(4, false), (5, true)] {
+                let context = scan.context(GpuLimits { max_storage_bindings, ..GpuContext::noop().limits() })?;
+                assert_eq!(context.lookup_filter_fits(build.key, &[build.predicate], true, build.value)?, fits);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn keyed_inputs_must_fit_device() -> Result<()> {

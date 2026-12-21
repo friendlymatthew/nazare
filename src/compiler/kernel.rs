@@ -240,6 +240,26 @@ impl KernelBuilder {
             let len = part.len();
             let prefix = index == 0 && pattern.prefix;
             let suffix = index + 1 == pattern.parts.len() && pattern.suffix;
+            // For an unanchored literal, reject four candidate starts at once.
+            // Five remaining bytes guarantee both aligned words are readable.
+            // Verify hits bytewise to handle overlaps and partial boundary words.
+            let skip = if !prefix && !suffix && len >= 5 {
+                let words = self.bind(values, Access::Read)?;
+                let needle = self.parameter(u32::from_le_bytes(part.as_bytes()[..4].try_into()?));
+                format!(
+                    "let block = pos >> 2u;
+                    let lo = {words}[block];
+                    let hi = {words}[block + 1u];
+                    let starts = vec4u(lo, (lo >> 8u) | (hi << 24u),
+                        (lo >> 16u) | (hi << 16u), (lo >> 24u) | (hi << 8u));
+                    if all(starts != vec4u({needle})) {{
+                        pos = (block + 1u) << 2u;
+                        continue;
+                    }}"
+                )
+            } else {
+                String::new()
+            };
             // A UTF-8 literal can only start at a code point boundary.
             writeln!(
                 code,
@@ -249,6 +269,7 @@ impl KernelBuilder {
                 let last = select(end - {len}u, cursor, {prefix});
                 loop {{
                     if pos > last {{ return false; }}
+                    {skip}
                     var i = 0u;
                     while i < {len}u && {byte} == params[{start}u + i] {{ i++; }}
                     if i == {len}u {{ cursor = pos + i; break; }}
@@ -447,6 +468,23 @@ mod tests {
                 "{text:?} LIKE {pattern:?}"
             );
         }
+    }
+
+    #[test]
+    fn text_search_keeps_packed_literals_in_parameters() -> Result<()> {
+        let build = |pattern: &str| -> Result<_> {
+            let mut kernel = KernelBuilder::new(Grid::block(8))?;
+            let matched =
+                kernel.text_match(BufferId(0), BufferId(1), "row", &LikePattern::new(pattern))?;
+            kernel.emit(format!("if !({matched}) {{ continue; }}"));
+            kernel.finish()
+        };
+        let a = build("%green%forest%")?;
+        let b = build("%apple%orange%")?;
+        validate(&a);
+        assert_eq!(a.source, b.source);
+        assert_ne!(a.parameters, b.parameters);
+        Ok(())
     }
 
     #[test]
