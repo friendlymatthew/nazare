@@ -438,6 +438,16 @@ pub(super) fn bind_binary(
             );
         }
         _ => {
+            if let (Expr::Literal(ScalarValue::Utf8(text)), DataType::Date) =
+                (&left, right.data_type())
+            {
+                left = bind_date(text)?;
+            }
+            if let (DataType::Date, Expr::Literal(ScalarValue::Utf8(text))) =
+                (left.data_type(), &right)
+            {
+                right = bind_date(text)?;
+            }
             coerce_integer_literal(&mut left, right.data_type())?;
             coerce_integer_literal(&mut right, left.data_type())?;
 
@@ -499,6 +509,24 @@ mod tests {
     }
 
     #[test]
+    fn date_comparisons_coerce_only_string_literals() -> Result<()> {
+        let catalog = date_catalog()?;
+        for (implicit, typed) in [
+            ("ship_date = '1994-01-01'", "ship_date = date '1994-01-01'"),
+            (
+                "'1969-12-31' <= ship_date",
+                "date '1969-12-31' <= ship_date",
+            ),
+        ] {
+            assert_eq!(
+                bind_order_expr(&catalog, implicit)?,
+                bind_order_expr(&catalog, typed)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_dates_and_unsupported_casts_at_bind_time() -> Result<()> {
         let catalog = date_catalog()?;
 
@@ -511,7 +539,8 @@ mod tests {
             "cast('1994-01-01T12:00:00' as date)",
             "cast(0 as date)",
             "cast(label as date)",
-            "ship_date = '1994-01-01'",
+            "ship_date = label",
+            "ship_date = '1994-02-29'",
         ] {
             assert!(bind_order_expr(&catalog, expr).is_err(), "{expr}");
         }

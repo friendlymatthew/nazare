@@ -6,6 +6,18 @@ SELECT * FROM (SELECT id FROM orders ORDER BY orders.quantity DESC, id LIMIT 3) 
 3
 9
 
+query I
+SELECT id FROM orders WHERE '1994-01-01' <= ship_date AND ship_date <= '1994-12-31'
+ORDER BY id;
+----
+4
+5
+6
+7
+
+statement error invalid DATE
+SELECT id FROM orders WHERE ship_date = '1994-02-30';
+
 statement error position out of range
 SELECT id FROM orders ORDER BY quantity, 2;
 
