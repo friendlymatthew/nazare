@@ -1,3 +1,17 @@
+# Hidden sort keys are available for ordering but absent from SELECT *.
+query I
+SELECT * FROM (SELECT id FROM orders ORDER BY orders.quantity DESC, id LIMIT 3) ranked;
+----
+6
+3
+9
+
+statement error position out of range
+SELECT id FROM orders ORDER BY quantity, 2;
+
+statement error unknown column
+SELECT quantity FROM (SELECT id FROM orders ORDER BY quantity) page;
+
 # A sort-only aggregate is not exposed to outer queries.
 query I
 SELECT * FROM (SELECT quantity FROM orders GROUP BY quantity

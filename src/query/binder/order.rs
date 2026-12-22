@@ -39,7 +39,7 @@ impl Binder<'_> {
                     )));
             }
         }
-        let plan = self.try_bind_select(&expanded)?;
+        let mut plan = self.try_bind_select(&expanded)?;
         let mut visible = Vec::new();
         let _ = plan.visit_outputs(&mut |f| {
             visible.push(f.clone());
@@ -49,7 +49,7 @@ impl Binder<'_> {
             .len()
             .checked_sub(expanded.projection.len() - select.projection.len())
             .context("invalid order by projection")?;
-        let hidden = visible_count != visible.len();
+        let mut hidden = visible_count != visible.len();
         let selected = &visible[..visible_count];
         let mut result = Vec::with_capacity(keys.len());
         for key in keys {
@@ -75,7 +75,7 @@ impl Binder<'_> {
                         ensure!(matches.next().is_none(), "ambiguous column {name}");
                         field.id
                     } else {
-                        Self::source_key(&plan, expr)?
+                        self.source_key(&mut plan, expr, &mut hidden)?
                     }
                 }
                 ast::Expr::Function(call) => {
@@ -83,7 +83,7 @@ impl Binder<'_> {
                         find_call(&expanded.projection, call).context("missing aggregate key")?;
                     visible.get(index).context("missing aggregate output")?.id
                 }
-                _ => Self::source_key(&plan, expr)?,
+                _ => self.source_key(&mut plan, expr, &mut hidden)?,
             };
             result.push(OrderKey { column, descending });
         }
@@ -107,7 +107,12 @@ impl Binder<'_> {
         Ok((ordered, Some(assignments)))
     }
 
-    fn source_key(plan: &LogicalPlan, expr: &ast::Expr) -> Result<ColumnId> {
+    fn source_key(
+        &mut self,
+        plan: &mut LogicalPlan,
+        expr: &ast::Expr,
+        hidden: &mut bool,
+    ) -> Result<ColumnId> {
         match plan {
             LogicalPlan::Projection { input, assignments } => {
                 let field = column_expr(input, expr)?;
@@ -115,7 +120,16 @@ impl Binder<'_> {
                 if let Some(a) = assignments.iter().find(|a| a.expr == value) {
                     return Ok(a.output.id);
                 }
-                bail!("order by requires an output column")
+                let id = self.try_allocate_column_id()?;
+                assignments.push(Assignment {
+                    output: LogicalField {
+                        id,
+                        field_ref: field.field_ref.clone(),
+                    },
+                    expr: value,
+                });
+                *hidden = true;
+                Ok(id)
             }
             LogicalPlan::Aggregate { input, outputs, .. } => {
                 let source = column_expr(input, expr)?.id;

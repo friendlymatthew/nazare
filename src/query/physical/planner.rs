@@ -1912,8 +1912,13 @@ mod tests {
         let global = optimize(&catalog, "select count(*) as n from places order by n")?;
         assert_eq!(planner.plan(&global)?.pipelines.len(), 1);
 
+        let hidden = optimize(&catalog, "select city from places order by country")?;
+        let plan = planner.plan(&hidden)?;
+        let schemas = plan.schemas()?;
+        assert_eq!(schemas[plan.root.0].columns.len(), 1);
+        assert_eq!(schemas[plan.root.0].columns[0].field.field_ref.name, "city");
         for sql in [
-            "select city from places order by country",
+            "select city from places order by missing",
             "select city, country as city from places order by city",
             "select city from places order by 0",
             "select city from places order by 2",
