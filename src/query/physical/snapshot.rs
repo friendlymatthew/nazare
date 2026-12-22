@@ -41,6 +41,9 @@ impl Display for PhysicalPlan<'_> {
             }
 
             match &pipeline.output {
+                Output::Page { offset, count, .. } => {
+                    writeln!(f, "  Limit {count} Offset {offset}")?
+                }
                 Output::Limit(n) => writeln!(f, "  Limit {n}")?,
                 Output::Join(j) => {
                     let name = match j.strategy {

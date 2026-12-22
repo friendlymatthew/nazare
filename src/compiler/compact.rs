@@ -7,6 +7,51 @@ use super::{
 };
 use anyhow::{Result, ensure};
 
+/// Shift logical positions through any existing permutation. Only the page
+/// needs new indices, while column data remains in physical row order.
+pub(super) fn page(
+    compiler: &mut Compiler<'_>,
+    grid: crate::query::physical::Grid,
+    offset: u32,
+    limit: u32,
+) -> Result<Relation> {
+    let input = compiler.context.input;
+    let mut kernel = KernelBuilder::new(grid)?;
+    let n = match input.rows.count {
+        RowCount::Known(n) => kernel.parameter(n.try_into()?),
+        RowCount::Computed(_) => kernel.live_count(input.rows.count)?,
+    };
+    let skip = kernel.parameter(offset);
+    let take = kernel.parameter(limit);
+    let count = compiler.scratch(4);
+    let indices = compiler.scratch(grid.rows as u64 * 4);
+    let size = kernel.bind(count, Access::ReadWrite)?;
+    let dst = kernel.bind(indices, Access::ReadWrite)?;
+    let source = match input.rows.indices {
+        Some(ids) => format!("{}[pos]", kernel.bind(ids, Access::Read)?),
+        None => "pos".to_owned(),
+    };
+    kernel.emit(format_args!(
+        "
+        let length = min({take}, {n} - min({n}, {skip}));
+        if row == 0u {{ {size}[0] = length; }}
+        if row < length {{
+            let pos = row + {skip};
+            {dst}[row] = {source};
+        }}"
+    ));
+    compiler.dispatches.push(kernel.finish()?);
+    Ok(Relation {
+        columns: input.columns.clone(),
+        rows: Rows {
+            capacity: input.rows.capacity,
+            count: RowCount::Computed(count),
+            indices: Some(indices),
+            source_count: Some(input.rows.physical_count()),
+        },
+    })
+}
+
 /// Stable selection composes the incoming row map without moving column data.
 pub(super) fn filter(
     compiler: &mut Compiler<'_>,

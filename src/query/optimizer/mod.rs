@@ -164,7 +164,12 @@ fn prune_columns(plan: LogicalPlan, required: &mut RequiredColumns, ordered: boo
                 keys,
             }
         }
-        Limit { input, count } => Limit {
+        Limit {
+            input,
+            count,
+            offset,
+        } => Limit {
+            offset,
             input: Box::new(prune_columns(*input, required, true)),
             count,
         },

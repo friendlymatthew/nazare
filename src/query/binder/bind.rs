@@ -107,20 +107,30 @@ impl<'a> Binder<'a> {
             bail!("expected a simple select query")
         };
 
+        fn bound(expr: &ast::Expr) -> Result<u32> {
+            if let ast::Expr::Value(v) = expr
+                && let ast::Value::Number(n, false) = &v.value
+            {
+                return n
+                    .parse()
+                    .context("expected nonnegative 32-bit limit or offset");
+            }
+            bail!("unsupported limit or offset")
+        }
         let limit = match &query.limit_clause {
             None => None,
             Some(ast::LimitClause::LimitOffset {
-                limit: Some(ast::Expr::Value(v)),
-                offset: None,
+                limit,
+                offset,
                 limit_by,
             }) if limit_by.is_empty() => {
-                let ast::Value::Number(n, false) = &v.value else {
-                    bail!("expected integer limit")
-                };
-                Some(
-                    n.parse::<u32>()
-                        .context("expected nonnegative 32-bit limit")?,
-                )
+                let count = limit.as_ref().map(bound).transpose()?.unwrap_or(u32::MAX);
+                let offset = offset
+                    .as_ref()
+                    .map(|o| bound(&o.value))
+                    .transpose()?
+                    .unwrap_or(0);
+                Some((count, offset))
             }
             _ => bail!("unsupported limit or offset"),
         };
@@ -128,10 +138,11 @@ impl<'a> Binder<'a> {
             Some(order) => self.bind_order(select, order)?,
             None => (self.try_bind_select(select)?, None),
         };
-        if let Some(count) = limit {
+        if let Some((count, offset)) = limit {
             input = LogicalPlan::Limit {
                 input: Box::new(input),
                 count,
+                offset,
             };
         }
         if let Some(assignments) = projection {
@@ -610,7 +621,7 @@ mod tests {
         for sql in [
             "select distinct x from t",
             "select x from t having true",
-            "select x from t limit 1 offset 1",
+            "select x from t limit 1 offset -1",
             "select x from t tablesample bernoulli (10)",
         ] {
             let error = Binder::new(&catalog).try_bind(&parse(sql)).unwrap_err();

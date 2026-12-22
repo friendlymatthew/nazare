@@ -276,6 +276,7 @@ impl<'a> Pipeline<'a> {
             | Output::DirectJoinAggregate { .. }
             | Output::OrderedJoinAggregate { .. }
             | Output::Limit(_)
+            | Output::Page { .. }
             | Output::TopK(_) => {
                 bail!("expected intermediate input")
             }

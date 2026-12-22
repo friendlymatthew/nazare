@@ -293,7 +293,9 @@ fn compile_into(
             // An indexed LIMIT retains physical capacity for the other columns.
             // Deferred text only needs space for the logical result prefix.
             let text_rows = match pipeline.output {
-                Output::Limit(n) => result.rows.capacity.min(n as usize),
+                Output::Limit(n) | Output::Page { count: n, .. } => {
+                    result.rows.capacity.min(n as usize)
+                }
                 _ => result.rows.capacity,
             };
             for text in &plan.late_text {
@@ -422,6 +424,11 @@ impl<'a> Compiler<'a> {
                 unreachable!("handled with both inputs")
             }
             Output::TopK(top) => order::top_k(self, input, top),
+            Output::Page {
+                grid,
+                offset,
+                count,
+            } => super::compact::page(self, *grid, *offset, *count),
             Output::Limit(limit) => {
                 let mut rows = input.rows;
                 if rows.indices.is_some() {

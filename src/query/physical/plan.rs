@@ -54,6 +54,11 @@ pub struct PhysicalColumn<'a> {
 #[derive(Debug)]
 pub enum Output<'a> {
     Limit(u32),
+    Page {
+        offset: u32,
+        count: u32,
+        grid: super::Grid,
+    },
     TopK(super::TopKSchedule),
     /// The pipeline input is the probe side. Semi-joins only store membership.
     Join(JoinPlan<'a>),

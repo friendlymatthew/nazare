@@ -401,7 +401,23 @@ impl<'a> PhysicalPlanner<'a> {
                 rows.predicates.push(predicate);
             }
             let output = match stage {
-                LogicalPlan::Limit { count, .. } => Output::Limit(*count),
+                LogicalPlan::Limit {
+                    count, offset: 0, ..
+                } => Output::Limit(*count),
+                LogicalPlan::Limit { count, offset, .. } => {
+                    let context = rows.context(self.limits)?;
+                    let grid = super::Grid::block(schema.capacity.min(*count as usize).max(1));
+                    context.check_words(grid.rows)?;
+                    ensure!(
+                        3 + context.row_bindings() <= self.limits.max_storage_bindings,
+                        "insufficient storage bindings for offset"
+                    );
+                    Output::Page {
+                        grid,
+                        count: *count,
+                        offset: *offset,
+                    }
+                }
                 LogicalPlan::Filter { .. } => {
                     let grid = rows.context(self.limits)?.filter_grid(&rows.predicates)?;
                     Output::Filter {
@@ -413,13 +429,17 @@ impl<'a> PhysicalPlanner<'a> {
                     let Some(schedule) = schema.schedule_order(keys, self.limits)? else {
                         continue;
                     };
-                    if let Some(LogicalPlan::Limit { count, .. }) = stages.peek()
-                        && let Some(strategy) = schema.top_k_strategy(&schedule, *count)
+                    if let Some(LogicalPlan::Limit { count, offset, .. }) = stages.peek()
+                        && let Some(limit) = count.checked_add(*offset)
+                        && *count != 0
+                        && let Some(strategy) = schema.top_k_strategy(&schedule, limit)
                         // Gather needs parameters, winners and a source/destination pair.
                         && self.limits.max_storage_bindings >= 4 + usize::from(schema.computed) + usize::from(schema.indexed)
                     {
-                        let limit = *count;
-                        stages.next();
+                        // Top-K supplies the ordered prefix. Keep the page stage to skip its first rows.
+                        if *offset == 0 {
+                            stages.next();
+                        }
                         Output::TopK(super::TopKSchedule {
                             order: schedule,
                             strategy,

@@ -1,10 +1,60 @@
+# Skip across a group boundary. Resolve the aggregate even with a SELECT alias.
+query II
+SELECT quantity, count(*) AS n FROM orders GROUP BY quantity
+ORDER BY COUNT(*) DESC, quantity LIMIT 2 OFFSET 1;
+----
+0 1
+1 1
+
 # Hidden sort keys are available for ordering but absent from SELECT *.
 query I
-SELECT * FROM (SELECT id FROM orders ORDER BY orders.quantity DESC, id LIMIT 3) ranked;
+SELECT * FROM (SELECT id FROM orders ORDER BY orders.quantity DESC, id LIMIT 2 OFFSET 1) ranked;
 ----
-6
 3
 9
+
+# Full sort with a hidden key and a tie that crosses the page boundary.
+query I
+SELECT id FROM orders ORDER BY quantity DESC, id LIMIT 4 OFFSET 5;
+----
+7
+10
+1
+8
+
+# OFFSET follows filtering and composes with an earlier permutation.
+query I
+SELECT id FROM (SELECT id FROM orders ORDER BY id DESC LIMIT 7 OFFSET 1) page
+WHERE id < 8 ORDER BY id LIMIT 2 OFFSET 2;
+----
+5
+6
+
+query I
+SELECT id FROM orders WHERE id <= 3 ORDER BY id DESC LIMIT 2 OFFSET 2;
+----
+1
+
+query I
+SELECT id FROM orders ORDER BY id OFFSET 8;
+----
+9
+10
+
+query I
+SELECT COUNT(*) FROM (SELECT id FROM orders LIMIT 0 OFFSET 1) page;
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT id FROM orders ORDER BY id LIMIT 1 OFFSET 10) page;
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT id FROM orders ORDER BY id LIMIT 10 OFFSET 4294967295) page;
+----
+0
 
 query I
 SELECT id FROM orders WHERE '1994-01-01' <= ship_date AND ship_date <= '1994-12-31'
@@ -23,6 +73,9 @@ SELECT id FROM orders ORDER BY quantity, 2;
 
 statement error unknown column
 SELECT quantity FROM (SELECT id FROM orders ORDER BY quantity) page;
+
+statement error limit or offset
+SELECT id FROM orders LIMIT 10 OFFSET -1;
 
 # A sort-only aggregate is not exposed to outer queries.
 query I

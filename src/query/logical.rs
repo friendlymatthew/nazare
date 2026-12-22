@@ -121,6 +121,7 @@ pub enum LogicalPlan {
     Limit {
         input: Box<LogicalPlan>,
         count: u32,
+        offset: u32,
     },
     InnerJoin {
         /// For EXISTS, join against the distinct filtered right keys only.

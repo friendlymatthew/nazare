@@ -84,6 +84,17 @@ impl<'a> Pipeline<'a> {
                     "unexpected intermediate definitions"
                 );
                 match &self.output {
+                    Output::Page { grid, count, .. } => {
+                        ensure!(
+                            *grid == Grid::block(input.capacity.min(*count as usize).max(1)),
+                            "invalid offset grid"
+                        );
+                        RelationSchema {
+                            indexed: true,
+                            computed: true,
+                            ..input.clone()
+                        }
+                    }
                     Output::Limit(n) => RelationSchema {
                         // A permutation can still address the entire physical buffer.
                         capacity: if input.indexed {
