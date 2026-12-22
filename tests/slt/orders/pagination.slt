@@ -1,0 +1,17 @@
+# A sort-only aggregate is not exposed to outer queries.
+query I
+SELECT * FROM (SELECT quantity FROM orders GROUP BY quantity
+ORDER BY SUM(id) DESC, quantity LIMIT 2) ranked;
+----
+10
+9
+
+query II
+SELECT quantity, COUNT(*) AS n FROM orders GROUP BY quantity
+HAVING COUNT(*) >= 1 ORDER BY COUNT(*) DESC, quantity LIMIT 2;
+----
+10 2
+0 1
+
+statement error cannot mix
+SELECT quantity, COUNT(DISTINCT id) FROM orders GROUP BY quantity ORDER BY COUNT(*);

@@ -1,6 +1,6 @@
 use std::{ops::ControlFlow, sync::Arc};
 
-use super::{aggregate, expr::bind_expr, order};
+use super::{aggregate, expr::bind_expr};
 use crate::{
     catalog::Catalog,
     query::{
@@ -124,23 +124,26 @@ impl<'a> Binder<'a> {
             }
             _ => bail!("unsupported limit or offset"),
         };
-        let mut input = self.try_bind_select(select)?;
-        if let Some(order) = &query.order_by {
-            input = LogicalPlan::OrderBy {
-                keys: order::bind_keys(order, &input)?,
-                input: Box::new(input),
-            };
-        }
+        let (mut input, projection) = match &query.order_by {
+            Some(order) => self.bind_order(select, order)?,
+            None => (self.try_bind_select(select)?, None),
+        };
         if let Some(count) = limit {
             input = LogicalPlan::Limit {
                 input: Box::new(input),
                 count,
             };
         }
+        if let Some(assignments) = projection {
+            input = LogicalPlan::Projection {
+                input: Box::new(input),
+                assignments,
+            };
+        }
         Ok(input)
     }
 
-    fn try_bind_select(&mut self, select: &ast::Select) -> Result<LogicalPlan> {
+    pub(super) fn try_bind_select(&mut self, select: &ast::Select) -> Result<LogicalPlan> {
         ensure!(select.distinct.is_none(), "distinct is not supported");
 
         let group = match &select.group_by {
