@@ -108,6 +108,14 @@ fn slt() -> Result<()> {
             values,
         )
     };
+    for (name, value) in [
+        ("safe_square", 46_340),
+        ("wide_square", 50_000),
+        ("max_int", i32::MAX),
+        ("min_int", i32::MIN),
+    ] {
+        catalog.register(name, Table::new([integer("x", &[value])?])?)?;
+    }
     catalog.register(
         "measurements",
         Table::new([
@@ -607,6 +615,62 @@ fn having_compares_wide_decimal_products_exactly() -> Result<()> {
                     .iter()
                     .map(|&k| vec![nazare::ScalarValue::from(k)])
                     .collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU or software adapter"]
+fn checked_arithmetic_observes_live_rows_on_every_execution() -> Result<()> {
+    let gpu = pollster::block_on(GpuContext::try_new())?;
+    let mut catalog = Catalog::default();
+    let field = |kind| Field {
+        name: "x".into(),
+        data_type: DataType::integer(kind, 0),
+    };
+    let signed = Column::upload_fixed(
+        &gpu,
+        field(IntegerType::I32),
+        &[i32::MIN, -46_340, 46_340, i32::MAX],
+    )?;
+    let unsigned = Column::upload_fixed(&gpu, field(IntegerType::U32), &[0, 65_535, u32::MAX])?;
+    catalog.register("s", Table::new([signed])?)?;
+    catalog.register("u", Table::new([unsigned])?)?;
+
+    for sql in [
+        "select sum(x*x) from s where x > 0",
+        "select sum(x+1) from s where x > 0",
+        "select sum(x-1) from s where x < 0",
+        "select sum(x / -1) from s where x < 0",
+        "select sum(x*x) from u where x > 0",
+        "select sum(x+1) from u where x > 0",
+        "select sum(x-1) from u where x = 0",
+    ] {
+        let mut query = prepare(&gpu, &catalog, sql)?;
+        for _ in 0..2 {
+            let error = query.execute().err().expect("expected runtime overflow");
+            assert!(error.to_string().contains("overflow"), "{sql}: {error}");
+        }
+    }
+    for (sql, expected) in [
+        (
+            "select sum(x*x), sum(x+1), sum(x-1), sum(x / -1) from s where x >= -46340 and x <= 46340",
+            ["4294791200", "2", "-2", "0"],
+        ),
+        (
+            "select x*x as square, x+1 as inc, x-1 as dec, x as orig from u where x = 65535",
+            ["4294836225", "65536", "65534", "65535"],
+        ),
+    ] {
+        let mut query = prepare(&gpu, &catalog, sql)?;
+        for _ in 0..2 {
+            let rows = query.execute()?.rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].iter().map(ToString::to_string).collect::<Vec<_>>(),
+                expected
             );
         }
     }

@@ -143,8 +143,7 @@ pub(super) fn build_table(
         plan.lookup.buckets as u64 <= compiler.limits.max_storage_buffer_bytes / 4,
         "join lookup exceeds storage buffer limit"
     );
-    let build_context =
-        PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
+    let build_context = compiler.context.for_build(build);
     let bytes = plan.lookup.buckets as u64 * 4;
     let table = if plan.pair.is_some() {
         let bytes = bytes + 4 + 4 * plan.pair_bitmap_words as u64;
@@ -408,8 +407,7 @@ pub(super) fn compile(
         },
     };
     if capacity == 0 {
-        let build_context =
-            PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
+        let build_context = compiler.context.for_build(build);
         expr::validate(&build_context, &plan.build_predicates)?;
         expr::validate(&compiler.context, &plan.probe_predicates)?;
         match &plan.residuals {

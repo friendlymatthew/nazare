@@ -78,8 +78,7 @@ pub(super) fn bind_arithmetic(left: Expr, op: BinaryOp, right: Expr) -> Result<E
             BinaryOp::Modulo => x.checked_rem(*y),
             _ => unreachable!("expected arithmetic operator"),
         };
-        // Leave overflow to the planner. A scaled product can be widened
-        // inside an aggregate, while unscaled integers can wrap.
+        // Leave overflow to the planner. SUM and AVG can widen a final decimal product.
         if let Some(units) = units {
             return Ok(Expr::Literal(ScalarValue::I32 {
                 units,

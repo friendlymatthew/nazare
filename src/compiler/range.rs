@@ -2,7 +2,7 @@
 //! run. Both expansion and reduction drive lookups from live build rows.
 use super::{
     BufferId, BufferLayout, Relation, Resource,
-    compile::{Compiler, PipelineContext},
+    compile::Compiler,
     expr,
     join::{self, Side},
     kernel::{Access, KernelBuilder},
@@ -42,8 +42,7 @@ pub(super) fn lookup(
     let index = range_index(compiler, join, index_grid)?;
     let mut kernel = KernelBuilder::new(build_grid)?;
     kernel.guard_rows(build.rows.count)?;
-    let context =
-        PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
+    let context = compiler.context.for_build(build);
     if !join.build_predicates.is_empty() {
         let keep = expr::condition(&context, &join.build_predicates, &mut kernel)?;
         kernel.emit(format_args!("if !({keep}) {{ continue; }}"));

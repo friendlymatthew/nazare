@@ -32,6 +32,10 @@ pub struct CompiledPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BufferId(pub usize);
 
+impl BufferId {
+    pub(super) const OVERFLOW: Self = Self(usize::MAX);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resource {
     Existing(RawBuffer),
@@ -55,6 +59,8 @@ pub enum Initialization {
     Zeroed,
     /// Zero before use and check word zero for duplicate composite keys.
     CheckedLookup,
+    /// Zero on every execution and read back with the result.
+    CheckedArithmetic,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -181,6 +187,7 @@ fn pipeline_inputs<'a>(
                 output: Output::Join(range),
                 ..
             } = &plan.pipelines[source.0]
+            && plan.pipelines[source.0].checked.is_empty()
             && range.can_stream_into(join, aggregate, schemas[range.build.0].computed, limits)
         {
             // Read both original inputs directly in the consuming dispatch.
@@ -215,7 +222,22 @@ pub fn compile(plan: &PhysicalPlan<'_>, limits: GpuLimits) -> Result<CompiledPla
         )?);
     }
     let output = compile_into(plan, limits, &inputs, &mut resources, &mut dispatches)?;
-    for dispatch in &dispatches {
+    // Validation and empty schedules can lower expressions without emitting
+    // a dispatch. Allocate one shared error word only for real consumers.
+    let mut overflow = None;
+    for dispatch in &mut dispatches {
+        for binding in &mut dispatch.bindings {
+            if *binding == BufferId::OVERFLOW {
+                *binding = *overflow.get_or_insert_with(|| {
+                    let id = BufferId(resources.len());
+                    resources.push(Resource::Scratch {
+                        byte_len: 4,
+                        initialization: Initialization::CheckedArithmetic,
+                    });
+                    id
+                });
+            }
+        }
         let bindings = dispatch.bindings.len() + usize::from(!dispatch.parameters.is_empty());
         ensure!(
             bindings <= limits.max_storage_bindings,
@@ -262,6 +284,7 @@ fn compile_into(
             Input::Intermediate { pipeline } => relation(*pipeline)?,
         };
         let mut context = PipelineContext::new(input, &pipeline.definitions, inputs);
+        context.checked = &pipeline.checked;
         if let Some(range) = source.expansion {
             context.expansion = Some((relation(range.build)?, range));
         }
@@ -327,6 +350,8 @@ pub(super) struct PipelineContext<'a> {
     pub(super) expansion: Option<(&'a Relation, &'a JoinPlan<'a>)>,
     /// A matched build row is available for residuals and fused aggregates.
     pub(super) build: Option<&'a Relation>,
+    pub(super) guard: &'a str,
+    pub(super) checked: &'a [&'a Expr],
     pub(super) definitions: &'a BTreeMap<ColumnId, &'a Expr>,
 }
 
@@ -340,8 +365,17 @@ impl<'a> PipelineContext<'a> {
             input,
             inputs,
             definitions,
+            guard: "true",
+            checked: &[],
             build: None,
             expansion: None,
+        }
+    }
+
+    pub(super) fn for_build(&self, build: &'a Relation) -> Self {
+        Self {
+            checked: self.checked,
+            ..Self::new(build, self.definitions, self.inputs)
         }
     }
 
@@ -694,6 +728,46 @@ mod tests {
         let error = compile(&plan, gpu.limits()).unwrap_err();
         assert!(error.to_string().contains("temporary"), "{error}");
 
+        Ok(())
+    }
+
+    #[test]
+    fn only_uncertain_integer_operations_bind_an_error_word() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = Field {
+            name: "x".into(),
+            data_type: DataType::integer(IntegerType::I32, 0),
+        };
+        let column = Column::upload_fixed(&gpu, field, &[1i32, 50_000])?;
+        catalog.register("t", Table::new([column])?)?;
+
+        for (sql, expected) in [
+            ("select sum(x*2) from t where x+1 > 1", 0),
+            ("select x*x as square from t where x*x < 10", 1),
+        ] {
+            let plan = compile_sql(&gpu, &catalog, sql)?;
+            let flags = plan
+                .resources
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r,
+                        Resource::Scratch {
+                            byte_len: 4,
+                            initialization: Initialization::CheckedArithmetic
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(flags, expected);
+            assert_eq!(
+                plan.dispatches
+                    .iter()
+                    .any(|d| d.source.contains("checked_mul_i32")),
+                expected == 1
+            );
+        }
         Ok(())
     }
 

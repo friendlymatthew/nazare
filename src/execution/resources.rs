@@ -39,7 +39,7 @@ fn lifetimes(plan: &CompiledPlan) -> Result<Vec<Lifetime>> {
         if matches!(
             resource,
             Resource::Scratch {
-                initialization: Initialization::CheckedLookup,
+                initialization: Initialization::CheckedLookup | Initialization::CheckedArithmetic,
                 ..
             }
         ) {

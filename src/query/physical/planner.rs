@@ -35,6 +35,7 @@ pub(super) struct Rows<'a> {
     pub(super) predicates: Vec<&'a Expr>,
     fields: Vec<&'a LogicalField>,
     columns: HashMap<ColumnId, Binding<'a>>,
+    checked: Vec<&'a Expr>,
     definitions: BTreeMap<ColumnId, &'a Expr>,
 }
 
@@ -62,11 +63,17 @@ impl<'a> Rows<'a> {
             predicates: Vec::new(),
             fields: schema.columns.iter().map(|c| c.field).collect(),
             columns,
+            checked: Vec::new(),
             definitions: BTreeMap::new(),
         }
     }
 
-    pub(super) fn context(&self, limits: GpuLimits) -> Result<SchedulingContext<'_>> {
+    pub(super) fn context(&self, mut limits: GpuLimits) -> Result<SchedulingContext<'_>> {
+        // Checked expressions share one atomic flag, including when wide
+        // projections must be split across multiple dispatches.
+        if !self.checked.is_empty() {
+            limits.max_storage_bindings = limits.max_storage_bindings.saturating_sub(1);
+        }
         if let Some(schema) = &self.intermediate {
             return Ok(SchedulingContext::intermediate(
                 schema,
@@ -118,16 +125,16 @@ impl<'a> Rows<'a> {
         Ok(count)
     }
 
-    pub(super) fn resolve(&mut self, expr: &Expr) -> Result<Option<ColumnDomain>> {
+    pub(super) fn resolve(&mut self, expr: &'a Expr) -> Result<Option<ColumnDomain>> {
         let ExprRange::Word(domain) = self.range(expr)? else {
-            anyhow::bail!("scaled arithmetic may overflow a 32-bit value")
+            anyhow::bail!("integer arithmetic may overflow a 32-bit value")
         };
 
         Ok(domain)
     }
 
     // Only the consumer of the outer expression can accept a wide result.
-    pub(super) fn range(&mut self, expr: &Expr) -> Result<ExprRange> {
+    pub(super) fn range(&mut self, expr: &'a Expr) -> Result<ExprRange> {
         let domain = match expr {
             Expr::Column { id, .. } => {
                 let binding = self.columns.get(id).context("unknown column")?;
@@ -146,7 +153,21 @@ impl<'a> Rows<'a> {
             } => {
                 let a = self.resolve(left)?;
                 let b = self.resolve(right)?;
-                return result_range(*op, *result_type, a, b);
+                let range = result_range(*op, *result_type, a, b)?;
+                if matches!(range, ExprRange::Wide(_)) {
+                    // No arithmetic executes on a known-empty input.
+                    if matches!(self.row_count(), Ok(0)) {
+                        return Ok(ExprRange::Word(None));
+                    }
+                    // The extrema may belong to different rows, or be filtered
+                    // out. Check only evaluated rows and bound successful values
+                    // by the word type, including inside SUM and AVG.
+                    if matches!(result_type, crate::DataType::Integer { scale: 0, .. }) {
+                        self.checked.push(expr);
+                        return Ok(ExprRange::Word(super::expr::integer_bounds(*result_type)));
+                    }
+                }
+                return Ok(range);
             }
             Expr::Unary {
                 op: crate::query::expr::UnaryOp::Year,
@@ -189,6 +210,7 @@ impl<'a> Rows<'a> {
     fn finish(self, output: Output<'a>) -> Pipeline<'a> {
         Pipeline {
             input: self.input,
+            checked: self.checked,
             definitions: self.definitions,
             output,
         }
@@ -201,6 +223,7 @@ impl<'a> Pipeline<'a> {
     pub(super) fn alias(input: Input<'a>, outputs: Vec<ProjectionOutput<'a>>) -> Self {
         Self {
             input,
+            checked: Vec::new(),
             definitions: BTreeMap::new(),
             output: Output::Materialize(ProjectionPlan {
                 outputs,
@@ -306,9 +329,10 @@ impl<'a> PhysicalPlanner<'a> {
             _ => return Ok(None),
         };
         let rows = self.plan_rows(input)?;
-        if !rows
-            .context(self.limits)?
-            .lookup_filter_fits(key, &rows.predicates, true, value)?
+        if !rows.checked.is_empty()
+            || !rows
+                .context(self.limits)?
+                .lookup_filter_fits(key, &rows.predicates, true, value)?
         {
             return Ok(None);
         }
@@ -477,9 +501,14 @@ impl<'a> PhysicalPlanner<'a> {
                         && !expansions.contains(&id.0)
                         && candidate
                             .and_then(|c| c.direct_bindings(&aggregate))
-                            .is_some_and(|n| n <= self.limits.max_storage_bindings);
+                            .is_some_and(|n| {
+                                n + usize::from(
+                                    !rows.checked.is_empty() || !pipelines[id.0].checked.is_empty(),
+                                ) <= self.limits.max_storage_bindings
+                            });
                     if direct || aggregate.ordered_join().is_some() {
                         let mut pipeline = pipelines.pop().unwrap();
+                        pipeline.checked.extend(rows.checked);
                         let Output::Join(join) = pipeline.output else {
                             unreachable!()
                         };
@@ -689,7 +718,9 @@ impl<'a> PhysicalPlanner<'a> {
             .map(|(_, k)| &k.predicate)
             .chain(predicates)
             .collect::<Vec<_>>();
+        let mut checked = Vec::new();
         let mut finish = |mut rows: Rows<'a>, key, build| -> Result<_> {
+            checked.extend_from_slice(&rows.checked);
             let fits = rows.context(self.limits)?.lookup_filter_fits(
                 key,
                 &rows.predicates,
@@ -725,10 +756,12 @@ impl<'a> PhysicalPlanner<'a> {
             for predicate in predicates {
                 pair.resolve(predicate)?;
             }
+            checked.extend(pair.checked);
         }
         // A multi-block scan can amortize a persistent table. Never retain
         // filtered row buffers, intermediate outputs or subquery inputs.
-        let prepare_lookup = pair.is_none()
+        let prepare_lookup = checked.is_empty()
+            && pair.is_none()
             && matches!(pipelines[build.0].input, Input::Scan { row_count, .. } if super::Grid::block(row_count).blocks() > 1)
             && matches!(&pipelines[build.0].output, Output::Materialize(plan) if plan.writes.is_empty())
             && build_predicates.iter().all(|predicate| {
@@ -748,6 +781,7 @@ impl<'a> PhysicalPlanner<'a> {
         )?;
         let pipeline = Pipeline {
             input: Input::Intermediate { pipeline: probe },
+            checked,
             definitions: BTreeMap::new(),
             output: Output::Join(JoinPlan {
                 strategy: JoinStrategy::Direct,
@@ -821,7 +855,10 @@ impl<'a> PhysicalPlanner<'a> {
         // The unfiltered projection aliases the original scan buffers.
         let scan = self.plan_node(input).ok()?;
         let schema = scan.schema(schemas).ok()?;
-        let rows = Rows::intermediate(PipelineId(pipelines.len()), &schema);
+        let mut rows = Rows::intermediate(PipelineId(pipelines.len()), &schema);
+        for predicate in predicates {
+            rows.resolve(predicate).ok()?;
+        }
         let grid = rows
             .context(self.limits)
             .ok()?
@@ -1013,6 +1050,7 @@ impl<'a> PhysicalPlanner<'a> {
             predicates: Vec::new(),
             fields: columns.iter().map(|column| &column.output).collect(),
             columns: bindings,
+            checked: Vec::new(),
             definitions: BTreeMap::new(),
         })
     }
@@ -2013,6 +2051,56 @@ mod tests {
     }
 
     #[test]
+    fn integer_products_must_fit_before_aggregation() -> Result<()> {
+        let gpu = GpuContext::noop();
+        let mut catalog = Catalog::default();
+        let field = |kind| Field {
+            name: "x".into(),
+            data_type: DataType::integer(kind, 0),
+        };
+        for (name, values) in [
+            ("small", &[46_340i32][..]),
+            ("large", &[46_341][..]),
+            ("extremes", &[i32::MIN, i32::MIN][..]),
+        ] {
+            let column = Column::upload_fixed(&gpu, field(IntegerType::I32), values)?;
+            catalog.register(name, Table::new([column])?)?;
+        }
+        let unsigned = Column::upload_fixed(&gpu, field(IntegerType::U32), &[0, u32::MAX])?;
+        catalog.register("uints", Table::new([unsigned])?)?;
+        let planner = PhysicalPlanner::new(&catalog);
+        let logical = optimize(&catalog, "select sum(x*x) from small")?;
+        let plan = planner.plan(&logical)?;
+        assert!(plan.pipelines[0].checked.is_empty());
+        let Output::Aggregate(aggregate) = &plan.pipelines[0].output else {
+            panic!("expected aggregate")
+        };
+        assert!(matches!(
+            aggregate.accumulators.as_slice()[1],
+            Accumulator::Sum(..)
+        ));
+        for sql in [
+            "select sum(x*x) from large",
+            "select avg(x*x) from large",
+            "select sum(x*x) from uints",
+            "select sum(50000*50000) from small",
+            "select x*x as square from large",
+            "select count(*) from large where x*x < 0",
+            "select sum(x*x) from extremes",
+            "select avg(x*x) from extremes",
+            "select x-1 as difference from uints",
+            "select count(*) from uints where x+1 = 0",
+            "select min(x*x) from uints",
+            "select 2147483647+1 as result from small",
+        ] {
+            let logical = optimize(&catalog, sql)?;
+            let plan = planner.plan(&logical)?;
+            assert!(!plan.pipelines[0].checked.is_empty(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn scaled_products_use_absolute_scan_totals_without_assuming_cancellation() -> Result<()> {
         let gpu = GpuContext::noop();
         let mut catalog = Catalog::default();
@@ -2054,7 +2142,7 @@ mod tests {
         let logical = optimize(&catalog, sql)?;
         let error = PhysicalPlanner::new(&catalog).plan(&logical).unwrap_err();
         assert!(
-            error.to_string().contains("scaled sum may overflow"),
+            error.to_string().contains("integer sum may overflow"),
             "{error}"
         );
         Ok(())

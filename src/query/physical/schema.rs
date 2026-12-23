@@ -148,6 +148,14 @@ fn aggregate_schema<'a>(
                 let state = plan.accumulators.as_slice()[id.0];
                 info.nullable = nullable && !state.is_count();
                 info.total = state.is_count() || state.is_sum();
+                // An extremum is drawn from its input column. Preserve its
+                // bounds for arithmetic in the consuming pipeline.
+                if let Accumulator::Min(arg, _) | Accumulator::Max(arg, _) = state
+                    && let crate::query::expr::Expr::Column { id, .. } =
+                        plan.schedule.input().expressions[arg.0]
+                {
+                    info.domain = source(*id).and_then(|column| column.domain);
+                }
                 StorageKind::Shared
             }
             FinalizeExpr::Average { .. } => {

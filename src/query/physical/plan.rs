@@ -26,6 +26,8 @@ pub struct PhysicalPlan<'a> {
 #[derive(Debug)]
 pub struct Pipeline<'a> {
     pub input: Input<'a>,
+    /// Ordinary integer operations whose bounds require a per-row check.
+    pub(crate) checked: Vec<&'a Expr>,
     // earlier projections referenced by other expressions, evaluated inline
     pub(crate) definitions: BTreeMap<ColumnId, &'a Expr>,
     pub output: Output<'a>,

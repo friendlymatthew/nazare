@@ -109,6 +109,45 @@ fn lower(expr: &Expr, context: &PipelineContext<'_>, kernel: &mut KernelBuilder)
             branches,
             otherwise,
         } => {
+            // WGSL select evaluates both operands. Suppress side effects in
+            // inactive CASE arms, including later WHEN tests.
+            if !context.checked.is_empty() {
+                let mut remaining = context.guard.to_owned();
+                let mut arms = Vec::new();
+                for (condition, result) in branches {
+                    let test = lower(
+                        condition,
+                        &PipelineContext {
+                            guard: &remaining,
+                            ..*context
+                        },
+                        kernel,
+                    )?;
+                    let active = format!("({remaining} && {test})");
+                    let yes = lower(
+                        result,
+                        &PipelineContext {
+                            guard: &active,
+                            ..*context
+                        },
+                        kernel,
+                    )?;
+                    remaining = format!("({remaining} && !{test})");
+                    arms.push((test, yes));
+                }
+                let mut value = lower(
+                    otherwise,
+                    &PipelineContext {
+                        guard: &remaining,
+                        ..*context
+                    },
+                    kernel,
+                )?;
+                for (test, yes) in arms.into_iter().rev() {
+                    value = format!("select({value}, {yes}, {test})");
+                }
+                return Ok(value);
+            }
             let mut value = lower(otherwise, context, kernel)?;
             for (condition, result) in branches.iter().rev() {
                 let test = lower(condition, context, kernel)?;
@@ -334,6 +373,10 @@ fn compare_integer(a: vec2u, b: vec2u, is_signed: bool) -> i32 {
             let lhs = lower(left, context, kernel)?;
             let rhs = lower(right, context, kernel)?;
 
+            if context.checked.contains(&expr) {
+                let function = checked_arithmetic(kernel, *op, ty.is_signed_integer())?;
+                return Ok(format!("{function}({lhs}, {rhs}, {})", context.guard));
+            }
             return Ok(format!("({lhs} {token} {rhs})"));
         }
         _ => bail!("unsupported filter expression: {expr:?}"),
@@ -344,4 +387,64 @@ fn compare_integer(a: vec2u, b: vec2u, is_signed: bool) -> i32 {
         ty if ty.is_signed_integer() || ty == DataType::Date => format!("i32({word})"),
         _ => word,
     })
+}
+
+// Keep checks inside the expression, so row guards and short-circuit
+// predicates execute before any atomic store. A failed row can finish with
+// a placeholder value because readback rejects the entire result.
+fn checked_arithmetic(kernel: &mut KernelBuilder, op: BinaryOp, signed: bool) -> Result<String> {
+    use super::{BufferId, kernel::Access};
+    let flag = kernel.bind(BufferId::OVERFLOW, Access::Atomic)?;
+    let ty = if signed { "i32" } else { "u32" };
+    let (name, setup, overflow, value) = match (op, signed) {
+        // Overflow flips the sign of a sum of like signs, or of a
+        // difference of unlike signs. Compute low bits in unsigned words.
+        (BinaryOp::Add, true) => (
+            "add",
+            "let v = i32(u32(a) + u32(b));",
+            "((a ^ v) & (b ^ v)) < 0",
+            "v",
+        ),
+        (BinaryOp::Subtract, true) => (
+            "sub",
+            "let v = i32(u32(a) - u32(b));",
+            "((a ^ b) & (a ^ v)) < 0",
+            "v",
+        ),
+        (BinaryOp::Add, false) => ("add", "let v = a + b;", "v < a", "v"),
+        (BinaryOp::Subtract, false) => ("sub", "", "a < b", "a - b"),
+        (BinaryOp::Multiply, _) => {
+            kernel.include(super::aggregate::WIDE_PRODUCT);
+            if signed {
+                (
+                    "mul",
+                    "let v = wide_product(u32(a), u32(b), true);",
+                    "v.y != select(0u, 0xffffffffu, i32(v.x) < 0)",
+                    "i32(v.x)",
+                )
+            } else {
+                (
+                    "mul",
+                    "let v = wide_product(a, b, false);",
+                    "v.y != 0u",
+                    "v.x",
+                )
+            }
+        }
+        (BinaryOp::Divide, true) => ("div", "", "u32(a) == 0x80000000u && b == -1", "a / b"),
+        _ => bail!("unexpected checked operator {op:?}"),
+    };
+    let function = format!("checked_{name}_{ty}");
+    kernel.include(&format!(
+        "
+fn {function}(a: {ty}, b: {ty}, enabled: bool) -> {ty} {{
+    {setup}
+    if {overflow} {{
+        if enabled {{ atomicStore(&{flag}[0], 1u); }}
+        return {ty}(0);
+    }}
+    return {value};
+}}"
+    ));
+    Ok(function)
 }

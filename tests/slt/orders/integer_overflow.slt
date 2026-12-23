@@ -1,0 +1,109 @@
+query I
+SELECT x*x AS square FROM safe_square;
+----
+2147395600
+
+query I
+SELECT COUNT(*) FROM safe_square WHERE x*x < 0;
+----
+0
+
+statement error overflow
+SELECT x*x AS square FROM wide_square;
+
+statement error overflow
+SELECT COUNT(*) FROM wide_square WHERE x*x < 0;
+
+statement error overflow
+SELECT COUNT(*) FROM max_int WHERE x+1 < 0;
+
+statement error overflow
+SELECT x-1 AS difference FROM min_int;
+
+statement error overflow
+SELECT x / -1 AS quotient FROM min_int;
+
+statement error overflow
+SELECT SUM(x+1) FROM max_int;
+
+statement error overflow
+SELECT MAX(x*x) FROM wide_square;
+
+statement error overflow
+SELECT SUM((x*x)-1) FROM wide_square;
+
+statement error overflow
+SELECT SUM(x*x) FROM wide_square;
+
+statement error overflow
+SELECT AVG(x*x) FROM wide_square;
+
+statement error overflow
+SELECT x, SUM(x*x) FROM wide_square GROUP BY x;
+
+statement error overflow
+SELECT SUM(x*x) FROM min_int;
+
+query IR
+SELECT SUM(x*x), AVG(x*x) FROM safe_square;
+----
+2147395600 2147395600
+
+# The sum can exceed i32 when each individual product fits.
+query I
+SELECT SUM(amount*1) FROM measurements;
+----
+16000000000
+
+# Only rows reaching the expression can overflow.
+query I rowsort
+SELECT amount*amount AS square FROM measurements WHERE owner = 5 OR owner = 6;
+----
+1
+1
+
+query IRII
+SELECT SUM(amount*amount), AVG(amount*amount), MIN(amount*amount), MAX(amount*amount)
+FROM measurements WHERE owner > 3;
+----
+2 1 1 1
+
+query II rowsort
+SELECT owner, SUM(amount*amount) FROM measurements WHERE owner > 3 GROUP BY owner;
+----
+5 1
+6 1
+
+query I
+SELECT COUNT(*) FROM measurements WHERE owner > 3 AND amount*amount > 0;
+----
+2
+
+query I
+SELECT SUM(CASE WHEN owner > 3 THEN amount*amount ELSE 0 END) FROM measurements;
+----
+2
+
+query I
+SELECT SUM(x*x) FROM wide_square WHERE x < 0;
+----
+NULL
+
+query I
+SELECT x+1 AS n FROM max_int WHERE x < 0;
+----
+
+statement error overflow
+SELECT SUM(amount*amount) FROM measurements WHERE owner = 1;
+
+statement error overflow
+SELECT amount*amount AS square FROM measurements WHERE owner = 1;
+
+statement error overflow
+SELECT COUNT(*) FROM measurements WHERE owner = 1 AND amount*amount < 0;
+
+# The minimum and maximum of two columns need not occur on the same row.
+query I
+SELECT SUM(amount*(owner-1)) FROM measurements WHERE owner = 1 OR owner > 3;
+----
+1

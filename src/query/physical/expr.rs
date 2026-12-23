@@ -78,10 +78,10 @@ pub(super) enum ExprRange {
     Wide(ColumnDomain),
 }
 
-impl Rows<'_> {
+impl<'a> Rows<'a> {
     pub(super) fn check_sum_range(
         &mut self,
-        arg: &Expr,
+        arg: &'a Expr,
         domain: ColumnDomain,
         ty: DataType,
     ) -> Result<()> {
@@ -93,14 +93,14 @@ impl Rows<'_> {
         }
         ensure!(
             self.product_fits(arg, bounds.max)?,
-            "scaled sum may overflow a 64-bit value"
+            "integer sum may overflow a 64-bit value"
         );
         Ok(())
     }
 
     // sum |a*b| <= sum |a| * max |b|, in either direction. Divide the
     // remaining budget so even deeply nested products cannot overflow here.
-    fn product_fits(&mut self, expr: &Expr, budget: i128) -> Result<bool> {
+    fn product_fits(&mut self, expr: &'a Expr, budget: i128) -> Result<bool> {
         match expr {
             Expr::Column { id, .. } => Ok(self
                 .scan_abs_sum(*id)
@@ -132,10 +132,14 @@ pub(super) fn result_range(
     left: Option<ColumnDomain>,
     right: Option<ColumnDomain>,
 ) -> Result<ExprRange> {
-    let (Some(bounds), Some(a), Some(b)) = (integer_bounds(ty), left, right) else {
+    let Some(bounds) = integer_bounds(ty) else {
         return Ok(ExprRange::Word(None));
     };
 
+    // Missing statistics cannot prove a word operation safe. Arithmetic
+    // operands have the same integer representation as the result.
+    let a = left.unwrap_or(bounds);
+    let b = right.unwrap_or(bounds);
     let (min, max) = match op {
         BinaryOp::Add => (a.min + b.min, a.max + b.max),
         BinaryOp::Subtract => (a.min - b.max, a.max - b.min),
@@ -168,9 +172,6 @@ pub(super) fn result_range(
 
     Ok(if min >= bounds.min && max <= bounds.max {
         ExprRange::Word(Some(domain))
-    } else if matches!(ty, DataType::Integer { scale: 0, .. }) {
-        // Ordinary integer operations retain their wrapping semantics.
-        ExprRange::Word(Some(bounds))
     } else {
         ExprRange::Wide(domain)
     })

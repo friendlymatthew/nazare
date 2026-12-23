@@ -3,7 +3,7 @@
 use super::{AccumulatorLayout, emit_expressions, finalize};
 use crate::compiler::{
     AggregateKey, BufferLayout, OutputColumn, Relation, RowCount,
-    compile::{Compiler, PipelineContext},
+    compile::Compiler,
     expr,
     kernel::{Access, KernelBuilder},
     range,
@@ -31,8 +31,7 @@ pub(in crate::compiler) fn ordered_join(
     let capacity = group.capacity;
     let layout = AccumulatorLayout::new(plan);
     let (mut kernel, run) = range::lookup(compiler, build, join, group.index, group.reduce)?;
-    let context =
-        PipelineContext::new(build, compiler.context.definitions, compiler.context.inputs);
+    let context = compiler.context.for_build(build);
     let width = layout.width;
     kernel.emit(format_args!("var acc: array<u32, {width}>;"));
     run.begin(&mut kernel);

@@ -40,7 +40,7 @@ pub struct PreparedQuery<'a> {
     kernels: Vec<Kernel>,
     resources: Resources<'a>,
     output: Relation,
-    checks: Vec<usize>,
+    checks: Vec<(usize, &'static str)>,
     // known results read data immediately, filtered results read counts first
     first_read: Option<Readback>,
     cached: Option<CachedReadback>,
@@ -56,14 +56,18 @@ impl<'a> PreparedQuery<'a> {
             .iter()
             .enumerate()
             .filter_map(|(id, resource)| {
-                matches!(
-                    resource,
-                    crate::compiler::Resource::Scratch {
-                        initialization: crate::compiler::Initialization::CheckedLookup,
-                        ..
+                use crate::compiler::{Initialization, Resource};
+                let Resource::Scratch { initialization, .. } = resource else {
+                    return None;
+                };
+                let message = match initialization {
+                    Initialization::CheckedLookup => "composite join requires unique build pairs",
+                    Initialization::CheckedArithmetic => {
+                        "integer overflow: value out of range for 32-bit integer"
                     }
-                )
-                .then_some(id)
+                    _ => return None,
+                };
+                Some((id, message))
             })
             .collect();
         let mut indexes = Vec::new();
@@ -99,14 +103,16 @@ impl<'a> PreparedQuery<'a> {
         }
 
         let first_read = match plan.output.row_count() {
-            RowCount::Known(0) => None,
-            RowCount::Known(_) if plan.output.buffers().next().is_none() => None,
+            RowCount::Known(0) if checks.is_empty() => None,
+            RowCount::Known(_) if checks.is_empty() && plan.output.buffers().next().is_none() => {
+                None
+            }
             RowCount::Known(rows) => {
                 let ranges = output_ranges(&plan.output, rows, |_| None);
                 Some(Readback::new(
                     gpu,
                     buffers,
-                    ranges.chain(checks.iter().map(|&id| (id, Some(4)))),
+                    ranges.chain(checks.iter().map(|&(id, _)| (id, Some(4)))),
                 )?)
             }
             RowCount::Computed(id) => {
@@ -117,7 +123,7 @@ impl<'a> PreparedQuery<'a> {
                 let sizes = std::iter::once(id.0)
                     .chain(source)
                     .chain(byte_counts(&plan.output))
-                    .chain(checks.iter().copied());
+                    .chain(checks.iter().map(|&(id, _)| id));
                 Some(Readback::new(gpu, buffers, sizes.map(|id| (id, Some(4))))?)
             }
         };
@@ -148,11 +154,8 @@ impl<'a> PreparedQuery<'a> {
         let submission = gpu::submit(gpu, &self.kernels, &self.resources.clear, first);
 
         let check = |words: &[u32]| -> Result<()> {
-            for &id in &self.checks {
-                anyhow::ensure!(
-                    first.words(words, id)[0] == 0,
-                    "composite join requires unique build pairs"
-                );
+            for &(id, message) in &self.checks {
+                anyhow::ensure!(first.words(words, id)[0] == 0, "{message}");
             }
             Ok(())
         };

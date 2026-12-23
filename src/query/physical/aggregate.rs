@@ -186,7 +186,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
             ) = (&**left, &**right)
             && matches!(arg.data_type(), DataType::Integer { scale: 1.., .. })
         {
-            let mut product = |value: &Expr| -> Result<_> {
+            let mut product = |value: &'a Expr| -> Result<_> {
                 match self.rows.range(value)? {
                     ExprRange::Word(Some(d)) | ExprRange::Wide(d) => Ok(d),
                     ExprRange::Word(None) => bail!("unbounded decimal product"),
@@ -217,7 +217,7 @@ impl<'rows, 'a> AggregatePlanner<'rows, 'a> {
             ..
         } = arg
         else {
-            bail!("scaled arithmetic may overflow a 32-bit value")
+            bail!("integer arithmetic may overflow a 32-bit value")
         };
 
         self.rows.check_sum_range(arg, domain, data_type)?;
