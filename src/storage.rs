@@ -18,6 +18,45 @@ pub struct Field {
 
 pub type FieldRef = Arc<Field>;
 
+/// creates a field with an optional decimal scale for integer types.
+///
+/// ```
+/// use nazare::{field, DataType, IntegerType};
+///
+/// let id = field!(id: i32);
+/// assert_eq!(id.name, "id");
+/// assert_eq!(id.data_type, DataType::integer(IntegerType::I32, 0));
+///
+/// let price = field!("unit price": i64, 2);
+/// assert_eq!(price.name, "unit price");
+/// assert_eq!(price.data_type, DataType::integer(IntegerType::I64, 2));
+/// assert_eq!(field!(created_at: timestamp).data_type, DataType::Timestamp);
+/// ```
+#[macro_export]
+macro_rules! field {
+    ($name:tt : $ty:ident $(, $scale:expr)? $(,)?) => {
+        $crate::storage::Field {
+            name: $crate::field!(@name $name).into(),
+            data_type: $crate::field!(@type $ty $(, $scale)?),
+        }
+    };
+    (@name $name:ident) => { stringify!($name) };
+    (@name $name:literal) => { $name };
+    (@type f64) => { $crate::DataType::Float64 };
+    (@type bool) => { $crate::DataType::Boolean };
+    (@type date) => { $crate::DataType::Date };
+    (@type timestamp) => { $crate::DataType::Timestamp };
+    (@type utf8) => { $crate::DataType::Utf8 };
+    (@type $ty:ident) => { $crate::field!(@type $ty, 0) };
+    (@type $ty:ident, $scale:expr) => {
+        $crate::DataType::integer($crate::field!(@integer $ty), $scale)
+    };
+    (@integer i32) => { $crate::IntegerType::I32 };
+    (@integer u32) => { $crate::IntegerType::U32 };
+    (@integer i64) => { $crate::IntegerType::I64 };
+    (@integer u64) => { $crate::IntegerType::U64 };
+}
+
 #[derive(Debug)]
 pub struct PackedBuffer {
     words: Buffer<u32>,
