@@ -20,10 +20,14 @@ fn main() -> anyhow::Result<()> {
 
     let out = db.query("SELECT name, birthday, created_at FROM users WHERE id > 1")?;
 
-    for row in out.iter() {
-        let name = row.by_name("name");
-        println!("{name:?}");
-    }
+    let [names, _birthday, _created_at] = out.columns() else {
+        panic!("something went wrong here");
+    };
+
+    let names = names.to_vec::<&str>()?;
+
+    println!("{names:?}");
+    assert_eq!(names, vec!["Bob", "Charlie"]);
 
     Ok(())
 }

@@ -1,11 +1,16 @@
 use crate::{DataType, IntegerType};
-use jiff::{Span, civil::Date};
+use anyhow::{Context, Result, anyhow};
+use jiff::{Span, Timestamp, civil::Date};
 use std::fmt;
 
 const UNIX_EPOCH: Date = Date::constant(1970, 1, 1);
 
 pub(crate) fn epoch_days(date: Date) -> i32 {
     (date - UNIX_EPOCH).get_days()
+}
+
+fn from_epoch_days(days: i32) -> Result<Date, jiff::Error> {
+    UNIX_EPOCH.checked_add(Span::new().try_days(days)?)
 }
 
 pub type ScalarValue = Scalar<String>;
@@ -45,6 +50,16 @@ impl<S> Scalar<S> {
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null(_))
     }
+
+    fn cast_error<T>(&self) -> anyhow::Error {
+        let target = std::any::type_name::<T>();
+
+        if self.is_null() {
+            anyhow!("cannot convert NULL to {target}")
+        } else {
+            anyhow!("cannot convert {:?} to {target}", self.data_type())
+        }
+    }
 }
 
 impl From<ScalarRef<'_>> for ScalarValue {
@@ -64,20 +79,102 @@ impl From<ScalarRef<'_>> for ScalarValue {
     }
 }
 
-macro_rules! from_integer {
+macro_rules! integer_conversions {
     ($ty:ty, $variant:ident) => {
         impl From<$ty> for ScalarValue {
             fn from(units: $ty) -> Self {
                 Self::$variant { units, scale: 0 }
             }
         }
+
+        impl<S> TryFrom<Scalar<S>> for $ty {
+            type Error = anyhow::Error;
+
+            fn try_from(value: Scalar<S>) -> Result<Self> {
+                let n = match value {
+                    Scalar::I32 { units, scale: 0 } => i128::from(units),
+                    Scalar::U32 { units, scale: 0 } => i128::from(units),
+                    Scalar::I64 { units, scale: 0 } => i128::from(units),
+                    Scalar::U64 { units, scale: 0 } => i128::from(units),
+                    _ => return Err(value.cast_error::<Self>()),
+                };
+                Self::try_from(n)
+                    .with_context(|| format!("{n} is out of range for {}", stringify!($ty)))
+            }
+        }
     };
 }
 
-from_integer!(i32, I32);
-from_integer!(u32, U32);
-from_integer!(i64, I64);
-from_integer!(u64, U64);
+integer_conversions!(i32, I32);
+integer_conversions!(u32, U32);
+integer_conversions!(i64, I64);
+integer_conversions!(u64, U64);
+
+impl<S> TryFrom<Scalar<S>> for bool {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Scalar<S>) -> Result<Self> {
+        match value {
+            Scalar::Boolean(v) => Ok(v),
+            _ => Err(value.cast_error::<Self>()),
+        }
+    }
+}
+
+impl<S> TryFrom<Scalar<S>> for f64 {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Scalar<S>) -> Result<Self> {
+        match value {
+            Scalar::F64(v) => Ok(v),
+            _ => Err(value.cast_error::<Self>()),
+        }
+    }
+}
+
+impl<S> TryFrom<Scalar<S>> for Date {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Scalar<S>) -> Result<Self> {
+        match value {
+            Scalar::Date(days) => Ok(from_epoch_days(days)?),
+            _ => Err(value.cast_error::<Self>()),
+        }
+    }
+}
+
+impl<S> TryFrom<Scalar<S>> for Timestamp {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Scalar<S>) -> Result<Self> {
+        match value {
+            Scalar::Timestamp(micros) => Ok(Self::from_microsecond(micros)?),
+            _ => Err(value.cast_error::<Self>()),
+        }
+    }
+}
+
+impl<'a> TryFrom<ScalarRef<'a>> for &'a str {
+    type Error = anyhow::Error;
+
+    fn try_from(value: ScalarRef<'a>) -> Result<Self> {
+        match value {
+            Scalar::Utf8(text) => Ok(text),
+            _ => Err(value.cast_error::<Self>()),
+        }
+    }
+}
+
+impl<S: Into<String>> TryFrom<Scalar<S>> for String {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Scalar<S>) -> Result<Self> {
+        match value {
+            Scalar::Utf8(text) => Ok(text.into()),
+            _ => Err(value.cast_error::<Self>()),
+        }
+    }
+}
 
 impl From<bool> for ScalarValue {
     fn from(value: bool) -> Self {
@@ -114,11 +211,7 @@ impl<S: AsRef<str>> fmt::Display for Scalar<S> {
             Self::I64 { units, scale } => (i128::from(*units), *scale),
             Self::U64 { units, scale } => (i128::from(*units), *scale),
             Self::Date(days) => {
-                let date = Span::new()
-                    .try_days(*days)
-                    .and_then(|span| UNIX_EPOCH.checked_add(span));
-
-                return match date {
+                return match from_epoch_days(*days) {
                     Ok(date) => date.fmt(f),
                     Err(_) => days.fmt(f),
                 };
@@ -156,6 +249,54 @@ impl<S: AsRef<str>> fmt::Display for Scalar<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn casts_check_integer_range_and_scale() -> Result<()> {
+        let id: u64 = ScalarValue::from(42i32).try_into()?;
+        assert_eq!(id, 42);
+        let small = ScalarRef::U64 {
+            units: 123,
+            scale: 0,
+        };
+        assert_eq!(i32::try_from(small)?, 123);
+        assert!(u32::try_from(ScalarValue::from(-1i64)).is_err());
+        assert!(i64::try_from(ScalarValue::from(u64::MAX)).is_err());
+        assert!(
+            i64::try_from(ScalarRef::I64 {
+                units: 123,
+                scale: 2
+            })
+            .is_err()
+        );
+        assert!(<&str>::try_from(ScalarRef::Null(DataType::Utf8)).is_err());
+        assert!(i32::try_from(ScalarRef::Boolean(true)).is_err());
+        assert!(bool::try_from(ScalarValue::from(true))?);
+        assert_eq!(f64::try_from(ScalarRef::F64(1.5))?, 1.5);
+        Ok(())
+    }
+
+    #[test]
+    fn casts_borrow_or_move_text_without_copying() -> Result<()> {
+        let text = String::from("東京");
+        let ptr = text.as_ptr();
+        let borrowed = ScalarRef::Utf8(&text);
+        assert_eq!(<&str>::try_from(borrowed)?.as_ptr(), ptr);
+        assert_eq!(String::try_from(borrowed)?, text);
+        let owned: String = ScalarValue::from(text).try_into()?;
+        assert_eq!(owned.as_ptr(), ptr);
+        Ok(())
+    }
+
+    #[test]
+    fn casts_temporal_values_to_jiff() -> Result<()> {
+        let date = Date::constant(1969, 12, 31);
+        assert_eq!(Date::try_from(ScalarValue::from(date))?, date);
+        let timestamp: Timestamp = ScalarRef::Timestamp(-1).try_into()?;
+        assert_eq!(timestamp.as_microsecond(), -1);
+        assert!(Timestamp::try_from(ScalarRef::Timestamp(i64::MAX)).is_err());
+        assert!(Date::try_from(ScalarValue::Date(i32::MAX)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn integer_conversions_preserve_width_and_signedness() {

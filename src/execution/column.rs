@@ -74,6 +74,19 @@ impl ResultColumn {
         (0..self.len()).map(|i| self.value(i))
     }
 
+    /// Convert the column in result order, stopping at the first conversion error.
+    /// Use `to_vec::<&str>()` to borrow the text or `to_vec::<String>()` to copy it.
+    pub fn to_vec<'a, T>(&'a self) -> Result<Vec<T>, T::Error>
+    where
+        T: TryFrom<ScalarRef<'a>>,
+    {
+        let mut values = Vec::with_capacity(self.len());
+        for cell in self.iter() {
+            values.push(cell.try_into()?);
+        }
+        Ok(values)
+    }
+
     pub(super) fn value(&self, i: usize) -> ScalarRef<'_> {
         let ty = self.field.data_type;
         if self.is_null(i) {
@@ -220,5 +233,46 @@ impl<'a> IntoIterator for &'a QueryResult {
     type IntoIter = Rows<'a>;
     fn into_iter(self) -> Rows<'a> {
         self.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field;
+
+    #[test]
+    fn to_vec_can_borrow_text_or_copy_it() -> anyhow::Result<()> {
+        let column = ResultColumn {
+            field: field!(name: utf8).into(),
+            data: ColumnData::Utf8 {
+                offsets: vec![0, 3, 9],
+                values: "Bob東京".into(),
+            },
+            nulls: vec![],
+        };
+        let names = column.to_vec::<&str>()?;
+        assert_eq!(names, ["Bob", "東京"]);
+        let ColumnData::Utf8 { values, .. } = column.data() else {
+            unreachable!()
+        };
+        assert_eq!(names[0].as_ptr(), values.as_ptr());
+        assert_eq!(column.to_vec::<String>()?, names);
+        assert!(column.to_vec::<u32>().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn to_vec_checks_range_and_nulls() -> anyhow::Result<()> {
+        let mut column = ResultColumn {
+            field: field!(id: i32).into(),
+            data: ColumnData::I32(vec![1, -2]),
+            nulls: vec![],
+        };
+        assert_eq!(column.to_vec::<i64>()?, [1, -2]);
+        assert!(column.to_vec::<u32>().is_err());
+        column.nulls.push(2);
+        assert!(column.to_vec::<i32>().is_err());
+        Ok(())
     }
 }
