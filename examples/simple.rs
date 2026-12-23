@@ -19,7 +19,11 @@ fn main() -> anyhow::Result<()> {
     db.try_register("users", users)?;
 
     let out = db.query("SELECT name, birthday, created_at FROM users WHERE id > 1")?;
-    dbg!(&out);
+
+    for row in out.iter() {
+        let name = row.by_name("name");
+        println!("{name:?}");
+    }
 
     Ok(())
 }

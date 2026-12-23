@@ -569,10 +569,10 @@ mod tests {
             let local = compile(&gpu, &catalog, GroupStrategy::Auto, &sql)?;
             assert!(!direct.dispatches[0].source.contains("workgroupBarrier()"));
             assert!(local.dispatches[0].source.contains("workgroupBarrier()"));
-            let expected = PreparedQuery::new(&gpu, direct)?.execute()?.rows;
+            let expected = PreparedQuery::new(&gpu, direct)?.execute()?.to_rows();
             let mut query = PreparedQuery::new(&gpu, local)?;
             for _ in 0..3 {
-                assert_eq!(query.execute()?.rows, expected, "{sql}");
+                assert_eq!(query.execute()?.to_rows(), expected, "{sql}");
             }
         }
         Ok(())
@@ -699,12 +699,12 @@ mod tests {
         let plan = compile(&gpu, &catalog, GroupStrategy::Auto, WIDE_SUMS)?;
         let global = PreparedQuery::new(&gpu, plan)?.execute()?;
 
-        assert_eq!(global.rows, [expected(a + b, 500)]);
+        assert_eq!(global.to_rows(), [expected(a + b, 500)]);
 
         for strategy in STRATEGIES {
             let sql = format!("{WIDE_SUMS} group by k");
             let plan = compile(&gpu, &catalog, strategy, &sql)?;
-            let rows = PreparedQuery::new(&gpu, plan)?.execute()?.rows;
+            let rows = PreparedQuery::new(&gpu, plan)?.execute()?.to_rows();
 
             assert_eq!(rows.len(), 2);
             assert!(rows.contains(&expected(a, 300)), "{strategy:?}: {rows:?}");
@@ -729,7 +729,7 @@ mod tests {
 
         let sql = "select sum(price * price) from items";
         let plan = compile(&gpu, &catalog, GroupStrategy::Auto, sql)?;
-        let rows = PreparedQuery::new(&gpu, plan)?.execute()?.rows;
+        let rows = PreparedQuery::new(&gpu, plan)?.execute()?.to_rows();
 
         assert_eq!(
             rows,
@@ -769,7 +769,10 @@ mod tests {
                 );
                 let plan = compile(&gpu, &catalog, strategy, &sql)?;
                 let result = PreparedQuery::new(&gpu, plan)?.execute()?;
-                let labels: Vec<_> = result.rows.iter().map(|r| r[0].clone()).collect();
+                let labels: Vec<_> = result.columns()[0]
+                    .iter()
+                    .map(crate::ScalarValue::from)
+                    .collect();
 
                 assert_eq!(
                     labels,
@@ -804,7 +807,7 @@ mod tests {
         for strategy in STRATEGIES {
             let mut query = PreparedQuery::new(&gpu, compile(&gpu, &catalog, strategy, QUERY)?)?;
             for _ in 0..2 {
-                let rows = query.execute()?.rows;
+                let rows = query.execute()?.to_rows();
 
                 assert_eq!(rows.len(), 3, "{strategy:?}: {rows:?}");
 
@@ -843,7 +846,7 @@ mod tests {
 
         for strategy in STRATEGIES {
             let mut query = PreparedQuery::new(&gpu, compile(&gpu, &catalog, strategy, sql)?)?;
-            let rows = query.execute()?.rows;
+            let rows = query.execute()?.to_rows();
 
             assert_eq!(rows.len(), 4);
 
@@ -865,12 +868,7 @@ mod tests {
             let filtered = "select count(*) from items where k > 50 group by k";
             let compiled = compile(&gpu, &catalog, strategy, filtered)?;
 
-            assert!(
-                PreparedQuery::new(&gpu, compiled)?
-                    .execute()?
-                    .rows
-                    .is_empty()
-            );
+            assert!(PreparedQuery::new(&gpu, compiled)?.execute()?.is_empty());
         }
 
         Ok(())
@@ -910,7 +908,7 @@ mod tests {
 
             assert_eq!(aggregate.source.matches("let expr").count(), 2);
 
-            let rows = PreparedQuery::new(&gpu, compiled)?.execute()?.rows;
+            let rows = PreparedQuery::new(&gpu, compiled)?.execute()?.to_rows();
             assert_eq!(rows.len(), 2);
             assert!(rows.contains(&vec![
                 "east".into(),
@@ -962,11 +960,11 @@ mod tests {
             let plan = compile(&gpu, &catalog, strategy, sql)?;
             let mut prepared = PreparedQuery::new(&gpu, plan)?;
             for _ in 0..2 {
-                assert_eq!(prepared.execute()?.rows, expected, "{strategy:?}");
+                assert_eq!(prepared.execute()?.to_rows(), expected, "{strategy:?}");
             }
             let empty = sql.replace("k <> 0", "k > 100");
             let plan = compile(&gpu, &catalog, strategy, &empty)?;
-            assert!(PreparedQuery::new(&gpu, plan)?.execute()?.rows.is_empty());
+            assert!(PreparedQuery::new(&gpu, plan)?.execute()?.is_empty());
         }
         Ok(())
     }
@@ -1007,7 +1005,7 @@ mod tests {
                 })
                 .collect();
             for _ in 0..2 {
-                assert_eq!(prepared.execute()?.rows, expected, "live rows {n}");
+                assert_eq!(prepared.execute()?.to_rows(), expected, "live rows {n}");
             }
         }
         Ok(())
@@ -1022,7 +1020,7 @@ mod tests {
         (select k from items where k <> 0 order by k desc) t group by k order by k";
         for strategy in STRATEGIES {
             let plan = compile_with(&gpu, &catalog, strategy, sql, std::convert::identity)?;
-            let rows = PreparedQuery::new(&gpu, plan)?.execute()?.rows;
+            let rows = PreparedQuery::new(&gpu, plan)?.execute()?.to_rows();
             assert_eq!(
                 rows,
                 [
@@ -1048,7 +1046,7 @@ mod tests {
             std::convert::identity,
         )?;
         assert_eq!(
-            PreparedQuery::new(&gpu, plan)?.execute()?.rows,
+            PreparedQuery::new(&gpu, plan)?.execute()?.to_rows(),
             [[ScalarValue::from(500u64), ScalarValue::from(-400i64)]]
         );
         Ok(())
@@ -1068,7 +1066,7 @@ mod tests {
             let mut query = PreparedQuery::new(&gpu, plan)?;
             for _ in 0..2 {
                 assert_eq!(
-                    query.execute()?.rows,
+                    query.execute()?.to_rows(),
                     [[
                         ScalarValue::from(-2i32),
                         ScalarValue::from(300u64),
@@ -1083,7 +1081,7 @@ mod tests {
         where n >= 200 and total < -4294967296";
         let plan = compile(&gpu, &catalog, GroupStrategy::Auto, sql)?;
         assert_eq!(
-            PreparedQuery::new(&gpu, plan)?.execute()?.rows,
+            PreparedQuery::new(&gpu, plan)?.execute()?.to_rows(),
             [[ScalarValue::from(-2i32)]]
         );
         Ok(())
@@ -1106,7 +1104,7 @@ mod tests {
         assert!(top.output.rows.indices.is_none());
         let expected = PreparedQuery::new(&gpu, full)?.execute()?;
         let actual = PreparedQuery::new(&gpu, top)?.execute()?;
-        assert_eq!(actual.rows, expected.rows[..3]);
+        assert_eq!(actual.to_rows(), expected.to_rows()[..3]);
         Ok(())
     }
 
@@ -1142,7 +1140,7 @@ mod tests {
                 .map(|i| vec![ScalarValue::from(i), ScalarValue::from(i64::from(i) * 2)])
                 .collect::<Vec<_>>();
             for _ in 0..3 {
-                assert_eq!(query.execute()?.rows, expected, "{sql}");
+                assert_eq!(query.execute()?.to_rows(), expected, "{sql}");
             }
         }
         Ok(())
@@ -1239,12 +1237,12 @@ mod tests {
         ] {
             let reference = compile(&gpu, &unordered, GroupStrategy::Hash, sql)?;
             assert!(!has_index(&reference));
-            let expected = PreparedQuery::new(&gpu, reference)?.execute()?.rows;
+            let expected = PreparedQuery::new(&gpu, reference)?.execute()?.to_rows();
             let fused = compile(&gpu, &ordered, GroupStrategy::Auto, sql)?;
             assert!(has_index(&fused), "{sql}");
             let mut query = PreparedQuery::new(&gpu, fused)?;
             for _ in 0..3 {
-                assert_eq!(query.execute()?.rows, expected, "{sql}");
+                assert_eq!(query.execute()?.to_rows(), expected, "{sql}");
             }
         }
         Ok(())

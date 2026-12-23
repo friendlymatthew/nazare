@@ -577,7 +577,7 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("sparse"));
         assert_eq!(
-            prepare(&gpu, &catalog, sql)?.execute()?.rows,
+            prepare(&gpu, &catalog, sql)?.execute()?.to_rows(),
             [[ScalarValue::from(64u64)]]
         );
         Ok(())
@@ -605,7 +605,7 @@ mod tests {
         let compiled = crate::compiler::compile(&physical, gpu.limits())?;
         let rows = crate::execution::PreparedQuery::new(&gpu, compiled)?
             .execute()?
-            .rows;
+            .to_rows();
         let expected = vec![vec![ScalarValue::from(2i32), ScalarValue::from(1i32)]; 2];
         assert_eq!(rows, expected);
 

@@ -732,11 +732,11 @@ mod tests {
         let catalog = catalog(&gpu)?;
         for sql in FUSED_CASES {
             let ordinary = aggregate_plan(&catalog, sql, gpu.limits(), false)?;
-            let expected = PreparedQuery::new(&gpu, ordinary)?.execute()?.rows;
+            let expected = PreparedQuery::new(&gpu, ordinary)?.execute()?.to_rows();
             let mut fused =
                 PreparedQuery::new(&gpu, aggregate_plan(&catalog, sql, gpu.limits(), true)?)?;
             for _ in 0..3 {
-                assert_eq!(fused.execute()?.rows, expected, "{sql}");
+                assert_eq!(fused.execute()?.to_rows(), expected, "{sql}");
             }
         }
         Ok(())
@@ -814,7 +814,7 @@ mod tests {
             "select f.seq, d.id from facts f join dim d on f.a=d.a and f.b=d.b order by f.seq",
         )?;
         for _ in 0..2 {
-            let rows = query.execute()?.rows;
+            let rows = query.execute()?.to_rows();
             assert_eq!(
                 rows,
                 [[3, 20], [4, 20], [5, 10], [6, 30], [7, 10]]
@@ -854,7 +854,7 @@ mod tests {
             let mut query = PreparedQuery::new(&gpu, plan)?;
             for _ in 0..2 {
                 assert_eq!(
-                    query.execute()?.rows,
+                    query.execute()?.to_rows(),
                     [6, 7].map(|units| [ScalarValue::I32 { units, scale: 0 }])
                 );
             }
@@ -917,7 +917,7 @@ mod tests {
                 let mut query = PreparedQuery::new(&gpu, compiled)?;
                 for _ in 0..2 {
                     assert_eq!(
-                        query.execute()?.rows,
+                        query.execute()?.to_rows(),
                         expected,
                         "{live} rows, {bindings} bindings"
                     );
@@ -993,11 +993,11 @@ mod tests {
         let gpu = pollster::block_on(GpuContext::try_new())?;
         for empty in [false, true] {
             let separate = chained_groups(&gpu, 9, empty)?;
-            let expected = PreparedQuery::new(&gpu, separate)?.execute()?.rows;
+            let expected = PreparedQuery::new(&gpu, separate)?.execute()?.to_rows();
             assert_eq!(expected.is_empty(), empty);
             let mut query = PreparedQuery::new(&gpu, chained_groups(&gpu, 16, empty)?)?;
             for _ in 0..3 {
-                assert_eq!(query.execute()?.rows, expected);
+                assert_eq!(query.execute()?.to_rows(), expected);
             }
         }
         Ok(())
@@ -1090,10 +1090,10 @@ mod tests {
         ] {
             let direct = join_plan(&gpu, &catalog, sql, 8, JoinStrategy::Direct)?;
             let ordered = join_plan(&gpu, &catalog, sql, 16, JoinStrategy::Ordered)?;
-            let expected = PreparedQuery::new(&gpu, direct)?.execute()?.rows;
+            let expected = PreparedQuery::new(&gpu, direct)?.execute()?.to_rows();
             let mut query = PreparedQuery::new(&gpu, ordered)?;
             for _ in 0..3 {
-                assert_eq!(query.execute()?.rows, expected, "{sql}");
+                assert_eq!(query.execute()?.to_rows(), expected, "{sql}");
             }
         }
         Ok(())

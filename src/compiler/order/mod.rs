@@ -82,7 +82,10 @@ mod tests {
             let sql = format!("select flag, id from t {clause}");
             let plan = compile(&catalog, &sql, 8)?;
             let result = PreparedQuery::new(&gpu, plan)?.execute()?;
-            let ids: Vec<_> = result.rows.iter().map(|row| row[1].clone()).collect();
+            let ids: Vec<_> = result.columns()[1]
+                .iter()
+                .map(crate::ScalarValue::from)
+                .collect();
 
             assert_eq!(
                 ids,
@@ -203,7 +206,7 @@ mod tests {
                 let mut query = PreparedQuery::new(&gpu, plan)?;
 
                 assert_eq!(
-                    query.execute()?.rows,
+                    query.execute()?.to_rows(),
                     expected,
                     "{rows} rows, {bindings} bindings"
                 );
@@ -247,9 +250,17 @@ mod tests {
             let sql = format!("select k, avg(a*b) as mean from t group by k order by {order}");
             let mut query = PreparedQuery::new(&gpu, compile(&catalog, &sql, 8)?)?;
             let result = query.execute()?;
-            let keys: Vec<_> = result.rows.iter().map(|row| row[0].clone()).collect();
+            let keys: Vec<_> = result.columns()[0]
+                .iter()
+                .map(crate::ScalarValue::from)
+                .collect();
 
-            assert_eq!(keys, expected.map(ScalarValue::from), "{:?}", result.rows);
+            assert_eq!(
+                keys,
+                expected.map(ScalarValue::from),
+                "{:?}",
+                result.to_rows()
+            );
         }
 
         Ok(())
@@ -435,7 +446,7 @@ mod tests {
             let actual = PreparedQuery::new(&gpu, plan)?.execute()?;
             let baseline = compile(&catalog, ORDER, 6)?;
             let expected = PreparedQuery::new(&gpu, baseline)?.execute()?;
-            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(actual.to_rows(), expected.to_rows());
         }
         Ok(())
     }
@@ -519,8 +530,8 @@ mod tests {
         let dense = compile(&catalog, "select id from t order by id limit 1000", 8)?;
         assert_eq!(dense.output.rows.count, compiler::RowCount::Known(1000));
         let result = PreparedQuery::new(&gpu, dense)?.execute()?;
-        assert_eq!(result.rows.len(), 1000);
-        for (i, row) in result.rows.iter().enumerate() {
+        assert_eq!(result.len(), 1000);
+        for (i, row) in result.to_rows().iter().enumerate() {
             assert_eq!(row[0], ScalarValue::from(i as i32));
         }
         for (n, limit) in [
@@ -563,7 +574,7 @@ mod tests {
                     .take(limit)
                     .map(|id| vec![ScalarValue::from(id), ScalarValue::from(id % 11)])
                     .collect::<Vec<_>>();
-                assert_eq!(actual.rows, rows, "{sql}");
+                assert_eq!(actual.to_rows(), rows, "{sql}");
             }
         }
         Ok(())
@@ -634,7 +645,7 @@ mod tests {
             let mut expected: Vec<_> = (0..ids.len()).rev().collect();
             expected.sort_by_key(|&i| tags[i]);
             for _ in 0..2 {
-                let rows = query.execute()?.rows;
+                let rows = query.execute()?.to_rows();
                 assert_eq!(rows.len(), count);
                 for (row, &i) in rows.iter().zip(&expected) {
                     assert_eq!(row[0], ScalarValue::from(ids[i]));
@@ -669,7 +680,7 @@ mod tests {
             let expected = (212..212 + k)
                 .map(|id| vec![ScalarValue::from(id), ScalarValue::from(id)])
                 .collect::<Vec<_>>();
-            assert_eq!(actual.rows, expected);
+            assert_eq!(actual.to_rows(), expected);
         }
         let sql = "select id from (select id from t order by id desc limit 65) ranked
                order by id limit 10";
@@ -679,10 +690,10 @@ mod tests {
         let expected = (447..457)
             .map(|id| vec![ScalarValue::from(id)])
             .collect::<Vec<_>>();
-        assert_eq!(actual.rows, expected);
+        assert_eq!(actual.to_rows(), expected);
         let aggregate = compile(&catalog, &format!("select sum(id) from ({sql}) winners"), 8)?;
         let result = PreparedQuery::new(&gpu, aggregate)?.execute()?;
-        assert_eq!(result.rows, vec![vec![ScalarValue::from(4515i64)]]);
+        assert_eq!(result.to_rows(), vec![vec![ScalarValue::from(4515i64)]]);
         Ok(())
     }
 }

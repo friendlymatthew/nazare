@@ -8,8 +8,12 @@ pub(crate) fn epoch_days(date: Date) -> i32 {
     (date - UNIX_EPOCH).get_days()
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum ScalarValue {
+pub type ScalarValue = Scalar<String>;
+/// A cell borrowed from a query result. Text points into the result's storage.
+pub type ScalarRef<'a> = Scalar<&'a str>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scalar<S> {
     Null(DataType),
     Boolean(bool),
     F64(f64),
@@ -19,10 +23,10 @@ pub enum ScalarValue {
     U64 { units: u64, scale: u8 },
     Date(i32),
     Timestamp(i64),
-    Utf8(String),
+    Utf8(S),
 }
 
-impl ScalarValue {
+impl<S> Scalar<S> {
     pub fn data_type(&self) -> DataType {
         match self {
             Self::Null(ty) => *ty,
@@ -40,6 +44,23 @@ impl ScalarValue {
 
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null(_))
+    }
+}
+
+impl From<ScalarRef<'_>> for ScalarValue {
+    fn from(value: ScalarRef<'_>) -> Self {
+        match value {
+            ScalarRef::Null(ty) => Self::Null(ty),
+            ScalarRef::Boolean(v) => Self::Boolean(v),
+            ScalarRef::F64(v) => Self::F64(v),
+            ScalarRef::I32 { units, scale } => Self::I32 { units, scale },
+            ScalarRef::U32 { units, scale } => Self::U32 { units, scale },
+            ScalarRef::I64 { units, scale } => Self::I64 { units, scale },
+            ScalarRef::U64 { units, scale } => Self::U64 { units, scale },
+            ScalarRef::Date(v) => Self::Date(v),
+            ScalarRef::Timestamp(v) => Self::Timestamp(v),
+            ScalarRef::Utf8(v) => Self::from(v),
+        }
     }
 }
 
@@ -82,7 +103,7 @@ impl From<&str> for ScalarValue {
     }
 }
 
-impl fmt::Display for ScalarValue {
+impl<S: AsRef<str>> fmt::Display for Scalar<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (units, scale) = match self {
             Self::Null(_) => return f.write_str("NULL"),
@@ -102,8 +123,13 @@ impl fmt::Display for ScalarValue {
                     Err(_) => days.fmt(f),
                 };
             }
-            Self::Timestamp(micros) => return micros.fmt(f),
-            Self::Utf8(text) => return f.write_str(text),
+            Self::Timestamp(micros) => {
+                return match jiff::Timestamp::from_microsecond(*micros) {
+                    Ok(timestamp) => timestamp.fmt(f),
+                    Err(_) => micros.fmt(f),
+                };
+            }
+            Self::Utf8(text) => return f.write_str(text.as_ref()),
         };
 
         if scale == 0 {

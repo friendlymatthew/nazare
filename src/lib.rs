@@ -11,5 +11,5 @@ mod scalar;
 mod types;
 
 pub use database::{Database, IntoTable};
-pub use scalar::ScalarValue;
+pub use scalar::{ScalarRef, ScalarValue};
 pub use types::{DataType, IntegerType};

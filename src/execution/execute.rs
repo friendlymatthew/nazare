@@ -1,5 +1,6 @@
+use super::QueryResult;
 use super::resources::Resources;
-use super::result::{QueryResult, byte_counts, decode_rows, output_ranges};
+use super::result::{byte_counts, decode_columns, output_ranges};
 use crate::{
     compiler::{CompiledPlan, Relation, RowCount},
     gpu::{self, GpuContext, Kernel, Readback},
@@ -148,7 +149,7 @@ impl<'a> PreparedQuery<'a> {
                 unreachable!()
             };
 
-            return decode_rows(output, rows, |_| &[]);
+            return decode_columns(output, rows, |_| &[]);
         };
 
         let submission = gpu::submit(gpu, &self.kernels, &self.resources.clear, first);
@@ -182,7 +183,7 @@ impl<'a> PreparedQuery<'a> {
                 })?;
 
                 if rows == 0 {
-                    return decode_rows(output, 0, |_| &[]);
+                    return decode_columns(output, 0, |_| &[]);
                 }
 
                 let data = &cached.as_ref().context("missing result readback")?.data;
@@ -196,7 +197,7 @@ impl<'a> PreparedQuery<'a> {
                 check(words)?;
             }
             let slices = data.slices(words);
-            decode_rows(output, rows, |id| slices[id.0])
+            decode_columns(output, rows, |id| slices[id.0])
         })
     }
 }
@@ -283,7 +284,7 @@ mod tests {
         assert_eq!(query.resources.clear.len(), 1);
 
         for _ in 0..2 {
-            assert_eq!(query.execute()?.rows, [[ScalarValue::from(1i32)]]);
+            assert_eq!(query.execute()?.to_rows(), [[ScalarValue::from(1i32)]]);
         }
 
         Ok(())
@@ -337,7 +338,7 @@ mod tests {
             let mut query = prepare(&gpu, &catalog, &sql)?;
 
             for _ in 0..2 {
-                assert_eq!(query.execute()?.rows, expected);
+                assert_eq!(query.execute()?.to_rows(), expected);
             }
         }
 
@@ -375,7 +376,10 @@ mod tests {
 
         let result =
             prepare(&gpu, &catalog, "select id, score from t order by score, id")?.execute()?;
-        let ids: Vec<_> = result.rows.iter().map(|row| row[0].clone()).collect();
+        let ids: Vec<_> = result.columns()[0]
+            .iter()
+            .map(crate::ScalarValue::from)
+            .collect();
 
         assert_eq!(ids, [7i32, 2, 1, 5, 4, 3, 6, 0].map(ScalarValue::from));
 
@@ -414,8 +418,8 @@ mod tests {
             for _ in 0..2 {
                 let result = query.execute()?;
 
-                assert_eq!(result.fields[0].name, "cost");
-                assert_eq!(result.rows, expected);
+                assert_eq!(result.columns()[0].field().name, "cost");
+                assert_eq!(result.to_rows(), expected);
 
                 let counts = query.first_read.as_ref().unwrap();
                 let cached = &query.cached;
@@ -456,7 +460,7 @@ mod tests {
         let mut direct = prepare(&gpu, &catalog, "select quantity from orders")?;
         assert!(direct.kernels.is_empty());
         assert_eq!(
-            direct.execute()?.rows,
+            direct.execute()?.to_rows(),
             (1..=5i32)
                 .map(|n| vec![ScalarValue::from(n)])
                 .collect::<Vec<_>>()
@@ -464,7 +468,7 @@ mod tests {
         drop(catalog);
 
         assert_eq!(
-            query.execute()?.rows,
+            query.execute()?.to_rows(),
             vec![vec![
                 ScalarValue::from(4i32),
                 ScalarValue::from("é"),
@@ -502,7 +506,7 @@ mod tests {
         ] {
             let mut query = prepare(&gpu, &catalog, sql)?;
             assert!(query.kernels.is_empty());
-            assert!(query.execute()?.rows.is_empty());
+            assert!(query.execute()?.is_empty());
         }
 
         Ok(())
@@ -547,9 +551,9 @@ mod tests {
         for _ in 0..2 {
             let result = query.execute()?;
 
-            assert_eq!(result.rows.len(), selected.len());
+            assert_eq!(result.len(), selected.len());
 
-            for (row, &i) in result.rows.iter().zip(&selected) {
+            for (row, &i) in result.to_rows().iter().zip(&selected) {
                 let tag = ScalarValue::from(tags[i]);
 
                 assert_eq!(
@@ -615,7 +619,7 @@ mod tests {
         )?;
 
         assert_eq!(
-            query.execute()?.rows,
+            query.execute()?.to_rows(),
             [[
                 ScalarValue::from("bc"),
                 ScalarValue::from("yz"),
@@ -641,7 +645,10 @@ mod tests {
         )?;
 
         let mut query = prepare(&gpu, &catalog, "select title from orders where flag = 0")?;
-        assert_eq!(query.execute()?.rows, vec![vec![ScalarValue::from("")]; 2]);
+        assert_eq!(
+            query.execute()?.to_rows(),
+            vec![vec![ScalarValue::from("")]; 2]
+        );
 
         Ok(())
     }
@@ -664,7 +671,7 @@ mod tests {
         let mut query = prepare(&gpu, &catalog, "select flag from orders where flag > 0")?;
 
         assert_eq!(
-            query.execute()?.rows,
+            query.execute()?.to_rows(),
             [[ScalarValue::from(1i32)], [ScalarValue::from(2i32)]]
         );
 
@@ -701,7 +708,7 @@ mod tests {
 
         let mut direct = prepare(&gpu, &catalog, sql)?;
         assert_eq!(direct.kernels.len(), 1);
-        assert_eq!(direct.execute()?.rows, [1, 15, 2, 5, 20].map(expected));
+        assert_eq!(direct.execute()?.to_rows(), [1, 15, 2, 5, 20].map(expected));
 
         let filtered = format!("{sql} where qty > 2");
         let stmt = Parser::parse_sql(&GenericDialect, &filtered)?.remove(0);
@@ -717,7 +724,7 @@ mod tests {
                 .with_compaction(mode)
                 .plan(&logical)?;
             let mut query = PreparedQuery::new(&gpu, compile(&plan, gpu.limits())?)?;
-            let mut rows = query.execute()?.rows;
+            let mut rows = query.execute()?.to_rows();
 
             if mode == Compaction::Stable {
                 assert_eq!(query.kernels.len(), 3);
@@ -796,7 +803,7 @@ mod tests {
                 }
 
                 for _ in 0..2 {
-                    let mut rows = query.execute()?.rows;
+                    let mut rows = query.execute()?.to_rows();
 
                     if mode != Compaction::Stable {
                         rows.sort_unstable_by_key(|row| match row[0] {
@@ -840,7 +847,7 @@ mod tests {
         let mut query = prepare(&gpu, &catalog, "select * from orders where v0 > 0")?;
         assert!(query.kernels.len() >= 5);
         assert_eq!(
-            query.execute()?.rows,
+            query.execute()?.to_rows(),
             vec![(10..25).map(ScalarValue::from).collect::<Vec<_>>()]
         );
 

@@ -16,6 +16,7 @@ wgpu = { version = "31.0.1", default-features = false, features = [
     "std", "wgsl", "metal", "vulkan", "dx12", "gles",
 ] }
 pollster = "0.3"
+unicode-width = "0.2"
 sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 

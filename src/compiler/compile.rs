@@ -1194,7 +1194,7 @@ mod tests {
         let result = crate::execution::PreparedQuery::new(&gpu, plan)?.execute()?;
 
         assert_eq!(
-            result.rows,
+            result.to_rows(),
             [
                 [crate::ScalarValue::from(3i32)],
                 [crate::ScalarValue::from(2i32)]
@@ -1251,7 +1251,7 @@ mod tests {
         assert_eq!(projection(&plan.output)[0].field.name, "keep");
 
         let result = crate::execution::PreparedQuery::new(&gpu, plan)?.execute()?;
-        assert_eq!(result.rows, [[crate::ScalarValue::Boolean(true)]]);
+        assert_eq!(result.to_rows(), [[crate::ScalarValue::Boolean(true)]]);
 
         Ok(())
     }

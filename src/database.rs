@@ -261,7 +261,7 @@ mod tests {
                 ],
             },
         )?;
-        let rows = db.query("SELECT * FROM events")?.rows;
+        let rows = db.query("SELECT * FROM events")?.to_rows();
         assert_eq!(rows.len(), days.len());
         for (row, (day, time)) in rows.iter().zip(days.into_iter().zip(micros)) {
             assert_eq!(
@@ -281,15 +281,55 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GPU or software adapter"]
+    fn borrowed_row_views_use_owned_result_columns() -> Result<()> {
+        use crate::{ScalarRef, execution::ColumnData};
+        let result = {
+            let mut db = Database::try_new()?;
+            db.try_register(
+                "users",
+                table! {
+                    id: i32 => [2, 1, 3],
+                    name: utf8 => ["東京", "Bob", "Alice"],
+                },
+            )?;
+            db.query("SELECT id, name FROM users WHERE id < 3 ORDER BY id")?
+        };
+        assert_eq!(result.iter().len(), 2);
+        assert!(result.row(2).is_none());
+        assert!(
+            matches!(result.column("id").unwrap().data(), ColumnData::I32(ids) if ids == &[1, 2])
+        );
+        let names = result.column("name").unwrap();
+        let ColumnData::Utf8 { values, .. } = names.data() else {
+            panic!("expected text")
+        };
+        let row = result.row(0).unwrap();
+        let Some(ScalarRef::Utf8(name)) = row.by_name("name") else {
+            panic!("missing name")
+        };
+        assert_eq!(name, "Bob");
+        assert_eq!(name.as_ptr(), values.as_ptr());
+        assert_eq!(row.get(1), names.get(0));
+        assert_eq!(row.get(2), None);
+        assert_eq!(row.by_name("missing"), None);
+        assert_eq!(
+            result.iter().last().unwrap().get(1),
+            Some(ScalarRef::Utf8("東京"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GPU or software adapter"]
     fn query_and_reuse_prepared_statement() -> Result<()> {
         let mut db = Database::try_new()?;
         db.try_register("users", table! { id: i32 => [1, 2, 3] })?;
         let sql = "SELECT id FROM users WHERE id = 2";
         let expected = [[ScalarValue::from(2i32)]];
-        assert_eq!(db.query(sql)?.rows, expected);
+        assert_eq!(db.query(sql)?.to_rows(), expected);
         let mut query = db.prepare(sql)?;
-        assert_eq!(query.execute()?.rows, expected);
-        assert_eq!(query.execute()?.rows, expected);
+        assert_eq!(query.execute()?.to_rows(), expected);
+        assert_eq!(query.execute()?.to_rows(), expected);
         Ok(())
     }
 }

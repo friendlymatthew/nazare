@@ -573,7 +573,7 @@ mod tests {
         )?;
         let mut query = PreparedQuery::new(&gpu, compiled)?;
         assert_eq!(
-            query.execute()?.rows,
+            query.execute()?.to_rows(),
             [[1u64, 0, 0, 1].map(ScalarValue::from)]
         );
         Ok(())
@@ -825,7 +825,7 @@ mod tests {
         let mut query = PreparedQuery::new(&gpu, plan(&gpu, &input, sql)?)?;
 
         for _ in 0..2 {
-            let rows = query.execute()?.rows;
+            let rows = query.execute()?.to_rows();
 
             assert_eq!(rows.len(), 2);
             assert!(rows.contains(&vec![
@@ -838,12 +838,7 @@ mod tests {
         for values in [&[][..], &[0, 0]] {
             let compiled = plan(&gpu, values, sql)?;
 
-            assert!(
-                PreparedQuery::new(&gpu, compiled)?
-                    .execute()?
-                    .rows
-                    .is_empty()
-            );
+            assert!(PreparedQuery::new(&gpu, compiled)?.execute()?.is_empty());
         }
 
         Ok(())
@@ -869,7 +864,7 @@ mod tests {
             "select x, count(*) from numbers group by x",
         )?;
 
-        let rows = query.execute()?.rows;
+        let rows = query.execute()?.to_rows();
         assert_eq!(rows.len(), 2);
         assert!(rows.contains(&vec![ScalarValue::from(u32::MAX), ScalarValue::from(2u64)]));
         assert!(rows.contains(&vec![
@@ -919,7 +914,7 @@ mod tests {
         let mut query = PreparedQuery::new(&gpu, compiled)?;
         for _ in 0..2 {
             assert_eq!(
-                query.execute()?.rows,
+                query.execute()?.to_rows(),
                 [[
                     ScalarValue::from(count),
                     ScalarValue::from(total),
@@ -933,8 +928,8 @@ mod tests {
             "select count(*), sum(x) from numbers where x = 42",
         )?;
         let result = PreparedQuery::new(&gpu, empty)?.execute()?;
-        assert_eq!(result.rows[0][0], ScalarValue::from(0u64));
-        assert!(result.rows[0][1].is_null());
+        assert_eq!(result.to_rows()[0][0], ScalarValue::from(0u64));
+        assert!(result.to_rows()[0][1].is_null());
         Ok(())
     }
 
@@ -959,7 +954,7 @@ mod tests {
 
         for _ in 0..2 {
             assert_eq!(
-                query.execute()?.rows,
+                query.execute()?.to_rows(),
                 [[
                     ScalarValue::from(total),
                     ScalarValue::from(i32::MIN),
@@ -998,7 +993,7 @@ mod tests {
         )?;
 
         assert_eq!(
-            query.execute()?.rows,
+            query.execute()?.to_rows(),
             [[
                 ScalarValue::from(u64::from(u32::MAX) + 2),
                 ScalarValue::from(2u32),
@@ -1028,9 +1023,9 @@ mod tests {
             crate::execution::prepare(&gpu, &catalog, "select avg(price), sum(price) from items")?;
         let result = query.execute()?;
 
-        assert_eq!(result.fields[0].data_type, DataType::Float64);
+        assert_eq!(result.columns()[0].field().data_type, DataType::Float64);
         assert_eq!(
-            result.rows,
+            result.to_rows(),
             [[
                 ScalarValue::F64(-1.125),
                 ScalarValue::I64 {
@@ -1056,9 +1051,9 @@ mod tests {
         assert!(compiled.dispatches.is_empty());
 
         let result = PreparedQuery::new(&gpu, compiled)?.execute()?;
-        assert_eq!(result.rows.len(), 1);
-        assert_eq!(result.rows[0][0], ScalarValue::from(0u64));
-        assert!(result.rows[0][1..].iter().all(ScalarValue::is_null));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result.to_rows()[0][0], ScalarValue::from(0u64));
+        assert!(result.to_rows()[0][1..].iter().all(ScalarValue::is_null));
 
         Ok(())
     }

@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use criterion::{Criterion, Throughput};
-use nazare::{ScalarValue, execution::prepare, gpu::GpuContext};
+use nazare::{ScalarRef, execution::prepare, gpu::GpuContext};
 use serde_json::{Value, json};
 
 #[path = "harness/tpch.rs"]
@@ -94,20 +94,22 @@ fn run_nazare(name: &str, sf: u32, number: u32, sql: &str, input: &str) -> Resul
     let result = query.execute()?;
     let first = start.elapsed();
     if number == 6 && sf == 1 {
+        assert_eq!(result.len(), 1);
+        assert_eq!(result.columns().len(), 1);
         assert_eq!(
-            result.rows,
-            [[ScalarValue::I64 {
+            result.columns()[0].get(0),
+            Some(ScalarRef::I64 {
                 units: 1_231_410_782_283,
                 scale: 4
-            }]]
+            })
         );
     }
-    let format_rows = |rows: &[Vec<ScalarValue>]| {
+    let format_rows = |rows: &nazare::execution::QueryResult| {
         rows.iter()
-            .map(|row| row.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .map(|row| row.iter().map(|v| v.to_string()).collect::<Vec<_>>())
             .collect::<Vec<_>>()
     };
-    let rows = format_rows(&result.rows);
+    let rows = format_rows(&result);
     drop(result);
     let count = catalog
         .table_by_name(input)
@@ -123,7 +125,7 @@ fn run_nazare(name: &str, sf: u32, number: u32, sql: &str, input: &str) -> Resul
         }
         Ok(elapsed)
     })?;
-    let warm_rows = format_rows(&query.execute()?.rows);
+    let warm_rows = format_rows(&query.execute()?);
     Ok(json!({
         "load_ns": load.as_nanos(),
         "upload_wait_ns": upload_wait.as_nanos(),

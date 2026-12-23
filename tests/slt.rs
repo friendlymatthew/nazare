@@ -38,7 +38,7 @@ impl DB for Connection<'_> {
             .map_err(io::Error::other)?;
         let mut types = Vec::new();
 
-        for field in &result.fields {
+        for field in result.fields() {
             types.push(match field.data_type {
                 DataType::Integer { scale: 0, .. } => Type('I'),
                 DataType::Integer { .. } => Type('N'),
@@ -53,9 +53,8 @@ impl DB for Connection<'_> {
         Ok(DBOutput::Rows {
             types,
             rows: result
-                .rows
                 .iter()
-                .map(|row| row.iter().map(ToString::to_string).collect())
+                .map(|row| row.iter().map(|v| v.to_string()).collect())
                 .collect(),
         })
     }
@@ -372,12 +371,12 @@ fn integer_joins_and_limits() -> Result<()> {
     ] {
         let mut query = prepare(&gpu, &catalog, sql)?;
         for _ in 0..2 {
-            let rows = query.execute()?.rows;
+            let rows = query.execute()?;
             let actual = rows
                 .iter()
                 .map(|row| {
                     row.iter()
-                        .map(ToString::to_string)
+                        .map(|v| v.to_string())
                         .collect::<Vec<_>>()
                         .join(" ")
                 })
@@ -430,7 +429,7 @@ fn compressed_joins_reject_aliases_and_preserve_original_keys() -> Result<()> {
             .into_iter()
             .map(|v| vec![nazare::ScalarValue::from(v); 2])
             .collect::<Vec<_>>();
-        assert_eq!(query.execute()?.rows, rows);
+        assert_eq!(query.execute()?.to_rows(), rows);
     }
     Ok(())
 }
@@ -493,7 +492,7 @@ fn q19_preserves_branch_conditions_and_decimal_bounds() -> Result<()> {
     let mut query = prepare(&gpu, &catalog, sql)?;
     for _ in 0..2 {
         assert_eq!(
-            query.execute()?.rows,
+            query.execute()?.to_rows(),
             [[nazare::ScalarValue::I64 {
                 units: 54000,
                 scale: 4
@@ -541,14 +540,13 @@ fn grouped_text_follows_winning_source_keys() -> Result<()> {
         let mut query = prepare(&gpu, &catalog, &format!("{sql} {limit}"))?;
         for _ in 0..2 {
             let result = query.execute()?;
-            let fields: Vec<_> = result.fields.iter().map(|f| f.name.as_str()).collect();
+            let fields: Vec<_> = result.fields().map(|f| f.name.as_str()).collect();
             assert_eq!(fields, ["label", "id", "total", "note"]);
             let rows: Vec<_> = result
-                .rows
                 .iter()
                 .map(|r| {
                     r.iter()
-                        .map(ToString::to_string)
+                        .map(|v| v.to_string())
                         .collect::<Vec<_>>()
                         .join("|")
                 })
@@ -608,9 +606,9 @@ fn having_compares_wide_decimal_products_exactly() -> Result<()> {
         let mut query = prepare(&gpu, &catalog, &sql)?;
         for _ in 0..2 {
             let result = query.execute()?;
-            assert_eq!(result.fields.len(), 1);
+            assert_eq!(result.fields().len(), 1);
             assert_eq!(
-                result.rows,
+                result.to_rows(),
                 expected
                     .iter()
                     .map(|&k| vec![nazare::ScalarValue::from(k)])
@@ -650,7 +648,7 @@ fn checked_arithmetic_observes_live_rows_on_every_execution() -> Result<()> {
     ] {
         let mut query = prepare(&gpu, &catalog, sql)?;
         for _ in 0..2 {
-            let error = query.execute().err().expect("expected runtime overflow");
+            let error = query.execute().expect_err("expected runtime overflow");
             assert!(error.to_string().contains("overflow"), "{sql}: {error}");
         }
     }
@@ -666,10 +664,14 @@ fn checked_arithmetic_observes_live_rows_on_every_execution() -> Result<()> {
     ] {
         let mut query = prepare(&gpu, &catalog, sql)?;
         for _ in 0..2 {
-            let rows = query.execute()?.rows;
+            let rows = query.execute()?;
             assert_eq!(rows.len(), 1);
             assert_eq!(
-                rows[0].iter().map(ToString::to_string).collect::<Vec<_>>(),
+                rows.row(0)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>(),
                 expected
             );
         }
