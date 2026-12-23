@@ -6,8 +6,10 @@ pub mod query;
 pub mod storage;
 pub mod units;
 
+mod database;
 mod scalar;
 mod types;
 
+pub use database::{Database, IntoTable};
 pub use scalar::ScalarValue;
 pub use types::{DataType, IntegerType};

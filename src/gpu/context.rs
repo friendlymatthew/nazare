@@ -39,6 +39,10 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    pub(crate) fn owns(&self, buffer: &super::RawBuffer) -> bool {
+        self.device == buffer.device
+    }
+
     pub async fn try_new() -> Result<Self> {
         let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let adapter = instance

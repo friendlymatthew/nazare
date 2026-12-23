@@ -661,6 +661,11 @@ impl Table {
         &self.columns
     }
 
+    pub(crate) fn belongs_to(&self, gpu: &GpuContext) -> bool {
+        // Table::new guarantees a nonempty table on a single device.
+        gpu.owns(self.columns[0].storage.buffer())
+    }
+
     pub fn fields(&self) -> impl Iterator<Item = &FieldRef> {
         self.columns.iter().map(Column::field)
     }
