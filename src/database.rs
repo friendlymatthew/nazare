@@ -27,8 +27,10 @@ where
 }
 
 /// Defines a table source. Column expressions run when the database registers it.
-/// Arrays, vectors and slices are borrowed for the upload. Dates use days (i32)
-/// and timestamps use microseconds (i64) since the Unix epoch.
+/// Dates accept YYYY-MM-DD strings, Jiff civil dates or i32 days since the Unix epoch. Timestamps
+/// accept strings with a UTC offset or Z, Jiff timestamps, or i64 microseconds
+/// since the Unix epoch. Jiff parses strings at registration. Sub-microsecond
+/// precision is truncated toward zero. Raw integer slices are borrowed directly.
 ///
 /// ```no_run
 /// use nazare::{Database, table};
@@ -39,6 +41,8 @@ where
 ///     id: i32 => &ids,
 ///     name: utf8 => ["Alice", "Bob"],
 ///     "balance": i64, 2 => [1250, 375],
+///     day: date => ["1970-01-01", "1970-01-02"],
+///     time: timestamp => [jiff::Timestamp::UNIX_EPOCH; 2],
 /// };
 /// db.try_register("users", users)?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -60,12 +64,21 @@ macro_rules! table {
         let words = values.iter().copied().map(u32::from).collect::<::std::vec::Vec<_>>();
         $crate::storage::Column::upload_packed($gpu, $field, &words)
     }};
-    (@column $gpu:ident, $field:expr, $ty:ident, $values:expr) => {
-        $crate::storage::Column::upload_fixed::<$crate::table!(@native $ty)>($gpu, $field, &($values))
+    (@column $gpu:ident, $field:expr, date, $values:expr) => {
+        $crate::table!(@epoch $gpu, $field, i32, $values)
     };
-    (@native date) => { i32 };
-    (@native timestamp) => { i64 };
-    (@native $ty:ident) => { $ty };
+    (@column $gpu:ident, $field:expr, timestamp, $values:expr) => {
+        $crate::table!(@epoch $gpu, $field, i64, $values)
+    };
+    (@epoch $gpu:ident, $field:expr, $ty:ident, $values:expr) => {{
+        let values = &($values)[..];
+        let field = $field;
+        let units = $crate::storage::EpochUnits::<$ty>::epoch_units(values, &field.name)?;
+        $crate::storage::Column::upload_fixed($gpu, field, units.as_ref())
+    }};
+    (@column $gpu:ident, $field:expr, $ty:ident, $values:expr) => {
+        $crate::storage::Column::upload_fixed::<$ty>($gpu, $field, &($values))
+    };
 }
 
 pub struct Database {
@@ -160,6 +173,42 @@ mod tests {
     }
 
     #[test]
+    fn date_strings_parse_at_registration() -> Result<()> {
+        let mut db = Database::with_gpu(GpuContext::noop());
+        let dates = [String::from("1969-12-31"), String::from("2000-02-29")];
+        let id = db.try_register("users", table! { birthday: date => &dates })?;
+        let column = &db.catalog().table_by_id(id).unwrap().columns()[0];
+        let domain = column.domain().unwrap();
+        assert_eq!((domain.min, domain.max), (-1, 11016));
+
+        let invalid = table! { birthday: date => ["2000-02-29", "2001-02-29"] };
+        let err = db.try_register("invalid", invalid).unwrap_err();
+        assert_eq!(err.to_string(), "invalid date in column birthday at row 2");
+        assert!(db.catalog().resolve("invalid").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn timestamp_strings_parse_at_registration() -> Result<()> {
+        let mut db = Database::with_gpu(GpuContext::noop());
+        let times = vec![String::from("1970-01-01T01:00:00+01:00")];
+        let id = db.try_register("events", table! { created_at: timestamp => &times })?;
+        assert_eq!(
+            db.catalog().table_by_id(id).unwrap().columns()[0]
+                .domain()
+                .unwrap()
+                .max,
+            0
+        );
+
+        let invalid = table! { created_at: timestamp => ["1970-01-01T00:00:00Z", "bad"] };
+        let err = db.try_register("invalid", invalid).unwrap_err();
+        assert!(err.to_string().contains("created_at at row 2"));
+        assert!(db.catalog().resolve("invalid").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn invalid_source_leaves_catalog_unchanged() {
         let mut db = Database::with_gpu(GpuContext::noop());
         let result = db.try_register(
@@ -180,6 +229,53 @@ mod tests {
         assert!(db.try_register("users", users(&other)?).is_err());
         let id = db.try_register("users", users(db.gpu())?)?;
         assert_eq!(db.catalog().resolve("users"), Some(id));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GPU or software adapter"]
+    fn jiff_and_raw_epoch_values_round_trip() -> Result<()> {
+        use jiff::{Timestamp, civil::date};
+
+        let mut db = Database::try_new()?;
+        let dates = [date(1969, 12, 31), date(1970, 1, 1), date(2000, 2, 29)];
+        let times = [
+            Timestamp::from_nanosecond(-1_999)?,
+            Timestamp::UNIX_EPOCH,
+            Timestamp::from_nanosecond(2_999)?,
+        ];
+        let days = [-1i32, 0, 11016];
+        let micros = [-1i64, 0, 2];
+        db.try_register(
+            "events",
+            table! {
+                day_jiff: date => &dates[..],
+                day_raw: date => &days,
+                day_text: date => ["1969-12-31", "1970-01-01", "2000-02-29"],
+                time_jiff: timestamp => times,
+                time_raw: timestamp => &micros[..],
+                time_text: timestamp => [
+                    "1969-12-31T23:59:59.999999Z",
+                    "1970-01-01T01:00:00+01:00",
+                    "1970-01-01T00:00:00.000002Z",
+                ],
+            },
+        )?;
+        let rows = db.query("SELECT * FROM events")?.rows;
+        assert_eq!(rows.len(), days.len());
+        for (row, (day, time)) in rows.iter().zip(days.into_iter().zip(micros)) {
+            assert_eq!(
+                row,
+                &[
+                    ScalarValue::Date(day),
+                    ScalarValue::Date(day),
+                    ScalarValue::Date(day),
+                    ScalarValue::Timestamp(time),
+                    ScalarValue::Timestamp(time),
+                    ScalarValue::Timestamp(time),
+                ]
+            );
+        }
         Ok(())
     }
 

@@ -4,6 +4,10 @@ use std::fmt;
 
 const UNIX_EPOCH: Date = Date::constant(1970, 1, 1);
 
+pub(crate) fn epoch_days(date: Date) -> i32 {
+    (date - UNIX_EPOCH).get_days()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarValue {
     Null(DataType),
@@ -62,7 +66,7 @@ impl From<bool> for ScalarValue {
 
 impl From<Date> for ScalarValue {
     fn from(date: Date) -> Self {
-        Self::Date((date - UNIX_EPOCH).get_days())
+        Self::Date(epoch_days(date))
     }
 }
 

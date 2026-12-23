@@ -6,9 +6,87 @@ use anyhow::{Context, Result, bail, ensure};
 use bytemuck::Pod;
 use std::{
     any::{TypeId, type_name},
+    borrow::Cow,
     collections::{HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
+
+/// Conversion used by table! to borrow raw epoch units or encode temporal values.
+#[doc(hidden)]
+pub trait EpochUnits<T: Copy> {
+    fn epoch_units(&self, name: &str) -> Result<Cow<'_, [T]>>;
+}
+
+impl<T: Copy> EpochUnits<T> for [T] {
+    fn epoch_units(&self, _name: &str) -> Result<Cow<'_, [T]>> {
+        Ok(Cow::Borrowed(self))
+    }
+}
+
+impl EpochUnits<i32> for [jiff::civil::Date] {
+    fn epoch_units(&self, _name: &str) -> Result<Cow<'_, [i32]>> {
+        Ok(Cow::Owned(
+            self.iter()
+                .copied()
+                .map(crate::scalar::epoch_days)
+                .collect(),
+        ))
+    }
+}
+
+impl EpochUnits<i64> for [jiff::Timestamp] {
+    fn epoch_units(&self, _name: &str) -> Result<Cow<'_, [i64]>> {
+        Ok(Cow::Owned(
+            self.iter()
+                .copied()
+                .map(jiff::Timestamp::as_microsecond)
+                .collect(),
+        ))
+    }
+}
+
+fn parse_temporal<T: std::str::FromStr<Err = jiff::Error>, U>(
+    values: &[impl AsRef<str>],
+    name: &str,
+    kind: &str,
+    to_units: fn(T) -> U,
+) -> Result<Vec<U>> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            value
+                .as_ref()
+                .parse::<T>()
+                .map(to_units)
+                .with_context(|| format!("invalid {kind} in column {name} at row {}", index + 1))
+        })
+        .collect()
+}
+
+impl EpochUnits<i32> for [&str] {
+    fn epoch_units(&self, name: &str) -> Result<Cow<'_, [i32]>> {
+        parse_temporal(self, name, "date", crate::scalar::epoch_days).map(Cow::Owned)
+    }
+}
+
+impl EpochUnits<i32> for [String] {
+    fn epoch_units(&self, name: &str) -> Result<Cow<'_, [i32]>> {
+        parse_temporal(self, name, "date", crate::scalar::epoch_days).map(Cow::Owned)
+    }
+}
+
+impl EpochUnits<i64> for [&str] {
+    fn epoch_units(&self, name: &str) -> Result<Cow<'_, [i64]>> {
+        parse_temporal(self, name, "timestamp", jiff::Timestamp::as_microsecond).map(Cow::Owned)
+    }
+}
+
+impl EpochUnits<i64> for [String] {
+    fn epoch_units(&self, name: &str) -> Result<Cow<'_, [i64]>> {
+        parse_temporal(self, name, "timestamp", jiff::Timestamp::as_microsecond).map(Cow::Owned)
+    }
+}
 
 #[derive(Debug)]
 pub struct Field {
